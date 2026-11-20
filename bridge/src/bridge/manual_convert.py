@@ -10,6 +10,12 @@ from bisect import bisect_right
 from pathlib import Path
 from typing import Any
 
+from bridge.collection_origin import (
+    collection_info,
+    collection_of,
+    dataset_marker,
+    record_dataset,
+)
 from bridge.data_paths import data_path
 
 
@@ -29,12 +35,21 @@ def _write(path: Path, value: Any) -> None:
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def convert_manual(data_root: Path, out: Path) -> dict:
+def convert_manual(data_root: Path, out: Path, *, dataset: str | None = None) -> dict:
     """保存全部可核验手动资料；帧与输入仅近似同轴，明确不作为战术动作监督对。"""
     out = data_path(out, label="手动资料转换位置")
     source_root = data_root.resolve() / "manual_sessions"
     if not source_root.is_dir():
         raise ValueError("没有手动操作资料目录")
+    if dataset is None:
+        kinds = {
+            record_dataset(path / "session.json")
+            for path in source_root.iterdir()
+            if path.is_dir()
+        }
+        if len(kinds) > 1:
+            raise ValueError("含多种采集用途，请用统一转换入口分别输出各数据集")
+        dataset = next(iter(kinds), None)
     if out.exists() or out.is_relative_to(source_root):
         raise ValueError("请选择原始手动资料目录之外、尚不存在的新输出目录")
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -48,15 +63,18 @@ def convert_manual(data_root: Path, out: Path) -> dict:
         "tactical_action_labels": 0,
     }
     rejected = []
-    with tempfile.TemporaryDirectory(
-        prefix=".manual-convert-", dir=out.parent
-    ) as temporary:
+    with tempfile.TemporaryDirectory(prefix=".mc-", dir=out.parent) as temporary:
         work = Path(temporary) / "package"
         work.mkdir()
         with (work / "manual_input_samples.jsonl").open(
             "w", encoding="utf-8"
         ) as samples:
             for source in sorted(p for p in source_root.iterdir() if p.is_dir()):
+                if (
+                    dataset is not None
+                    and record_dataset(source / "session.json") != dataset
+                ):
+                    continue
                 counts["sessions"] += 1
                 writing = False
                 try:
@@ -79,6 +97,9 @@ def convert_manual(data_root: Path, out: Path) -> dict:
                     meta = json.loads(
                         (source / "session.json").read_text(encoding="utf-8")
                     )
+                    collection = collection_of(meta)
+                    if dataset_marker(data_root) not in (None, collection["dataset"]):
+                        raise ValueError("collection_directory_mismatch")
                     if (
                         meta.get("schema") != "manual_session/1"
                         or meta.get("phase") != "complete"
@@ -100,6 +121,8 @@ def convert_manual(data_root: Path, out: Path) -> dict:
                         raise ValueError("record_count_mismatch")
                     if len(gestures) != meta["gestures"]:
                         raise ValueError("gesture_count_mismatch")
+                    if not events:
+                        raise ValueError("no_input_events_recorded")
                     files = []
                     times = [frame["received_t_ms"] for frame in frames]
                     if times != sorted(times):
@@ -144,6 +167,7 @@ def convert_manual(data_root: Path, out: Path) -> dict:
                         row = {
                             "schema": "manual_input_frame_sample/1",
                             "session": token,
+                            "collection": collection,
                             "event_index": index,
                             "input": event,
                             "before_frame": (
@@ -171,7 +195,8 @@ def convert_manual(data_root: Path, out: Path) -> dict:
                     counts["rejected_sessions"] += 1
                     rejected.append({"session": source.name, "reason": str(error)})
         report = {
-            "schema": "manual_conversion/1",
+            "schema": "manual_conversion/2",
+            "collection": collection_info(dataset, "conversion") if dataset else None,
             "counts": counts,
             "rejected": rejected,
             "scope": "raw_pixel_control_for_review_or_pixel_training",
@@ -181,6 +206,8 @@ def convert_manual(data_root: Path, out: Path) -> dict:
             "originals_unchanged": True,
         }
         _write(work / "quality_report.json", report)
+        if dataset is not None:
+            _write(work / "DATASET.json", collection_info(dataset, "conversion"))
         _write(
             work / "MANIFEST.json",
             {

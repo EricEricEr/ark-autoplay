@@ -145,3 +145,44 @@ def test_unicode_temp_uses_ascii_cache_without_deleting_collision(
     with pytest.raises(RuntimeError, match="拒绝覆盖"):
         resolve_narrow_path(occupied_target)
     assert marker.read_text(encoding="utf-8") == "untouched"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows路径兼容")
+def test_existing_temp_alias_survives_unwritable_temp_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """临时根无法新写入时，仍复用其中已核验的兼容链接，不依赖写入探测。"""
+    import hashlib
+    import subprocess
+    import tempfile
+
+    target = tmp_path / "原有日志？"
+    target.mkdir()
+    digest = hashlib.sha1(str(target.resolve()).encode("utf-8")).hexdigest()[:10]
+    cache = Path("Z:/synthetic-existing-cache")
+    alias = cache / f"arkmaa_{digest}"
+    monkeypatch.setenv("TEMP", str(cache))
+    monkeypatch.delenv("TMPDIR", raising=False)
+    monkeypatch.delenv("TMP", raising=False)
+    monkeypatch.delenv("PROGRAMDATA", raising=False)
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path / "临时回退"))
+    monkeypatch.setattr("bridge.maa_driver._win32_short_name", lambda _: None)
+    mkdir = Path.mkdir
+    monkeypatch.setattr(
+        Path,
+        "mkdir",
+        lambda path, *a, **k: None if path == cache else mkdir(path, *a, **k),
+    )
+    monkeypatch.setattr(os.path, "lexists", lambda path: Path(path) == alias)
+    monkeypatch.setattr(os.path, "isjunction", lambda path: Path(path) == alias)
+    monkeypatch.setattr(
+        os.path,
+        "samefile",
+        lambda first, second: Path(first) == alias and Path(second) == target,
+    )
+
+    def no_new_link(*args, **kwargs):
+        pytest.fail("已有兼容链接可复用，不应再创建链接")
+
+    monkeypatch.setattr(subprocess, "run", no_new_link)
+    assert resolve_narrow_path(target) == str(alias)

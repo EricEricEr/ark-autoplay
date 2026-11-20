@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from bridge.candidate_coverage import execution_key
+from bridge.collection_origin import PRESCRIBED, collection_info
 from bridge.collection_quality import collection_status
 
 from .discovery import instance_config as instance_config
@@ -298,6 +299,7 @@ def episode(spec_path: Path) -> int:
 
     def save_result(summary: dict) -> None:
         summary.update(
+            cloud_task_id=entry["source"].get("cloud_task_id", ""),
             job_id=entry["source"]["job_id"],
             execution_key=execution_key(entry["source"]),
             stage_code=entry["maa_job"]["stage_name"],
@@ -305,6 +307,7 @@ def episode(spec_path: Path) -> int:
             attempt_id=spec.get("attempt_id"),
             receipt_complete=True,
             completed_at=now(),
+            collection=collection_info(PRESCRIBED, "job_replay"),
         )
         write_json(result_path, summary)
         health.close()

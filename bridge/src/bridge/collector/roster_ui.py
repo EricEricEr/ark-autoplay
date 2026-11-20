@@ -92,6 +92,8 @@ class ScanWindow(tk.Toplevel):
                 env=child_environment(),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+            with service.auxiliary_lock:
+                service.auxiliary.add(self.process)
             self.after(400, self.poll)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.transient(master)
@@ -160,6 +162,10 @@ class ScanWindow(tk.Toplevel):
                 self.process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self.process.kill()
+                self.process.wait(timeout=5)
+        if self.process:
+            with self.service.auxiliary_lock:
+                self.service.auxiliary.discard(self.process)
         if hasattr(self, "log"):
             self.log.close()
         self.destroy()

@@ -49,6 +49,13 @@ def main(argv: list[str] | None = None) -> int:
         checks["node_runtime"] = bool(find_installations(Settings())["node_path"])
         checks["tk_runtime"] = bool(tkinter.Tcl().eval("info patchlevel"))
         checks["native_library_loader"] = callable(ctypes.util.find_library)
+        from bridge.cloud.protocol import endpoint
+
+        from .cloud_sync import CloudSync
+
+        checks["cloud_components"] = callable(CloudSync) and bool(
+            endpoint("http://127.0.0.1")
+        )
         write_json(args.self_test, {"passed": all(checks.values()), "checks": checks})
         return 0 if all(checks.values()) else 2
     if args.convert:

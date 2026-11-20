@@ -62,6 +62,14 @@ def stamp_execution_identity(entry: dict[str, Any]) -> dict[str, Any]:
 def _requirements(option: dict, owned: dict) -> tuple[list[str], list[str]]:
     """只排除已知不满足；缺失练度明确列为待核验，不伪造为满足。"""
     req = option.get("req") or option.get("requirements") or {}
+    skill_slot = option.get("skill") or 0
+    skills = owned.get("skills") or (owned.get("extra") or {}).get("skills")
+    if isinstance(skill_slot, int) and skill_slot > 0 and isinstance(skills, list):
+        owned = dict(owned)
+        selected = skills[skill_slot - 1] if skill_slot <= len(skills) else {}
+        owned["skill_level"] = (
+            selected.get("skill_level") if isinstance(selected, dict) else None
+        )
     failed, unknown = [], []
     for field, own_field in (
         ("elite", "elite"),

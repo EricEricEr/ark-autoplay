@@ -74,7 +74,7 @@ def test_final_episode_recovers_crash_between_episode_and_receipt(tmp_path):
         tmp_path / "episodes/SYN/job/episode.json",
         {
             "source": {"collector_attempt_id": "SYN_ATTEMPT"},
-            "stage_code": "SYN-1",
+            "stage_code": "0-1",
             "battle_result": "win",
             "battle_states": {"n": 2},
             "copilot_actions": 1,

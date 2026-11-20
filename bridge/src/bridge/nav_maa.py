@@ -203,7 +203,11 @@ def _tap_camp_entry(driver: MaaDriver, stage_code: str) -> None:
 
 
 def _endpoint_briefing_ok(
-    driver: MaaDriver, endpoint_cfg: dict[str, Any], stage_code: str
+    driver: MaaDriver,
+    endpoint_cfg: dict[str, Any],
+    stage_code: str,
+    *,
+    requested_mode: str = "",
 ) -> bool:
     """终点屏校验：按请求难度验开始按钮；截图异常按不通过处理。
 
@@ -221,7 +225,7 @@ def _endpoint_briefing_ok(
             flush=True,
         )
         return False
-    hard_mode = stage_code.endswith("-Hard")
+    hard_mode = stage_code.endswith("-Hard") or requested_mode == "challenge"
     ok = briefing_button_ok(
         img,
         endpoint_cfg["region"],
@@ -238,12 +242,61 @@ def _endpoint_briefing_ok(
     return ok
 
 
+def _completed_task(evt: Any) -> str:
+    """只采信完成回执；开始过某一步不代表已选中该模式。"""
+    if evt.msg != "SubTaskCompleted":
+        return ""
+    details = evt.details if isinstance(evt.details, dict) else {}
+    nested = details.get("details")
+    nested = nested if isinstance(nested, dict) else {}
+    return str(
+        nested.get("task")
+        or details.get("task")
+        or nested.get("cur_task")
+        or details.get("cur_task")
+        or ""
+    ).rsplit("@", 1)[-1]
+
+
+def _select_stage_mode(
+    driver: MaaDriver,
+    plan: dict,
+    timeout_s: float,
+    watchdog: BlockerSentry | None,
+) -> bool:
+    """复用MAA既有模板切换突袭，确认回执缺失或异常时拒绝开打。"""
+    if not wait_idle(driver, timeout_s=timeout_s):
+        return False
+    if not driver.append_task("Custom", {"task_names": plan["select_tasks"]}):
+        return False
+    mark = driver.mark()
+    if not driver.start():
+        return False
+    confirmed = False
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if watchdog is not None:
+            watchdog.poll()
+        events, mark = driver.events_since(mark)
+        for evt in events:
+            confirmed |= _completed_task(evt) == plan["selection_confirm"]
+            if evt.msg in ("TaskChainError", "TaskChainStopped"):
+                return False
+            if evt.msg in ("TaskChainCompleted", "AllTasksCompleted"):
+                return confirmed and wait_idle(driver, timeout_s=timeout_s)
+        time.sleep(0.15)
+    driver.stop()
+    wait_idle(driver, timeout_s=timeout_s)
+    return False
+
+
 def navigate_only(
     driver: MaaDriver,
     stage_code: str,
     timeout_s: float = 180.0,
     watchdog: BlockerSentry | None = None,
     endpoint_cfg: dict[str, Any] | None = None,
+    mode_plan: dict | None = None,
 ) -> bool:
     """把游戏从主页导航到 ``stage_code`` 的准备界面，**不开打、不碰代理**。
 
@@ -281,7 +334,11 @@ def navigate_only(
     """
     import os as _os
 
+    if mode_plan is not None and (mode_plan["reason"] or endpoint_cfg is None):
+        raise NavigationError("作战模式缺少可核验的入口或准备页校验配置")
     if _os.environ.get("ARK_NAV_SKIP") == "1":
+        if mode_plan is not None:
+            raise NavigationError("跳过导航无法提供作战模式回执，拒绝自动采集")
         # 人工把游戏停在目标关卡的准备界面时用（2026-10-14 加入）：
         # 直接认为导航已完成，避免 MAA 把用户摆好的界面挪走。
         print(
@@ -318,6 +375,7 @@ def navigate_only(
             f"append_task(Fight, nav_only=True) 返回 0: {stage_code}"
             "（关卡名不被 MAA 接受，或 MaaCore 未打 patch 0002）"
         )
+    mark = driver.mark()
     if not driver.start():
         # 上一个任务链尚未完全空闲时 start() 会直接返回 False。
         # 实测：连续「StartUp → Fight」时若不等 AllTasksCompleted，
@@ -329,15 +387,16 @@ def navigate_only(
         if not driver.start():
             return False
 
-    mark = driver.mark()
     t_start = time.monotonic()
     deadline = t_start + timeout_s
     home_fallback_warned = False
+    completed_tasks: set[str] = set()
     while time.monotonic() < deadline:
         if watchdog is not None:
             watchdog.poll()
         evts, mark = driver.events_since(mark)
         for evt in evts:
+            completed_tasks.add(_completed_task(evt))
             # Home 兜底分支告警（统计用途，warn 级；出现即高度疑似假成功，
             # 与终点屏校验联动——见 _endpoint_briefing_ok 的 RCA 引用）。
             if not home_fallback_warned:
@@ -352,12 +411,52 @@ def navigate_only(
                         flush=True,
                     )
             if evt.msg in ("TaskChainCompleted", "AllTasksCompleted"):
+                if mode_plan is not None:
+                    required = mode_plan["navigation_confirm"]
+                    if required and required not in completed_tasks:
+                        # 已选中的环境可能由 MAA 的 Return 分支退出选择器；
+                        # 此时必须另外识别当前环境文字，并继续核对准备页按钮。
+                        verification = {
+                            "EnterChapterDifficultyHard": (
+                                "ArkMode@VerifyTough",
+                                "VerifyTough",
+                            ),
+                            "EnterChapterDifficultyNormal": (
+                                "ArkMode@VerifyStandard",
+                                "VerifyStandard",
+                            ),
+                        }.get(required)
+                        if verification is None or not _select_stage_mode(
+                            driver,
+                            {
+                                "select_tasks": [verification[0]],
+                                "selection_confirm": verification[1],
+                            },
+                            min(timeout_s, 12.0),
+                            watchdog,
+                        ):
+                            print(
+                                f"[nav] mode_confirmation_missing: {required}",
+                                flush=True,
+                            )
+                            return False
+                        print(
+                            f"[nav] 当前作战环境已通过文字识别复验：{verification[1]}",
+                            flush=True,
+                        )
+                    if mode_plan["select_tasks"] and not _select_stage_mode(
+                        driver, mode_plan, timeout_s, watchdog
+                    ):
+                        return False
                 # 2026-10-14：剿灭兜底即使"完成"也必须点选，否则会静默留在旧图。
                 if camp_fallback and stage_code in _CAMP_ENTRY_Y:
                     _tap_camp_entry(driver, stage_code)
                 # 终点屏校验（方案 A）：链完成≠到 briefing，见 docstring 说明
                 elif endpoint_cfg is not None and not _endpoint_briefing_ok(
-                    driver, endpoint_cfg, stage_code
+                    driver,
+                    endpoint_cfg,
+                    stage_code,
+                    requested_mode=mode_plan["mode"] if mode_plan else "",
                 ):
                     return False
                 wait_idle(driver, timeout_s=20.0)

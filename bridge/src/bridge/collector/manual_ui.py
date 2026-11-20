@@ -7,6 +7,8 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
+from bridge.collection_origin import DATASET_LABELS, EVERYDAY, PRESCRIBED
+
 from .exporting import export_data
 from .service import CollectorService
 
@@ -20,8 +22,11 @@ class ManualWindow(tk.Toplevel):
         self.service = service
         self.title("采集玩家手动操作")
         scale = getattr(master, "ui_scale", 1.0)
-        self.geometry(f"{int(700 * scale)}x{int(500 * scale)}")
+        self.geometry(f"{int(700 * scale)}x{int(570 * scale)}")
         self.stage = tk.StringVar()
+        self.dataset = tk.StringVar(
+            value=service.settings.extras.get("manual_dataset", EVERYDAY)
+        )
         self.progress = tk.StringVar(value="尚未开始录制")
         self.detail = tk.StringVar(
             value="请先在主窗口设置中选择非C盘数据目录和所选MuMu。"
@@ -38,6 +43,18 @@ class ManualWindow(tk.Toplevel):
             wraplength=580,
             justify="left",
         ).pack(padx=25, anchor="w")
+        purposes = ttk.LabelFrame(self, text="本次录制用途（开始后固定）")
+        purposes.pack(fill="x", padx=25, pady=(12, 0))
+        self.dataset_buttons = []
+        for dataset, text in (
+            (EVERYDAY, "日常游玩留存"),
+            (PRESCRIBED, "按设定采集（人工示范）"),
+        ):
+            button = ttk.Radiobutton(
+                purposes, text=text, variable=self.dataset, value=dataset
+            )
+            button.pack(side="left", padx=10, pady=8)
+            self.dataset_buttons.append(button)
         row = ttk.Frame(self)
         row.pack(fill="x", padx=25, pady=18)
         ttk.Label(row, text="关卡备注（可留空）").pack(side="left")
@@ -80,10 +97,17 @@ class ManualWindow(tk.Toplevel):
 
     def start(self) -> None:
         """启动旁路读取，不消耗理智，不请求游戏输入。"""
+        if getattr(self.master, "running_action", False):
+            messagebox.showinfo(
+                "正在处理", "请等待干员扫描或导出完成后，再开始录制。", parent=self
+            )
+            return
         try:
-            self.service.start_manual(self.stage.get().strip())
+            self.service.start_manual(
+                self.stage.get().strip(), dataset=self.dataset.get()
+            )
         except Exception as error:
-            messagebox.showerror("录制未开始", str(error), parent=self)
+            self.master.error(error)
 
     def stop(self) -> None:
         """仅结束录制，游戏继续由玩家控制。"""
@@ -97,20 +121,24 @@ class ManualWindow(tk.Toplevel):
                 "请先结束录制", "等待结算或停止录制后再导出。", parent=self
             )
             return
+        dataset = self.dataset.get()
+        root = self.service.capture_root(dataset)
         filename = filedialog.asksaveasfilename(
             parent=self,
             title="保存手动操作与画面",
             defaultextension=".zip",
-            initialfile="玩家手动操作数据.zip",
+            initialfile=f"{DATASET_LABELS[dataset]}-手动数据.zip",
             filetypes=[("ZIP", "*.zip")],
         )
         if filename:
             self.master.background(
                 lambda: export_data(
-                    self.service.data_root(),
+                    root,
                     Path(filename),
                     include_images=True,
                     manual_only=True,
+                    dataset=dataset,
+                    cancelled=self.service.closing.is_set,
                 ),
                 lambda value: messagebox.showinfo(
                     "已导出", f"已保存{value['files']}个文件，原件保留。", parent=self
@@ -126,7 +154,10 @@ class ManualWindow(tk.Toplevel):
             state = self.service.status()
             manual = bool(state.get("manual"))
             active = self.service.is_running()
-            self.start_button.configure(state="disabled" if active else "normal")
+            busy = active or getattr(self.master, "running_action", False)
+            self.start_button.configure(state="disabled" if busy else "normal")
+            for button in self.dataset_buttons:
+                button.configure(state="disabled" if active else "normal")
             self.stop_button.configure(
                 state="normal" if active and manual else "disabled"
             )
@@ -141,7 +172,11 @@ class ManualWindow(tk.Toplevel):
                     result
                 )
                 self.detail.set(
-                    state.get("message", "")
+                    DATASET_LABELS.get(
+                        (state.get("collection") or {}).get("dataset"), "未分类"
+                    )
+                    + "；"
+                    + state.get("message", "")
                     + (f"；观测结算：{result}" if result else "")
                 )
         except (OSError, ValueError):

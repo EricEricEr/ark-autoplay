@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from bridge.candidate_coverage import execution_key
+from bridge.collection_origin import PRESCRIBED, collection_info
 from bridge.copilot_schema import MAA_ACTION_TYPES, canonical_action_type
 from bridge.replay_controller import dataset_record_to_job_entry
 from bridge.source_originals import missing_runtime_fields
@@ -116,6 +117,7 @@ def import_queue(source: Path, data_root: Path) -> tuple[Path, dict[str, Any]]:
         path,
         {
             "jobs": jobs,
+            "collection": collection_info(PRESCRIBED, "job_replay"),
             "source_file_sha256": digest,
             "title": str(metadata.get("title") or source.stem),
         },

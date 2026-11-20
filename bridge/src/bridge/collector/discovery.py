@@ -12,6 +12,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from bridge.battle_lifecycle import BattleLifecycleObserver
+
 from .storage import Settings
 
 
@@ -204,13 +206,17 @@ def runtime_hash(directory: Path) -> str:
 
 def check_runtime(directory: Path) -> dict[str, Any]:
     """使用维护者登记的采集DLL摘要核验，不能只凭文件夹名字认定已打补丁。"""
-    required = [
-        directory / "MaaCore.dll",
-        directory / "Python/asst/asst.py",
-        directory / "resource",
-    ]
-    if not all(item.exists() for item in required):
-        raise ValueError("这里不是完整的采集运行库，请选择包含 MaaCore.dll 的文件夹")
+    if not (
+        (directory / "MaaCore.dll").is_file()
+        and (directory / "Python/asst/asst.py").is_file()
+        and (directory / "resource").is_dir()
+    ):
+        raise ValueError(
+            f"采集运行库目录无效：{directory}\n"
+            "请在‘任务与设置 → 采集运行库’选择配套运行库的根文件夹，"
+            "里面应直接包含 MaaCore.dll、resource、Python。"
+            "数据保存目录和采集助手软件目录不能代替运行库。"
+        )
     reference = Path(__file__).parent / "resources/runtime_compatibility.json"
     known = json.loads(reference.read_text(encoding="utf-8"))
     digest = runtime_hash(directory)
@@ -218,6 +224,7 @@ def check_runtime(directory: Path) -> dict[str, Any]:
         raise ValueError(
             "该运行库不是此软件配套的采集版本，请使用维护者提供的采集运行库"
         )
+    BattleLifecycleObserver(directory)
     return {"core_sha256": digest, "version": known["display_version"]}
 
 

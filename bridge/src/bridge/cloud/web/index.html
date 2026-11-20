@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>方舟采集进度</title>
+  <link rel="stylesheet" href="/progress.css?v=20261028-complete-catalog">
+  <script defer src="/progress.js?v=20261028-complete-catalog"></script>
+</head>
+<body>
+  <header class="topbar"><div class="shell brand"><span class="brand-mark" aria-hidden="true">采</span><span>方舟数据采集<span class="brand-sub">公开进度</span></span><span class="live"><span class="dot"></span><span id="connection">正在连接</span></span></div></header>
+  <main class="shell">
+    <section class="intro"><div><p class="eyebrow">明日方舟 · 数据协作</p><h1>采集进度总览</h1><p class="intro-text">查看关卡覆盖、任务执行与资料验收进度。账号资料和采集原件保持私有。</p></div><div class="refresh-area"><span id="updated">等待首次更新</span><button id="refresh" type="button">立即刷新 <span aria-hidden="true">↻</span></button></div></section>
+    <nav class="tabs" aria-label="数据用途"><button class="tab active" data-dataset="prescribed" aria-pressed="true">按设定采集</button><button class="tab" data-dataset="everyday" aria-pressed="false">日常游玩留存</button><button class="tab" data-dataset="unclassified" aria-pressed="false">历史未分类</button></nav>
+    <section class="metrics" aria-label="采集概况">
+      <article class="metric primary"><span>结构验收通过</span><strong id="accepted">—</strong><small>含已导入的历史验收资料</small></article>
+      <article class="metric"><span>新回传资料</span><strong id="attempted">—</strong><small>服务器已完整接收</small></article>
+      <article class="metric"><span>在途作业</span><strong id="in_flight">—</strong><small>已分配，尚未回报完成</small></article>
+      <article class="metric"><span>待复核资料</span><strong id="review">—</strong><small>失败、未知或尚未通过结构检查</small></article>
+    </section>
+    <section class="coverage panel"><div><h2>关卡覆盖</h2><p><strong id="covered">—</strong> 个关卡条目已有通过结构验收的资料 <span class="soft">/ 目录共 <span id="catalog">—</span> 个关卡条目</span></p></div><div class="coverage-track" role="progressbar" aria-label="关卡覆盖比例" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="coverage-fill"></span></div></section>
+    <section class="panel stage-panel"><div class="table-heading"><div><h2>各关卡进度</h2><p>主线按章节排列，活动按首次开放时间分组。</p></div><label class="search"><span class="sr-only">搜索关卡</span><input id="search" type="search" placeholder="搜索关卡、活动或模式" autocomplete="off"></label></div>
+      <div class="table-controls"><span class="page-position">每页100条<span class="column-hint"> · 双列50行</span></span><nav class="pagination" aria-label="表格上方分页"><button type="button" data-page-action="previous" disabled>上一页</button><label><span class="sr-only">上方页码跳转</span><select id="page-top" class="page-select" aria-controls="stages" disabled><option>第1页</option></select></label><button type="button" data-page-action="next" disabled>下一页</button></nav></div>
+      <div class="table-scroll"><table class="stage-table"><colgroup><col class="stage-title-column"><col class="stage-number-column" span="4"><col class="stage-title-column"><col class="stage-number-column" span="4"></colgroup><thead><tr><th scope="col">关卡</th><th scope="col">结构验收</th><th scope="col">新回传</th><th scope="col">胜利记录</th><th scope="col">在途</th><th scope="col" class="stage-group-start">关卡</th><th scope="col">结构验收</th><th scope="col">新回传</th><th scope="col">胜利记录</th><th scope="col">在途</th></tr></thead><tbody id="stages"></tbody></table></div><p id="empty" class="empty" hidden>暂时没有关卡资料。维护者导入作业目录后会在这里显示。</p>
+      <div class="table-controls bottom-controls"><span id="shown">—</span><nav class="pagination" aria-label="表格下方分页"><button type="button" data-page-action="previous" disabled>上一页</button><label><span class="sr-only">下方页码跳转</span><select id="page-bottom" class="page-select" aria-controls="stages" disabled><option>第1页</option></select></label><button type="button" data-page-action="next" disabled>下一页</button></nav></div><div class="table-footer"><span>搜索覆盖全部关卡</span><span>页面每30秒自动更新</span></div></section>
+    <footer><p>目录包含尚无作业或采集记录的关卡，其进度显示为0。不同关卡、难度及作战环境分别统计，同名活动各期保留独立条目。“胜利记录”依据采集结果元数据，不代表模型已能自主通关。</p><p>本页仅展示汇总计数，不展示采集账号、练度、昵称、凭据或原始图像。</p></footer>
+  </main>
+</body>
+</html>

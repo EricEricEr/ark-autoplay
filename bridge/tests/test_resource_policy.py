@@ -19,7 +19,7 @@ from bridge.resource_policy import (
 
 def test_missing_permission_is_denied_and_defaults_do_not_use_supplies() -> None:
     assert not originite_allowed({})
-    safe = protect_task_params("Fight", {"stage": "SYN-1"})
+    safe = protect_task_params("Fight", {"stage": "0-1"})
     assert safe["stone"] == safe["medicine"] == safe["expiring_medicine"] == 0
     assert safe["medicine_expire_days"] == 0
     assert safe_copilot_params()["use_sanity_potion"] is False
@@ -39,9 +39,9 @@ def test_bad_stone_count_is_not_forwarded(count: Any) -> None:
 
 def test_opt_in_only_preserves_an_explicit_request_and_does_not_add_one() -> None:
     assert originite_allowed({"resource_policy": {"allow_originite": True}})
-    request = {"stage": "SYN-1", "stone": 2}
+    request = {"stage": "0-1", "stone": 2}
     assert protect_task_params("Fight", request, allow_originite=True)["stone"] == 2
-    assert request == {"stage": "SYN-1", "stone": 2}
+    assert request == {"stage": "0-1", "stone": 2}
     assert protect_task_params("Fight", {}, allow_originite=True)["stone"] == 0
 
 
@@ -67,7 +67,7 @@ def test_driver_blocks_both_initial_and_updated_paid_requests_before_sdk() -> No
     with pytest.raises(PermissionError):
         safe_copilot_params({"stone": 1})
     assert sdk.calls == []
-    assert driver.append_task("Fight", {"stage": "SYN-1"}) == 1
+    assert driver.append_task("Fight", {"stage": "0-1"}) == 1
     assert sdk.calls[0][1]["stone"] == 0
 
 

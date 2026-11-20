@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from bridge.candidate_coverage import execution_key
+from bridge.collection_origin import PRESCRIBED, collection_info, dataset_marker
 from bridge.data_paths import data_path
 
 from .resilience import NeedsUser, account_key, reconcile, unhealthy, writable_probe
@@ -46,6 +47,9 @@ def run(spec_path: Path, runtime: Any) -> int:
         "valid": 0,
         "review": 0,
         "demo": settings.demo,
+        "collection": None
+        if spec.get("conversion_only")
+        else collection_info(PRESCRIBED, "job_replay"),
     }
     lock, finished, storage_failed = (
         threading.Lock(),
@@ -122,6 +126,12 @@ def run(spec_path: Path, runtime: Any) -> int:
             if not profile_lease.acquire():
                 raise NeedsUser("本档案已有任务，请回到原窗口查看")
         check_storage()
+        if (
+            not settings.demo
+            and not spec.get("conversion_only")
+            and dataset_marker(data) not in (None, PRESCRIBED)
+        ):
+            raise ValueError("自动作业只能写入‘按设定采集’数据集")
         if spec.get("conversion_only"):
             from .conversion import run_conversion
 
@@ -140,9 +150,16 @@ def run(spec_path: Path, runtime: Any) -> int:
         if not lease.acquire():
             raise NeedsUser("所选模拟器已有采集任务，请回到原窗口查看进度")
         _, entries = load_queue(Path(settings.queue_file))
+        history = []
+        if spec.get("legacy_data_root"):
+            legacy = data_path(spec["legacy_data_root"])
+            if not data.resolve().is_relative_to(legacy / "datasets"):
+                raise ValueError("历史账本必须属于当前所选数据位置")
+            history.extend(reconcile(legacy, account, demo=settings.demo))
+        history.extend(reconcile(data, account, demo=settings.demo))
         previous = {
             row["execution_key"]: row
-            for row in reconcile(data, account, demo=settings.demo)
+            for row in history
             if row.get("collector_account") == account and row.get("execution_key")
         }
         if not spec.get("restart_all"):
@@ -295,6 +312,7 @@ def run(spec_path: Path, runtime: Any) -> int:
                             diagnostic_error=fatal.get("error"),
                         )
                 summary.update(
+                    cloud_task_id=entry["source"].get("cloud_task_id", ""),
                     execution_key=execution_key(entry["source"]),
                     job_id=entry["source"]["job_id"],
                     stage_code=entry["maa_job"]["stage_name"],
@@ -302,6 +320,7 @@ def run(spec_path: Path, runtime: Any) -> int:
                     completed_at=now(),
                     attempt_id=attempt,
                     receipt_complete=True,
+                    collection=collection_info(PRESCRIBED, "job_replay"),
                 )
                 if summary.get("storage_error"):
                     raise OSError(summary.get("error", "采集数据无法写入"))
@@ -339,6 +358,34 @@ def run(spec_path: Path, runtime: Any) -> int:
                     last_result=summary,
                 )
                 completed = True
+            if (
+                completed
+                and not stopping()
+                and settings.extras.get("cloud", {}).get("enabled")
+                and spec.get("profile_home")
+                and not settings.demo
+            ):
+                try:
+                    from .cloud_sync import CloudSync
+
+                    result = CloudSync(
+                        settings, Path(spec["profile_home"]), cancelled=stopping
+                    ).synchronize()
+                    if result.get("queue_file"):
+                        _, incoming = load_queue(Path(result["queue_file"]))
+                        known = {row["source"].get("cloud_task_id") for row in entries}
+                        added = [
+                            row
+                            for row in incoming
+                            if row["source"].get("cloud_task_id") not in known
+                        ]
+                        entries.extend(added)
+                        if added:
+                            update(
+                                total=len(entries), message="已在局末接续新的云端任务"
+                            )
+                except (OSError, ValueError, RuntimeError) as error:
+                    update(cloud_message=str(error))
         if storage_failed.is_set():
             check_storage()
         if stopping():

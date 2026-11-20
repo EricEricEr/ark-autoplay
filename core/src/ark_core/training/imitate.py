@@ -180,6 +180,19 @@ def shift_history(
     h_dir = torch.cat([bos, batch["dir"][:, :-1]], dim=1)
     # 历史格子：用索引归一到 [0,1) 作为占位（真实 (r,c) 换算见 encode_episode）
     h_cell_idx = torch.cat([bos, batch["cell"][:, :-1]], dim=1).float()
+    reset = batch.get("history_reset")
+    if reset is not None:
+        if (
+            not isinstance(reset, torch.Tensor)
+            or reset.shape != batch["type"].shape
+            or reset.dtype != torch.bool
+        ):
+            raise ValueError("动作历史重置掩码形状或类型无效")
+        # 稀疏整局中的未标注间隔不等于已知动作历史；保留真实观测，重置历史动作输入。
+        h_type = h_type.masked_fill(reset, len(ACTION_TYPES))
+        h_target = h_target.masked_fill(reset, 0)
+        h_dir = h_dir.masked_fill(reset, 0)
+        h_cell_idx = h_cell_idx.masked_fill(reset, 0)
     h_cell = torch.stack([h_cell_idx / 400.0, torch.zeros_like(h_cell_idx)], dim=-1)
     return h_type, h_target, h_cell, h_dir
 

@@ -1,4 +1,18 @@
 {
+    "ArkMode@VerifyTough": {
+        "algorithm": "OcrDetect",
+        "text": ["磨难"],
+        "roi": [820, 65, 95, 75],
+        "action": "DoNothing",
+        "next": []
+    },
+    "ArkMode@VerifyStandard": {
+        "algorithm": "OcrDetect",
+        "text": ["标准"],
+        "roi": [820, 65, 95, 75],
+        "action": "DoNothing",
+        "next": []
+    },
     "ArkBattle@StoryEntry": {
         "algorithm": "JustReturn",
         "next": ["ArkBattle@StoryConfirmText", "ArkBattle@SkipStory", "Stop"]

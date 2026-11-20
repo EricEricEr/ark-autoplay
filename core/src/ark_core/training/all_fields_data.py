@@ -11,6 +11,7 @@ from typing import Any
 
 import numpy as np
 
+from .collection_sources import COLLECTION_DATASETS, collection_dataset
 from .imitation_data import Vocab, _load_featvec, _load_stagefeat
 from .state_action_data import (
     STATE_DIM,
@@ -83,7 +84,9 @@ def observed_state(
     return values, mask
 
 
-def load_sources(manifest: Path) -> list[dict[str, Any]]:
+def load_sources(
+    manifest: Path, *, collection_datasets: list[str] | None = None
+) -> list[dict[str, Any]]:
     """读取完整冻结清单；每份记录保留独立身份和各原件摘要。"""
     rows = json.loads(manifest.read_text(encoding="utf-8"))
     sources = []
@@ -104,11 +107,26 @@ def load_sources(manifest: Path) -> list[dict[str, Any]]:
             "events": read_jsonl(directory / "action_events.jsonl"),
             "directory": directory,
             "stage_id": str(meta.get("stage_id") or directory.parent.name),
+            "collection_dataset": collection_dataset(meta),
         }
         source["id"] = f"{index}:" + hashlib.sha256(str(directory).encode()).hexdigest()[:20]
         sources.append(source)
     if len({source["id"] for source in sources}) != len(rows):
         raise ValueError("资料身份重复，拒绝遗漏或合并记录")
+    kinds = {source["collection_dataset"] for source in sources}
+    if collection_datasets is None:
+        if len(kinds) > 1:
+            raise ValueError("清单包含不同采集用途，请显式设置collection_datasets；不得自动混用")
+    else:
+        if not collection_datasets or any(
+            kind not in COLLECTION_DATASETS for kind in collection_datasets
+        ):
+            raise ValueError("collection_datasets必须显式列出有效采集用途")
+        sources = [
+            source for source in sources if source["collection_dataset"] in collection_datasets
+        ]
+        if not sources:
+            raise ValueError("所选采集数据集没有资料")
     return sources
 
 
@@ -185,6 +203,7 @@ def encode_sources(
         meta = source["meta"]
         record.update(
             coverage_id=source["id"],
+            collection_dataset=source.get("collection_dataset", collection_dataset(meta)),
             policy_allowed=bool(source["eligible"] and len(record["type"])),
             legacy=bool(source.get("legacy")),
             outcome={"win": 0, "lost": 1}.get(meta.get("battle_result"), -1),
@@ -228,6 +247,7 @@ def encode_sources(
         records.append(record)
     report = {
         "records": len(records),
+        "collection_datasets": dict(Counter(record["collection_dataset"] for record in records)),
         "state_records": sum(bool(len(r["observed_states"])) for r in records),
         "static_only_records": sum(not len(r["observed_states"]) for r in records),
         "policy_records": sum(r["policy_allowed"] for r in records),

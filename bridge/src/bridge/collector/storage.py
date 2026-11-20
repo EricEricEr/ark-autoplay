@@ -24,6 +24,16 @@ def now() -> str:
 
 def app_home() -> Path:
     """设置与登录态只放在当前用户的应用数据目录。"""
+    if getattr(sys, "frozen", False):
+        marker = Path(sys.executable).parent / "collector-profile.local.json"
+        try:
+            value = json.loads(marker.read_text(encoding="utf-8"))
+            user = hashlib.sha256(str(Path.home()).encode()).hexdigest()
+            selected = Path(value["profile_home"])
+            if value.get("user") == user and selected.is_absolute():
+                return selected
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
     return (
         Path(os.environ.get("LOCALAPPDATA", Path.home() / ".local" / "share"))
         / "ArkCollector"
@@ -154,6 +164,9 @@ class Settings:
         if self.account_binding and self.account_binding != identifier:
             self.allow_originite = self.allow_medicine = False
             self.resource_authorized_at = ""
+            if self.extras.get("cloud", {}).get("enabled"):
+                self.queue_file = ""
+                self.last_run_dir = ""
         self.account_binding = identifier
 
 

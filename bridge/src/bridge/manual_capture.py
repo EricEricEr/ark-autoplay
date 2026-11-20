@@ -15,7 +15,14 @@ from pathlib import Path
 from PIL import Image
 
 from bridge.battle_lifecycle import BattleLifecycleObserver, LifecycleObservation
+from bridge.collection_origin import (
+    UNCLASSIFIED,
+    collection_info,
+    collection_of,
+    dataset_marker,
+)
 from bridge.collector.discovery import validate_address
+from bridge.collector.resilience import account_key
 from bridge.collector.storage import (
     DeviceLease,
     Settings,
@@ -33,7 +40,14 @@ class ManualSession:
     """原图、原始输入和触点轨迹同轴保存；未知语义与不完整记录保持缺失。"""
 
     def __init__(
-        self, directory: Path, stage_label: str, devices: list[dict], config: dict
+        self,
+        directory: Path,
+        stage_label: str,
+        devices: list[dict],
+        config: dict,
+        *,
+        dataset: str = UNCLASSIFIED,
+        collector_account: str = "",
     ):
         self.directory = directory
         (directory / "shots").mkdir(parents=True, exist_ok=False)
@@ -47,9 +61,11 @@ class ManualSession:
         self.terminal_reason: str | None = None
         self.candidate: str | None = None
         self.meta = {
+            "collector_account": collector_account,
             "schema": "manual_session/1",
             "session_id": directory.name,
             "source": "player_manual",
+            "collection": collection_info(dataset, "manual_observation"),
             "operator_source": "user_declared",
             "input_capture": "android_getevent",
             "stage_label": stage_label or None,
@@ -157,8 +173,10 @@ class ManualSession:
                 "incomplete_gestures": self.incomplete,
                 "input_loss_events": self.input_loss_events,
                 "no_input_loss_observed": not failed
+                and bool(self.events)
                 and not self.input_loss_events
                 and not self.incomplete,
+                "input_capture_verified": bool(self.events),
                 "battle_observed": self.active_seen,
                 "policy_imitation_ready": False,
             }
@@ -180,8 +198,11 @@ def foreground_package(text: str) -> str | None:
 def run_manual(spec_path: Path) -> int:
     """后台旁路录制一局；停止只关闭自身读取进程，不关闭游戏或其他采集任务。"""
     spec = read_json(spec_path)
+    collection = collection_info(collection_of(spec)["dataset"], "manual_observation")
     settings = Settings(**spec["settings"])
     data = data_path(settings.data_dir)
+    if dataset_marker(data) not in (None, collection["dataset"]):
+        raise ValueError("录制用途与数据集目录不一致，录制未开始")
     directory = data_path(spec["session_dir"])
     if not directory.is_relative_to(data / "manual_sessions"):
         raise ValueError("手动录制目录必须位于所选数据根的manual_sessions中")
@@ -199,12 +220,14 @@ def run_manual(spec_path: Path) -> int:
         "run_token": spec["run_token"],
         "status": "starting",
         "manual": True,
+        "collection": collection,
         "message": "正在准备旁路录制，不会操作游戏",
         "total": 1,
         "attempted": 0,
         "valid": 0,
         "review": 0,
         "current_stage": spec.get("stage_label") or "玩家手动关卡",
+        "input_status": "preparing",
     }
     session: ManualSession | None = None
     processes: list[subprocess.Popen] = []
@@ -249,23 +272,40 @@ def run_manual(spec_path: Path) -> int:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if response.returncode:
-            raise RuntimeError("所选MuMu只读采集命令失败，请检查连接和读取权限")
+            detail = response.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(
+                f"所选MuMu只读采集命令失败（{args[0]}）：{detail[:1000]}"
+            )
         return (
             response.stdout
             if binary
             else response.stdout.decode("utf-8", errors="replace")
         )
 
-    def read_input(process, device):
-        decoder = GestureDecoder(device)
+    def read_input(process, devices):
+        decoders = {device["path"]: GestureDecoder(device) for device in devices}
         try:
             for line in process.stdout:
                 if stopped.is_set():
                     break
-                event = input_event(line, device["path"], stamp())
+                match = re.search(r"(/dev/input/event\d+):", line)
+                path = (
+                    match[1]
+                    if match
+                    else devices[0]["path"]
+                    if len(devices) == 1
+                    else None
+                )
+                if path not in decoders:
+                    if "permission denied" in line.casefold():
+                        raise RuntimeError(
+                            "Android输入设备读取被拒绝，请导出诊断；Windows提权不代表Android读取权限"
+                        )
+                    continue
+                event = input_event(line, path, stamp())
                 if event is None and line.lstrip().startswith("["):
                     event = {
-                        "device": device["path"],
+                        "device": path,
                         "t_ms": stamp(),
                         "code": "UNPARSED",
                         "type": "UNPARSED",
@@ -275,11 +315,18 @@ def run_manual(spec_path: Path) -> int:
                         "device_t_s": None,
                     }
                 if event is not None and capture.is_set():
-                    completed = decoder.feed(event)
+                    completed = decoders[path].feed(event)
                     session.input(event, completed)
+                    update(
+                        input_status="receiving",
+                        manual_events=session.events,
+                        manual_gestures=session.gestures,
+                    )
                     if completed or event["code"] in (
                         "ABS_MT_TRACKING_ID",
                         "BTN_MOUSE",
+                        "BTN_LEFT",
+                        "BTN_TOUCH",
                     ):
                         wake.set()
             if not stopped.is_set():
@@ -289,7 +336,8 @@ def run_manual(spec_path: Path) -> int:
         finally:
             if session:
                 try:
-                    session.orphan(decoder.flush("recording_stopped_or_input_lost"))
+                    for decoder in decoders.values():
+                        session.orphan(decoder.flush("recording_stopped_or_input_lost"))
                 except Exception as error:
                     faults.put(error)
 
@@ -299,6 +347,14 @@ def run_manual(spec_path: Path) -> int:
     try:
         if not profile.acquire() or not device_lease.acquire():
             raise RuntimeError("当前档案或所选MuMu已有采集任务，请先停止自动采集")
+        connection = subprocess.run(
+            [settings.adb_path, "connect", settings.device_addr],
+            capture_output=True,
+            timeout=config["device_call_timeout_s"],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if connection.returncode or command("get-state").strip() != "device":
+            raise RuntimeError("无法连接所选MuMu，请先启动并打开游戏，再开始录制")
         if (
             foreground_package(command("shell", "dumpsys", "activity", "activities"))
             not in config["game_packages"]
@@ -308,35 +364,44 @@ def run_manual(spec_path: Path) -> int:
         if not devices:
             raise RuntimeError("MuMu没有提供可读取的原始输入通道，录制未开始")
         observer = BattleLifecycleObserver(settings.maa_dir)
-        session = ManualSession(directory, spec.get("stage_label", ""), devices, config)
+        session = ManualSession(
+            directory,
+            spec.get("stage_label", ""),
+            devices,
+            config,
+            dataset=collection["dataset"],
+            collector_account=account_key(settings),
+        )
         if settings.roster_file and Path(settings.roster_file).is_file():
             write_json(directory / "roster.json", read_json(Path(settings.roster_file)))
         capture.set()
-        for device in devices:
-            process = subprocess.Popen(
-                [
-                    settings.adb_path,
-                    "-s",
-                    settings.device_addr,
-                    "shell",
-                    "getevent",
-                    "-lt",
-                    device["path"],
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            processes.append(process)
-            thread = threading.Thread(
-                target=read_input, args=(process, device), daemon=True
-            )
-            threads.append(thread)
-            thread.start()
-        update(status="running", message="正在记录玩家操作；请直接在MuMu内操作游戏")
+        process = subprocess.Popen(
+            [
+                settings.adb_path,
+                "-s",
+                settings.device_addr,
+                "shell",
+                "getevent",
+                "-lt",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        processes.append(process)
+        thread = threading.Thread(
+            target=read_input, args=(process, devices), daemon=True
+        )
+        threads.append(thread)
+        thread.start()
+        update(
+            status="running",
+            input_status="waiting_for_input",
+            message="画面录制已开始，等待MuMu内首次输入以确认操作通道",
+        )
         while True:
             if not faults.empty():
                 raise faults.get()
@@ -371,6 +436,9 @@ def run_manual(spec_path: Path) -> int:
                 manual_events=session.events,
                 manual_gestures=session.gestures,
                 battle_observed=session.active_seen,
+                message="正在记录玩家操作；请直接在MuMu内操作游戏"
+                if session.events
+                else "尚未收到操作输入，请在MuMu游戏内点击一次；若持续为0，请导出诊断",
             )
             wake.wait(config["frame_interval_s"])
             wake.clear()
@@ -386,6 +454,7 @@ def run_manual(spec_path: Path) -> int:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 process.kill()
+                process.wait(timeout=5)
         for thread in threads:
             thread.join(timeout=5)
         pulse.join(timeout=5)

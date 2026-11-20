@@ -6,9 +6,19 @@ import hashlib
 import json
 import re
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from bridge.collection_origin import (
+    DATASETS,
+    UNCLASSIFIED,
+    collection_info,
+    collection_of,
+    dataset_directory,
+    dataset_marker,
+    validate_dataset,
+)
 from bridge.data_paths import data_path
 
 from .storage import now
@@ -71,6 +81,9 @@ def export_data(
     diagnostics_home: Path | None = None,
     diagnostics_only: bool = False,
     manual_only: bool = False,
+    dataset: str | None = None,
+    legacy_only: bool = False,
+    cancelled: Callable[[], bool] | None = None,
 ) -> dict[str, int]:
     """创建新ZIP，原件不删改；分享范围由玩家在导出界面明确选择。"""
     if not diagnostics_only:
@@ -78,6 +91,23 @@ def export_data(
     if target.exists():
         raise ValueError("请选择新的导出文件名，已有文件不会被覆盖")
     root = data_root.resolve()
+    if dataset is not None:
+        validate_dataset(dataset)
+        selected = dataset_directory(root, dataset)
+        if selected.is_dir():
+            if not selected.resolve().is_relative_to(root):
+                raise ValueError("数据集目录超出所选数据位置")
+            root = selected.resolve()
+    elif (
+        not diagnostics_only
+        and not legacy_only
+        and any(dataset_directory(root, key).is_dir() for key in DATASETS)
+    ):
+        raise ValueError("请先选择要导出的数据集，按设定采集与日常游玩分别导出")
+    declared = dataset_marker(root)
+    if dataset is not None and declared is not None and dataset != declared:
+        raise ValueError("导出用途与数据集目录声明不一致")
+    file_datasets: dict[str, str] = {}
     allowed = (
         "episodes",
         "episodes_quarantine",
@@ -113,7 +143,11 @@ def export_data(
                 and not manual_only
                 else []
             )
+            if not diagnostics_only and (root / "DATASET.json").is_file():
+                candidates.append(root / "DATASET.json")
             for source in sorted(candidates):
+                if cancelled is not None and cancelled():
+                    raise RuntimeError("导出已取消，原始资料保留")
                 if source.resolve() == target.resolve():
                     continue
                 relative = source.relative_to(root)
@@ -124,6 +158,28 @@ def export_data(
                 ):
                     continue
                 suffix = source.suffix.casefold()
+                purpose = declared or UNCLASSIFIED
+                if (
+                    relative.parts[0] in ("episodes", "episodes_quarantine")
+                    and len(relative.parts) >= 4
+                ):
+                    metadata = root.joinpath(*relative.parts[:3]) / "episode.json"
+                elif (
+                    relative.parts[0] == "manual_sessions" and len(relative.parts) >= 3
+                ):
+                    metadata = root.joinpath(*relative.parts[:2]) / "session.json"
+                else:
+                    metadata = None
+                if metadata is not None and metadata.is_file():
+                    purpose = collection_of(
+                        json.loads(metadata.read_text(encoding="utf-8-sig"))
+                    )["dataset"]
+                    if declared is not None and purpose != declared:
+                        raise ValueError(
+                            "采集记录用途与所在数据集不一致，请保留原件复核"
+                        )
+                if dataset is not None and purpose != dataset:
+                    continue
                 image = suffix in (".png", ".jpg", ".jpeg", ".mp4")
                 if image and not include_images:
                     manual_images_omitted |= relative.parts[0] == "manual_sessions"
@@ -169,39 +225,21 @@ def export_data(
                     payload = ("\n".join(lines) + "\n").encode()
                     counts["redacted_json"] += 1
                 archive.writestr(relative.as_posix(), payload)
+                file_datasets[relative.as_posix()] = purpose
                 manifest[relative.as_posix()] = hashlib.sha256(payload).hexdigest()
                 counts["files"] += 1
                 counts["images"] += int(image)
             if diagnostics_home is not None:
-                for source in sorted((root / "runs").rglob("*")):
-                    if not source.is_file() or not source.resolve().is_relative_to(
-                        root
-                    ):
-                        continue
-                    allowed = (
-                        source.suffix == ".log"
-                        or source.name.endswith(
-                            (".result.json", ".fatal.json", ".notice.json")
-                        )
-                        or source.name in ("status.json", "recovery_events.jsonl")
-                    )
-                    if allowed:
-                        relative = "diagnostics/" + source.relative_to(root).as_posix()
-                        payload = redact_text(
-                            source.read_text(encoding="utf-8", errors="replace"), root
-                        ).encode()
-                        archive.writestr(relative, payload)
-                        manifest[relative] = hashlib.sha256(payload).hexdigest()
-                        counts["files"] += 1
-                for source in (diagnostics_home / "app_errors.log",):
-                    if source.is_file():
-                        relative = "diagnostics/" + source.name
-                        payload = redact_text(
-                            source.read_text(encoding="utf-8", errors="replace"), root
-                        ).encode()
-                        archive.writestr(relative, payload)
-                        manifest[relative] = hashlib.sha256(payload).hexdigest()
-                        counts["files"] += 1
+                from .diagnostics import diagnostic_payloads
+
+                payloads = diagnostic_payloads(
+                    root, diagnostics_home, cancelled=cancelled
+                )
+                counts["diagnostic_logs"] = len(payloads) - 1
+                for relative, payload in payloads:
+                    archive.writestr(relative, payload)
+                    manifest[relative] = hashlib.sha256(payload).hexdigest()
+                    counts["files"] += 1
             for relative, document in deferred_manifests:
                 prefix = relative.parent.as_posix().rstrip(".")
                 prefix = prefix + "/" if prefix else ""
@@ -215,17 +253,24 @@ def export_data(
                 document["source_manifest_sha256"] = source_hashes[relative.as_posix()]
                 payload = json.dumps(document, ensure_ascii=False, indent=2).encode()
                 archive.writestr(relative.as_posix(), payload)
+                file_datasets[relative.as_posix()] = declared or dataset or UNCLASSIFIED
                 manifest[relative.as_posix()] = hashlib.sha256(payload).hexdigest()
                 counts["files"] += 1
             archive.writestr(
                 "MANIFEST.json",
                 json.dumps(
                     {
-                        "schema": "collector_export/1",
+                        "schema": "collector_export/2",
+                        "collection": collection_info(dataset or declared, "export")
+                        if dataset or declared
+                        else None,
+                        "collection_datasets": sorted(set(file_datasets.values())),
+                        "file_datasets": file_datasets,
                         "created_at": now(),
                         "counts": counts,
                         "includes_images": include_images,
                         "manual_only": manual_only,
+                        "legacy_only": legacy_only,
                         "manual_images_omitted": manual_images_omitted,
                         "manual_inputs_are_not_tactical_action_labels": True,
                         "login_credentials_included": False,

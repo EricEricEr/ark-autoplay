@@ -15,14 +15,14 @@ def _rows(path: Path, rows: list[dict]) -> None:
 
 
 def _raw(root: Path, *, result: str = "win") -> Path:
-    ep = root / "episodes/synthetic_01/job-11-first"
+    ep = root / "episodes/main_00-01/job-11-first"
     ep.mkdir(parents=True)
     job = root / "tmp/maa_jobs/job_11.json"
     job.parent.mkdir(parents=True)
     job.write_text(
         json.dumps(
             {
-                "stage_name": "SYN-1",
+                "stage_name": "0-1",
                 "opers": [{"name": "synthetic_op", "skill": 1}],
                 "actions": [
                     {"type": "SpeedUp"},
@@ -42,8 +42,8 @@ def _raw(root: Path, *, result: str = "win") -> Path:
         json.dumps(
             {
                 "episode_id": "synthetic-episode-11",
-                "stage_id": "synthetic_01",
-                "stage_code": "SYN-1",
+                "stage_id": "main_00-01",
+                "stage_code": "0-1",
                 "battle_result": result,
                 "source": {"type": "prts.plus", "job_id": 11, "author": "synthetic"},
                 "job_file": "Z:/other-machine/job_11.json",

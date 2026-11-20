@@ -76,14 +76,37 @@ class BattleLifecycleObserver:
                 encoding="utf-8"
             )
         )
-        root = Path(maa_dir) / "resource/template"
+        directory = Path(maa_dir).expanduser()
+        root = directory / "resource/template"
+        if not root.is_dir():
+            raise ValueError(
+                f"采集运行库目录无效：{directory}\n"
+                "未找到 resource/template。请在‘任务与设置 → 采集运行库’选择"
+                "配套运行库的根文件夹，里面应直接包含 MaaCore.dll、resource、Python；"
+                "数据保存目录和采集助手软件目录不能代替运行库。"
+            )
         self.templates = {}
+        paths = {}
         for group in self.config["templates"].values():
             for name in group["names"]:
                 path = next(root.rglob(name), None)
                 if path is None:
-                    raise RuntimeError(f"战斗生命周期识别缺少运行时模板：{name}")
-                self.templates[name] = np.asarray(Image.open(path).convert("RGB"))
+                    raise ValueError(
+                        f"采集运行库缺少战斗识别模板：{name}\n"
+                        f"所选运行库：{directory}\n"
+                        "请完整解压配套运行库，再在‘任务与设置 → 采集运行库’"
+                        "选择直接包含 MaaCore.dll、resource、Python 的文件夹。"
+                    )
+                paths[name] = path
+        for name, path in paths.items():
+            try:
+                with Image.open(path) as template:
+                    self.templates[name] = np.asarray(template.convert("RGB"))
+            except OSError as error:
+                raise ValueError(
+                    f"采集运行库中的战斗识别模板无法读取：{name}\n"
+                    f"所选运行库：{directory}\n请完整解压配套运行库后重新选择。"
+                ) from error
 
     def observe(self, frame: Image.Image) -> LifecycleObservation:
         normalized = np.asarray(frame.convert("RGB").resize((1280, 720)))

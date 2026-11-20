@@ -53,7 +53,7 @@ def run_all_fields(config: dict, log: Callable = print) -> dict:
     processed = _path(config["data"]["processed_dir"])
     output = _path(config["evaluation"]["runs_dir"])
     output.mkdir(parents=True, exist_ok=True)
-    sources = load_sources(manifest)
+    sources = load_sources(manifest, collection_datasets=config["data"].get("collection_datasets"))
     expected_count = int(config["data"]["expected_records"])
     if len(sources) != expected_count:
         raise ValueError(f"要求全量{expected_count}份，实际清单为{len(sources)}份，拒绝少用")

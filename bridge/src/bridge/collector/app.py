@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import errno
 import os
 import queue
 import subprocess
 import threading
+import time
 import tkinter as tk
 import uuid
 from collections.abc import Callable
@@ -16,7 +18,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
 from . import VERSION
-from .discovery import Device, collect_diagnostics, instance_config
+from .discovery import Device, check_runtime, collect_diagnostics, instance_config
 from .exporting import export_data
 from .roster_ui import ScanWindow
 from .service import CollectorService, child_environment
@@ -53,6 +55,10 @@ class CollectorApp(tk.Tk):
         self.devices: list[Device] = []
         self.running_action = False
         self.exit_after_stop = False
+        self.closing_app = False
+        self._destroyed = False
+        self._error_dialog_open = False
+        self._last_error_key = None
         self.pages: dict[str, tk.Frame] = {}
         self.nav_buttons: dict[str, tk.Button] = {}
         self.last_status: dict[str, Any] = {}
@@ -62,6 +68,7 @@ class CollectorApp(tk.Tk):
         self.task_text = tk.StringVar(value="还没有导入采集任务")
         self.roster_text = tk.StringVar(value="尚未获取干员练度")
         self.profile_text = tk.StringVar(value=self.service.settings.nickname)
+        self.cloud_text = tk.StringVar(value=self.service.cloud_message)
         self.current_stage = tk.StringVar(value="—")
         self.count_total, self.count_done, self.count_valid, self.count_review = (
             tk.StringVar(value="0") for _ in range(4)
@@ -76,6 +83,14 @@ class CollectorApp(tk.Tk):
         self.support = tk.BooleanVar(
             value=bool(self.service.settings.support_unit_usage)
         )
+        from bridge.collection_origin import DATASET_LABELS, EVERYDAY, PRESCRIBED
+
+        selected_dataset = (
+            self.service.settings.extras.get("manual_dataset", EVERYDAY)
+            if self.service.settings.extras.get("last_capture_mode") == "manual"
+            else PRESCRIBED
+        )
+        self.export_dataset = tk.StringVar(value=DATASET_LABELS[selected_dataset])
         self.include_images = tk.BooleanVar(value=False)
         self.include_raw_records = tk.BooleanVar(value=False)
         self.paths: dict[str, tk.StringVar] = {}
@@ -219,7 +234,7 @@ class CollectorApp(tk.Tk):
             self.nav_buttons[label] = button
         tk.Label(
             sidebar,
-            text=f"采集助手  {VERSION}\n数据保存在您的电脑",
+            text=f"采集助手  {VERSION}\n本地留存 · 云端协作可选",
             justify="left",
             bg=INK,
             fg="#8fa4c2",
@@ -292,7 +307,7 @@ class CollectorApp(tk.Tk):
 
     def _dashboard(self, page: tk.Frame) -> None:
         self._label_banner(
-            page, "① 连接模拟器    →    ② 获取练度、导入任务    →    ③ 开始采集"
+            page, "① 连接模拟器    →    ② 获取练度与任务    →    ③ 开始采集"
         )
         card = self._card(
             page, "采集准备", "首次使用点一下自动检测，选择您准备采集的模拟器。"
@@ -340,8 +355,34 @@ class CollectorApp(tk.Tk):
         ttk.Button(row, text="导入采集任务", command=self.import_tasks).pack(
             side="right"
         )
+        self.get_data_button = ttk.Button(
+            row, text="获取数据", style="Primary.TButton", command=self.get_data
+        )
+        self.get_data_button.pack(side="right", padx=8)
+        self._label(
+            task,
+            "获取练度后点击获取数据，自动领取云端任务并开始采集。",
+            color=MUTED,
+            wraplength=740,
+            justify="left",
+        ).pack(anchor="w", pady=(8, 0))
+        cloud_row = ttk.Frame(task)
+        cloud_row.pack(fill="x", pady=(10, 0))
+        ttk.Button(cloud_row, text="云端协作…", command=self.open_cloud).pack(
+            side="left"
+        )
         ttk.Button(
-            task, text="采集玩家自己的手动操作（无需作业）", command=self.open_manual
+            cloud_row,
+            text="立即同步",
+            command=lambda: self.sync_cloud(force=True, activate=True),
+        ).pack(side="left", padx=8)
+        ttk.Label(cloud_row, textvariable=self.cloud_text, wraplength=450).pack(
+            side="left", padx=8
+        )
+        ttk.Button(
+            task,
+            text="录制玩家操作（选择采集用途，无需作业）",
+            command=self.open_manual,
         ).pack(anchor="w", pady=(12, 0))
         progress = self._card(page, "实时进度")
         numbers = tk.Frame(progress, bg="white")
@@ -533,6 +574,9 @@ class CollectorApp(tk.Tk):
         ttk.Button(row, text="以管理员权限重新打开", command=self.restart_admin).pack(
             side="left"
         )
+        ttk.Button(row, text="选择设置文件位置…", command=self.choose_profile).pack(
+            side="left", padx=9
+        )
         self._label(
             card,
             "普通权限能够采集时，无需提权。管理员权限不代表已授权使用源石。",
@@ -542,11 +586,27 @@ class CollectorApp(tk.Tk):
         ).pack(anchor="w", pady=(12, 0))
 
     def _export_page(self, page: tk.Frame) -> None:
+        from bridge.collection_origin import DATASET_LABELS, EVERYDAY, PRESCRIBED
+
         card = self._card(
             page,
             "一键导出采集包",
             "导出ZIP后交给维护者即可。原始数据继续保存在本机，软件不会自动上传。",
         )
+        row = ttk.Frame(card)
+        row.pack(fill="x", pady=8)
+        ttk.Label(row, text="导出数据集：").pack(side="left")
+        ttk.Combobox(
+            row,
+            textvariable=self.export_dataset,
+            state="readonly",
+            width=28,
+            values=(
+                DATASET_LABELS[PRESCRIBED],
+                DATASET_LABELS[EVERYDAY],
+                "历史资料（原位置）",
+            ),
+        ).pack(side="left", padx=8)
         ttk.Checkbutton(
             card,
             text="包含原始截图（文件更大，画面可能包含游戏内昵称）",
@@ -618,7 +678,9 @@ class CollectorApp(tk.Tk):
             )
 
     def error(self, error: Exception) -> None:
-        self.detail_text.set("操作没有完成，可按提示处理后重试。")
+        if self.closing_app:
+            return
+        self.detail_text.set(str(error))
         try:
             self.service.home.mkdir(parents=True, exist_ok=True)
             with (self.service.home / "app_errors.log").open(
@@ -629,9 +691,11 @@ class CollectorApp(tk.Tk):
             pass
         if isinstance(error, PermissionError):
             text = (
-                "没有权限访问所选位置。请换一个数据目录，"
-                "或在设置中以管理员权限重新打开。"
+                "所选位置不可写。采集目录可重新选择非C盘位置；"
+                "设置目录受限时，可在设置中点击‘选择设置文件位置’。"
             )
+            if error.filename:
+                text += f"\n\n无法访问：{error.filename}"
         elif isinstance(error, OSError) and error.errno == errno.ENOSPC:
             text = "保存磁盘已满。已有数据保留，请释放空间或选择新的数据位置。"
         elif isinstance(error, FileNotFoundError):
@@ -640,7 +704,31 @@ class CollectorApp(tk.Tk):
             text = "设备暂时没有响应，请确认模拟器已正常打开后重试。"
         else:
             text = str(error)
-        messagebox.showerror("操作未完成", text, parent=self)
+        key = (type(error).__name__, str(error))
+        if self._error_dialog_open or key == self._last_error_key:
+            return
+        self._last_error_key = key
+        self._error_dialog_open = True
+        try:
+            messagebox.showerror("操作未完成", text, parent=self)
+        finally:
+            self._error_dialog_open = False
+
+    def choose_profile(self) -> None:
+        """按用户选择保存设置，受限电脑不自动切换或要求提权。"""
+        if self.service.is_running() or self.running_action:
+            messagebox.showinfo("正在处理", "请先停止采集或扫描。", parent=self)
+            return
+        value = filedialog.askdirectory(parent=self, title="选择可写的设置文件夹")
+        if value:
+            try:
+                self.service.set_profile_directory(Path(value))
+                self.sync_options()
+                self.refresh_tasks()
+                self.refresh_roster()
+                self.detail_text.set("设置已保存到所选位置；原设置和数据保留。")
+            except (OSError, ValueError) as error:
+                self.error(error)
 
     def callback_error(self, kind, error, traceback) -> None:
         """按钮或扫码回调出错时保留窗口并给出普通中文提示。"""
@@ -696,10 +784,13 @@ class CollectorApp(tk.Tk):
                     Path(filename),
                     diagnostics_home=self.service.home,
                     diagnostics_only=True,
+                    cancelled=self.service.closing.is_set,
                 ),
-                lambda _: messagebox.showinfo(
+                lambda value: messagebox.showinfo(
                     "诊断包已保存",
-                    "已导出脱敏诊断，不含登录凭据和配置原文。",
+                    "已导出脱敏日志和环境摘要。"
+                    if value.get("diagnostic_logs")
+                    else "未找到运行日志，包内含环境摘要。请记录界面报错文字。",
                     parent=self,
                 ),
                 exclusive=True,
@@ -792,12 +883,14 @@ class CollectorApp(tk.Tk):
         def complete(value: Any) -> None:
             if exclusive:
                 self.running_action = False
-            finished(value)
+            if not self.closing_app:
+                finished(value)
 
         def failed(error: Exception) -> None:
             if exclusive:
                 self.running_action = False
-            self.error(error)
+            if not self.closing_app:
+                self.error(error)
 
         def execute() -> None:
             try:
@@ -916,9 +1009,11 @@ class CollectorApp(tk.Tk):
                     self.service.set_data_directory(value)
                     self.refresh_tasks()
                 else:
+                    if name == "maa_dir":
+                        check_runtime(Path(value))
                     setattr(self.service.settings, name, value)
                     self.service.save()
-            except ValueError as error:
+            except (ValueError, OSError) as error:
                 self.error(error)
                 return
             self.sync_options()
@@ -995,7 +1090,11 @@ class CollectorApp(tk.Tk):
             write_json(target, document)
             player = document.get("player") or {}
             self.service.settings.bind_account(
-                str(player.get("uid") or f"local-{uuid.uuid4().hex}")
+                str(
+                    player.get("uid")
+                    or self.service.settings.account_binding
+                    or f"local-{uuid.uuid4().hex}"
+                )
             )
             self.service.settings.roster_file = str(target)
             self.service.save()
@@ -1054,14 +1153,14 @@ class CollectorApp(tk.Tk):
             )
             log_path = self.service.home / "operbox.log"
             with log_path.open("wb") as log:
-                result = subprocess.run(
+                result = self.service.run_auxiliary(
                     command_for("--operbox", str(spec)),
                     env=child_environment(),
                     stdout=log,
                     stderr=log,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
-            if result.returncode:
+            if result:
                 raise RuntimeError(
                     "干员扫描没有完成，请确认游戏已登录并处于主界面后重试。"
                 )
@@ -1172,11 +1271,136 @@ class CollectorApp(tk.Tk):
                 parent=self,
             ):
                 return
-            self.service.start(retry_failed=retry_failed, restart_all=restart_all)
+            if settings.extras.get("cloud", {}).get("enabled"):
+                self.background(
+                    lambda: self.service.start(
+                        retry_failed=retry_failed, restart_all=restart_all
+                    ),
+                    lambda _: self.refresh_tasks(),
+                    exclusive=True,
+                )
+            else:
+                self.service.start(retry_failed=retry_failed, restart_all=restart_all)
             self.show_page("采集面板")
             self.detail_text.set("采集正在启动，关闭时可选择最小化继续。")
         except Exception as error:
             self.error(error)
+
+    def get_data(self) -> None:
+        """正常采集只需此入口；首次环境与上传确认继续保留。"""
+        if self.running_action or self.service.cloud_busy:
+            return
+        settings = self.service.settings
+        if settings.demo:
+            messagebox.showinfo(
+                "演示模式", "云端获取只在正式档案使用；演示不连接服务器。", parent=self
+            )
+            return
+        if self.service.is_running():
+            if self.last_status.get("manual"):
+                messagebox.showinfo(
+                    "正在手动录制",
+                    "请先完成当前手动录制，再获取自动采集任务。",
+                    parent=self,
+                )
+            else:
+                self.sync_cloud(activate=False)
+            return
+        if not settings.roster_file or not Path(settings.roster_file).is_file():
+            self.show_page("账号与练度")
+            messagebox.showinfo(
+                "先获取账号练度",
+                "请先扫码、扫描或导入当前账号练度，再点获取数据。",
+                parent=self,
+            )
+            return
+        try:
+            self.service.data_root()
+        except ValueError as error:
+            self.show_page("任务与设置")
+            self.error(error)
+            return
+        options = settings.extras.setdefault("cloud", {})
+        if not options.get("url"):
+            self.open_cloud()
+            return
+        if options.get("images") not in ("include", "omit"):
+            choice = messagebox.askyesnocancel(
+                "首次上传范围",
+                f"练度和已完成的采集资料将同步到：\n{options['url']}\n\n"
+                "是否同时上传原始截图？\n是：包含原图；否：只上传结构化记录，原图保留本地。\n"
+                "本地原件保留。此选项保存后无需每次重新选择。",
+                parent=self,
+            )
+            if choice is None:
+                return
+            options["images"] = "include" if choice else "omit"
+        if not settings.accepted_notice:
+            if not messagebox.askyesno(
+                "自动采集说明",
+                "本工具为非官方采集工具，使用存在账号风险。\n"
+                "获取任务后，软件将自动操作所选MuMu并采集，可能消耗已有理智。\n"
+                "请确认当前练度与模拟器登录账号一致，且您有权使用该账号。\n"
+                "源石和理智药仅按当前账号已经明确授权的选项使用。\n\n是否确认开始？",
+                parent=self,
+            ):
+                return
+            settings.accepted_notice = True
+            settings.extras["notice"] = {"version": 1, "accepted_at": now()}
+        self.service.save()
+        self.show_page("采集面板")
+        self.detail_text.set("正在按账号练度获取云端任务，成功后自动开始采集…")
+        self.background(
+            self.service.get_data_and_collect,
+            lambda _: (
+                self.refresh_tasks(),
+                self.detail_text.set("云端任务已领取，自动采集正在启动。"),
+            ),
+            exclusive=True,
+        )
+
+    def open_cloud(self) -> None:
+        """连接配置与账号授权保持在本机。"""
+        from .cloud_ui import CloudWindow
+
+        CloudWindow(self)
+
+    def sync_cloud(self, *, force: bool = False, activate: bool = False) -> None:
+        """后台同步不阻塞界面；网络失败只更新状态，不反复弹窗。"""
+        if self.service.cloud_busy or self.closing_app:
+            return
+        if not self.service.settings.extras.get("cloud", {}).get("enabled"):
+            if force:
+                self.open_cloud()
+            return
+        self.service.cloud_busy = True
+        self.service.cloud_last_try = time.time()
+        self.cloud_text.set("正在同步云端…")
+
+        def work():
+            try:
+                return self.service.cloud_synchronize(force=force, activate=activate)
+            except Exception as error:
+                return {"message": str(error)}
+
+        def finished(result):
+            self.service.cloud_busy = False
+            self.cloud_text.set(
+                self.service.cloud_message or result.get("message", "同步结束")
+            )
+            self.refresh_tasks()
+            if (
+                result.get("queue_file")
+                and self.last_status.get("status") == "finished"
+                and not self.last_status.get("manual")
+                and not self.closing_app
+                and self.service.settings.extras.get("last_capture_mode") != "manual"
+                and self.service.settings.accepted_notice
+                and not self.service.is_running()
+            ):
+                self.start()
+
+        self.background(work, finished)
 
     def send(self, command: str) -> None:
         if self.running_action:
@@ -1218,6 +1442,8 @@ class CollectorApp(tk.Tk):
             os.startfile(folder)
 
     def export(self) -> None:
+        from bridge.collection_origin import DATASET_LABELS
+
         state = self.service.status()
         if self.service.is_running() and state.get("status") != "paused":
             messagebox.showinfo(
@@ -1233,11 +1459,19 @@ class CollectorApp(tk.Tk):
                 parent=self,
             )
             return
+        label = self.export_dataset.get()
+        dataset = next(
+            (key for key, value in DATASET_LABELS.items() if value == label), None
+        )
+        legacy_only = label == "历史资料（原位置）"
+        if dataset is None and not legacy_only:
+            self.error(ValueError("请先选择要导出的数据集"))
+            return
         filename = filedialog.asksaveasfilename(
             parent=self,
             title="保存采集包",
             defaultextension=".zip",
-            initialfile="方舟采集数据.zip",
+            initialfile=f"{label}.zip",
             filetypes=[("采集压缩包", "*.zip")],
         )
         if filename:
@@ -1251,6 +1485,9 @@ class CollectorApp(tk.Tk):
                     include_images=images,
                     redact_personal=redact_personal,
                     diagnostics_home=self.service.home,
+                    dataset=dataset,
+                    legacy_only=legacy_only,
+                    cancelled=self.service.closing.is_set,
                 ),
                 lambda result: messagebox.showinfo(
                     "导出完成",
@@ -1258,6 +1495,7 @@ class CollectorApp(tk.Tk):
                     "可将ZIP交给维护者；登录凭据未包含。",
                     parent=self,
                 ),
+                exclusive=True,
             )
 
     def view_log(self) -> None:
@@ -1318,26 +1556,53 @@ class CollectorApp(tk.Tk):
             )
 
     def close_app(self) -> None:
-        if self.running_action:
-            messagebox.showinfo(
-                "正在处理", "正在读取干员或导出数据，请等待完成后退出。", parent=self
-            )
+        if self.closing_app:
             return
-        if self.service.is_running():
+        if self.service.is_running() or self.running_action:
             choice = messagebox.askyesnocancel(
-                "采集正在进行",
-                "是否最小化窗口并继续采集？\n\n选择“是”：最小化继续。\n选择“否”：当前局结束后停止。",
+                "仍有任务正在进行",
+                "是否最小化窗口并继续？\n\n选择‘是’：最小化继续。\n"
+                "选择‘否’：停止本软件任务，保留已写数据并退出；当前局可能不完整。",
                 parent=self,
             )
             if choice is True:
                 self.iconify()
-            elif choice is False:
-                self.send("stop_after")
-                self.exit_after_stop = True
-                self.detail_text.set("当前局完成后停止；保存完成后即可退出。")
+                return
+            if choice is None:
+                return
+        self.closing_app = True
+        self.service.request_shutdown()
+        self.detail_text.set("正在停止本软件任务并释放文件，请稍候…")
+        closing_at = time.monotonic()
+
+        def finish() -> None:
+            if self.running_action and time.monotonic() - closing_at < 25:
+                self.after(100, finish)
+                return
+            with contextlib.suppress(OSError):
+                self.service.save()
+            self.destroy()
+
+        def stop() -> None:
+            try:
+                self.service.shutdown()
+            finally:
+                self.events.put((lambda _: finish(), None, None))
+
+        threading.Thread(target=stop, daemon=True).start()
+
+    def destroy(self) -> None:
+        """销毁窗口时释放本窗口扫码组件，避免留下使用发行目录的进程。"""
+        if getattr(self, "_destroyed", False):
             return
-        self.service.save()
-        self.destroy()
+        if hasattr(self, "service") and not self.closing_app:
+            self.service.shutdown(grace_s=0)
+        self.closing_app = True
+        for child in self.winfo_children():
+            if isinstance(child, ScanWindow):
+                child.close()
+        self._destroyed = True
+        super().destroy()
 
     def poll(self) -> None:
         while True:
@@ -1345,13 +1610,17 @@ class CollectorApp(tk.Tk):
                 callback, value, error = self.events.get_nowait()
             except queue.Empty:
                 break
-            if error:
+            if self.closing_app and callback:
+                callback(value)
+            elif error:
                 self.error(error)
             elif callback:
                 try:
                     callback(value)
                 except Exception as callback_error:
                     self.error(callback_error)
+            if self._destroyed:
+                return
         try:
             state = self.service.status()
             self.last_status = state
@@ -1443,7 +1712,15 @@ class CollectorApp(tk.Tk):
         except (OSError, ValueError) as error:
             self.detail_text.set("进度暂时不可读，正在重新检查。")
         if self.exit_after_stop and not self.service.is_running():
-            self.service.save()
-            self.destroy()
+            self.close_app()
             return
+        if self.service.persistence_notice and not self.closing_app:
+            self.detail_text.set(self.service.persistence_notice)
+        if (
+            not self.closing_app
+            and self.service.settings.roster_file
+            and self.service.settings.extras.get("cloud", {}).get("enabled")
+            and time.time() - self.service.cloud_last_try >= 60
+        ):
+            self.sync_cloud()
         self.after(500, self.poll)

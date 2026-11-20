@@ -121,6 +121,8 @@ def collate_v1(
         state=np.zeros((b, t_max, state_dim), dtype=np.float32),
         lengths=np.zeros(b, dtype=np.int64),
     )
+    if any("history_reset" in record for record in records):
+        arr["history_reset"] = np.zeros((b, t_max), dtype=np.bool_)
 
     for i, r in enumerate(records):
         nc = len(r["cells"])
@@ -146,6 +148,17 @@ def collate_v1(
         arr["cell"][i, :t] = r["cell"]
         arr["dir"][i, :t] = r["dir"]
         arr["state"][i, :t] = r["state_feat"]
+        if "history_reset" in arr:
+            reset = r.get("history_reset")
+            if reset is not None:
+                reset = np.asarray(reset)
+                if reset.shape != (t,) or reset.dtype != np.bool_:
+                    raise ValueError("动作历史重置掩码必须与本局已标注动作逐项对齐")
+                if t and not reset[0]:
+                    raise ValueError("每局第一个动作必须从BOS开始")
+                arr["history_reset"][i, :t] = reset
+            elif t:
+                arr["history_reset"][i, 0] = True
 
     return {k: torch.from_numpy(v) for k, v in arr.items()}
 

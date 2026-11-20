@@ -20,7 +20,11 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--node", type=Path, required=True)
+    parser.add_argument(
+        "--node-license", type=Path, help="已有同版本Node许可证，供离线重建"
+    )
     args = parser.parse_args()
+    args.node = args.node.resolve()
     bridge = Path(__file__).resolve().parents[1]
     collector_assets = bridge / "src/bridge/collector/resources"
     repo = bridge.parent
@@ -39,9 +43,16 @@ def main() -> int:
     licenses = stage / "THIRD_PARTY_LICENSES"
     licenses.mkdir()
     url = f"https://raw.githubusercontent.com/nodejs/node/{node_version}/LICENSE"
-    request = urllib.request.Request(url, headers={"User-Agent": "ark-collector-build"})
-    with urllib.request.urlopen(request, timeout=60) as response:
-        node_license = response.read()
+    if args.node_license is not None:
+        node_license = args.node_license.read_bytes()
+        if b"Node.js" not in node_license:
+            raise ValueError("所选Node许可证内容无法识别")
+    else:
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "ark-collector-build"}
+        )
+        with urllib.request.urlopen(request, timeout=60) as response:
+            node_license = response.read()
     (licenses / "Node.txt").write_bytes(node_license)
     shutil.copy2(
         bridge / "tools/skland/lib/vendor/LICENSE", licenses / "QRCode-MIT.txt"

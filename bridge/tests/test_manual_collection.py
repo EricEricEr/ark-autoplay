@@ -159,6 +159,19 @@ def test_received_png_bytes_are_preserved_without_reencoding(tmp_path):
     assert (session.directory / "shots/00000001.png").read_bytes() == payload
 
 
+def test_no_input_recording_is_not_certified_as_valid_control_data(tmp_path):
+    root = tmp_path / "data"
+    session = ManualSession(
+        root / "manual_sessions/empty", "", [], {"result_confirmation_frames": 2}
+    )
+    session.frame(observation(active=True), 0, 1)
+    meta = session.finish("user_stopped")
+    assert not meta["input_capture_verified"] and not meta["no_input_loss_observed"]
+    report = convert_manual(root, tmp_path / "out")
+    assert report["counts"]["accepted_sessions"] == 0
+    assert report["rejected"][0]["reason"] == "no_input_events_recorded"
+
+
 def test_long_frozen_battle_does_not_end_by_frame_count(tmp_path):
     session = ManualSession(
         tmp_path / "session", "", [], {"result_confirmation_frames": 2}
@@ -275,6 +288,7 @@ def test_manual_start_does_not_require_queue_or_start_maa(tmp_path, monkeypatch)
         "127.0.0.1:19999",
     )
     service.settings.maa_dir = str(tmp_path / "templates")
+    monkeypatch.setattr("bridge.collector.service.check_runtime", lambda path: {})
     calls = []
 
     def spawn(arguments, **kwargs):
@@ -316,6 +330,10 @@ def test_readonly_backend_records_actual_stream_and_result_with_fake_device(
         commands.append(arguments)
         if "getevent" in arguments:
             stdout = CAPABILITIES.split("add device 2:")[0].encode()
+        elif "connect" in arguments:
+            stdout = b"connected"
+        elif "get-state" in arguments:
+            stdout = b"device"
         elif "dumpsys" in arguments:
             stdout = (
                 b"mResumedActivity: ActivityRecord{x com.hypergryph.arknights/.Main}"
@@ -327,7 +345,7 @@ def test_readonly_backend_records_actual_stream_and_result_with_fake_device(
 
     class InputProcess:
         def __init__(self, arguments, **kwargs):
-            assert arguments[-2:] == ["-lt", "/dev/input/event4"]
+            assert arguments[-2:] == ["getevent", "-lt"]
             self.done = threading.Event()
             self.stdout = self.lines()
 

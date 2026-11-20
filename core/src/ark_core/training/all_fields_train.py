@@ -160,7 +160,13 @@ def evaluate_all(
             counts.setdefault(key, Counter()).update(values)
         if policy is not None:
             policy_metrics.add_batch(policy, batch, float(loss))
-        per_record.append({"id": record["coverage_id"], "measured": measured})
+        per_record.append(
+            {
+                "id": record["coverage_id"],
+                "measured": measured,
+                "collection_dataset": record.get("collection_dataset", "unclassified"),
+            }
+        )
     if len(per_record) != len(records):
         raise ValueError("全量评测漏记资料")
     tasks = {}
@@ -177,6 +183,7 @@ def evaluate_all(
         "tasks": tasks,
         "policy": policy_metrics.summary(),
         "per_record": per_record,
+        "collection_datasets": dict(Counter(row["collection_dataset"] for row in per_record)),
     }
 
 
@@ -349,6 +356,9 @@ def train_all_fields(
             "featvec_dim": featvec.shape[1],
             "max_squad": 0,
             "training_mode": "all_available_fields",
+            "collection_datasets": dict(
+                Counter(record.get("collection_dataset", "unclassified") for record in training)
+            ),
             "training_records": len(training),
             "auxiliary_weights_in_last_checkpoint": True,
         },

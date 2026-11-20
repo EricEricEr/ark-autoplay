@@ -36,7 +36,7 @@ def make_controller(tmp_path, monkeypatch, count=3, **driver_options):
     entries = [
         {
             "source": {"job_id": index, "stage_id_raw": "synthetic"},
-            "maa_job": {"stage_name": "SYN-1"},
+            "maa_job": {"stage_name": "0-1"},
         }
         for index in range(count)
     ]

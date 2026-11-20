@@ -51,6 +51,7 @@ from bridge.blocker_watchdog import (
     resolve_battle_result,
 )
 from bridge.candidate_coverage import execution_key, stamp_execution_identity
+from bridge.collection_origin import PRESCRIBED, collection_info
 from bridge.copilot_schema import MAA_ACTION_TYPES, canonical_action_type
 from bridge.episode_writer import EpisodeWriter
 from bridge.live_trace import LiveTrace
@@ -63,6 +64,7 @@ from bridge.nav_maa import (
     wait_settle,
 )
 from bridge.source_originals import missing_runtime_fields
+from bridge.stage_modes import execution_mode_plan
 from bridge.state_logger import StateLogger, is_dropped_shot
 
 # 与当前 MAA CopilotConfig 一致；不再丢弃镜头、技能用法或条件字段。
@@ -282,6 +284,7 @@ class ReplayController:
             / f"job_{execution_key(entry['source'])}.json"
         )
         mj = dict(entry["maa_job"])
+        mj["stage_name"] = execution_mode_plan(entry)["map_stage"]
         # groups 必须归一化成 MAA schema，否则 CopilotConfig 直接解析失败、整局白跑
         if mj.get("groups"):
             mj["groups"] = normalize_groups(mj["groups"])
@@ -302,7 +305,8 @@ class ReplayController:
 
     def _run_one_body(self, entry: dict[str, Any]) -> dict[str, Any]:
         """重放一个作业，返回结果摘要。"""
-        src = entry["source"]
+        src = copy.deepcopy(entry["source"])
+        src["collection"] = collection_info(PRESCRIBED, "job_replay")
         stage_code = entry["maa_job"]["stage_name"]
         stage_id = src["stage_id_raw"]
         job_id = src["job_id"]
@@ -312,7 +316,14 @@ class ReplayController:
             "job_id": job_id,
             "execution_key": storage_key,
             "stage_code": stage_code,
+            "collection": src["collection"],
         }
+        mode_plan = execution_mode_plan(entry)
+        src["stage_execution"] = copy.deepcopy(mode_plan)
+        summary["stage_mode"] = mode_plan["mode"]
+        if mode_plan["reason"]:
+            summary.update(ok=False, fail_stage="mode", error=mode_plan["reason"])
+            return summary
         if src.get("unsupported_action_types"):
             unsupported = src["unsupported_action_types"]
             summary.update(
@@ -400,9 +411,10 @@ class ReplayController:
         try:
             nav_ok = navigate_only(
                 self._driver,
-                stage_code,
+                mode_plan["navigation"],
                 watchdog=sentry,
                 endpoint_cfg=self._brief_check,
+                mode_plan=mode_plan,
             )
         except NavigationError as exc:
             print(f"[job {job_id}] 导航失败: {exc}", flush=True)
@@ -663,6 +675,7 @@ class ReplayController:
         result_last = result_files[-1] if result_files else ""
         episode = {
             "episode_id": f"replay-{job_id}-{time.strftime('%Y%m%d-%H%M%S')}",
+            "collection": src["collection"],
             "stage_id": stage_id,
             "stage_code": stage_code,
             "source": {

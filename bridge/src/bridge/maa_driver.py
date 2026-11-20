@@ -160,6 +160,13 @@ def _junction_alias(p: str) -> str:
 
     digest = hashlib.sha1(p.encode("utf-8")).hexdigest()[:10]
     roots = [Path(tempfile.gettempdir())]
+    # 临时根不能新写入时gettempdir会回退；原根中已有的有效链接仍应复用。
+    roots.extend(
+        Path(value)
+        for name in ("TMPDIR", "TEMP", "TMP")
+        if (value := os.environ.get(name)) and Path(value).is_absolute()
+    )
+    roots = list(dict.fromkeys(roots))
     if os.name == "nt" and os.environ.get("PROGRAMDATA"):
         user_key = hashlib.sha256(str(Path.home()).encode("utf-8")).hexdigest()[:16]
         roots.append(

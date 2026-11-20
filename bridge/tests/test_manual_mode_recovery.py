@@ -16,7 +16,9 @@ def test_manual_recovery_cannot_replay_previously_imported_jobs(tmp_path, monkey
     )
     service.settings.queue_file = str(tmp_path / "old-queue.json")
     calls = []
-    monkeypatch.setattr(service, "start_manual", lambda stage: calls.append(stage))
+    monkeypatch.setattr(
+        service, "start_manual", lambda stage, **kwargs: calls.append(stage)
+    )
     monkeypatch.setattr(service, "start", lambda: pytest.fail("不能恢复成自动作业"))
     service.recover()
     assert calls == ["备注"]

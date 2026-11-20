@@ -25,7 +25,9 @@ def input_devices(text: str) -> list[dict[str, Any]]:
             kind = "multitouch"
         elif "joystick" in name[1].lower():
             kind = "gamepad"
-        elif {"ABS_X", "ABS_Y"} <= axes.keys() and "BTN_MOUSE" in block:
+        elif {"ABS_X", "ABS_Y"} <= axes.keys() and any(
+            button in block for button in ("BTN_MOUSE", "BTN_LEFT", "BTN_TOUCH")
+        ):
             kind = "absolute_pointer"
         elif "keyboard" in name[1].lower():
             kind = "keyboard"
@@ -153,6 +155,7 @@ class GestureDecoder:
                 contact.tracking_id = value
         elif self.device["kind"] == "absolute_pointer" and code in (
             "BTN_MOUSE",
+            "BTN_LEFT",
             "BTN_TOUCH",
         ):
             if value == 1 and not contact.active:

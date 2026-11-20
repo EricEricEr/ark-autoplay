@@ -28,9 +28,9 @@ from bridge.collector.task_package import import_queue, load_queue
 def entries(count=3, action_count=1):
     return [
         {
-            "source": {"job_id": index + 1, "stage_id_raw": "SYN-1"},
+            "source": {"job_id": index + 1, "stage_id_raw": "main_00-01"},
             "maa_job": {
-                "stage_name": "SYN-1",
+                "stage_name": "0-1",
                 "opers": [],
                 "actions": [{"type": "Output"} for _ in range(action_count)],
             },

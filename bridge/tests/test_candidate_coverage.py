@@ -9,7 +9,7 @@ def _entry():
     return {
         "source": {"job_id": 42},
         "maa_job": {
-            "stage_name": "SYN-1",
+            "stage_name": "0-1",
             "opers": [],
             "groups": [
                 {"name": "front", "opers": [{"name": "A"}, {"name": "B"}]},

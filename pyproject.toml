@@ -1,0 +1,32 @@
+# 仓库根：uv 工作区。core / bridge / client 三个包共用仓库根的 .venv（2026-11-20 起合并为一套环境）。
+#
+# 安装或更新：在仓库根执行  uv sync --all-packages --all-groups
+# 不要在单个包目录里单独执行 uv sync：那会只按该包精确同步，把共享环境里的其他包卸掉。
+# 运行：uv run --all-packages <命令>，或直接用 .venv\Scripts\python.exe。
+
+[tool.uv.workspace]
+members = ["core", "bridge", "client"]
+
+[tool.uv]
+# 本机已验证可用的版本；放宽前须先在本机实测。
+constraint-dependencies = ["torch==2.11.0", "torchvision==0.26.0"]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+ark-core = { workspace = true }
+ark-bridge = { workspace = true }
+ark-client = { workspace = true }
+torch = { index = "pytorch-cu128" }
+torchvision = { index = "pytorch-cu128" }
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.6", "pyright>=1.1.380"]
+train = ["torch>=2.11", "numpy>=2.0", "polars>=2.0,<3"]
+# 冻结路线的归档测试（tests/autoplay）与部分实验脚本需要 OpenCV
+vision = ["opencv-python>=5"]
+# 原工作区实验环境中的工具：YOLO 敌人识别实验、绘图、资源监控、抓取脚本
+tools = ["torchvision>=0.26", "ultralytics", "matplotlib", "psutil", "nvidia-ml-py", "httpx", "requests"]

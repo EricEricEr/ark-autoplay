@@ -68,8 +68,10 @@ Arknights Autoplay 合并仓的 `bridge/` 子目录：**数据工厂 + 战场状
 
 依赖管理用 [uv](https://docs.astral.sh/uv/)（Python ≥ 3.12）：
 
+三个包是一个 uv 工作区，共用仓库根的 `.venv`。开发机用 `uv sync --all-packages --all-groups` 安装或同步，不要在 bridge/ 下单独 `uv sync`：那会按单个包精确同步，卸掉 core/client 与训练依赖。
+
 ```bash
-uv sync --dev        # 建/同步虚拟环境并安装 dev 依赖
+uv sync --all-packages --all-groups   # 开发机：同步整个工作区（可在任意子目录执行）
 uv run pytest        # 运行测试
 uv run ruff check    # lint
 uv run ruff format --check   # 格式检查（如启用）

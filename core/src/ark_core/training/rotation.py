@@ -84,7 +84,7 @@ def pooled_metrics(reports: list[dict]) -> dict:
         "macro_f1": float(np.mean(active)) if active else 0.0,
         "per_class": per_class,
     }
-    for kind, denominator in (("cell", "cell_total"), ("dir", "dir_total"), ("target", "n_tokens")):
+    for kind, denominator in (("cell", "cell_total"), ("dir", "dir_total"), ("target", "target_total")):
         total = sum(row[denominator] for row in metrics)
         result[kind + "_total"] = total
         result[kind + "_acc"] = (

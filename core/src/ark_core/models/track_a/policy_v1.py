@@ -96,6 +96,9 @@ class TrackAPolicyV1(nn.Module):
         self.head_dir = nn.Linear(d_model, self.n_dirs)
         self.cell_query = nn.Linear(d_model, d_model)
         self.cell_key = nn.Linear(d_model, d_model)
+        # Summons use global typed targets, with explicit owner features; never squad slots.
+        self.entity_proj = nn.Sequential(nn.Linear(26 + featvec_dim, d_model), nn.GELU(), nn.LayerNorm(d_model))
+        self.entity_query = nn.Linear(d_model, d_model)
 
     def forward(
         self,
@@ -111,6 +114,10 @@ class TrackAPolicyV1(nn.Module):
         hist_cell: Tensor,
         hist_dir: Tensor,
         hist_state: Tensor,
+        entity_features: Tensor | None = None,
+        entity_feature_mask: Tensor | None = None,
+        entity_owner_features: Tensor | None = None,
+        entity_valid: Tensor | None = None,
     ) -> dict[str, Tensor]:
         """前向。hist_type/target/cell/dir 已右移一位（BOS 首列）；hist_state **不右移**。
 
@@ -121,6 +128,15 @@ class TrackAPolicyV1(nn.Module):
             cells, cell_pos, cell_mask, spawns, spawn_mask, squad_tok, squad_mask
         )
         t = hist_type.shape[1]
+
+        entity_tokens = None
+        if entity_features is not None:
+            if entity_valid is None or entity_feature_mask is None or entity_owner_features is None:
+                raise ValueError("Incomplete summon inputs")
+            if entity_valid.shape[1] != 1 + self.vocab_size:
+                raise ValueError("Summon target layout differs from global vocabulary")
+            entity_tokens = self.entity_proj(torch.cat([entity_features.masked_fill(~entity_feature_mask, 0), entity_feature_mask.float(), entity_owner_features], dim=-1))
+            entity_tokens = entity_tokens.masked_fill(~entity_valid.unsqueeze(-1), 0)
 
         h = (
             self.hist_type(hist_type)
@@ -135,6 +151,9 @@ class TrackAPolicyV1(nn.Module):
             + self.hist_cell(hist_cell)
             + self.state_proj(hist_state)
         )
+        if entity_tokens is not None:
+            selected = entity_tokens.gather(1, hist_target.clamp(max=entity_tokens.shape[1]-1).unsqueeze(-1).expand(-1,-1,self.d_model))
+            h = h + selected.masked_fill((hist_target >= entity_tokens.shape[1]).unsqueeze(-1), 0)
         h = self.hist_norm(h)
         causal = torch.triu(torch.ones(t, t, dtype=torch.bool, device=h.device), diagonal=1)
         dec = self.decoder(h, mask=causal)
@@ -154,6 +173,9 @@ class TrackAPolicyV1(nn.Module):
                 self.squad_query,
                 self.squad_key,
             )
+        if entity_tokens is not None:
+            delta = torch.einsum("btd,bvd->btv", self.entity_query(dec), entity_tokens) / (self.d_model ** 0.5)
+            target_logits = torch.cat([target_logits[:, :, :1+self.vocab_size] + delta, target_logits[:, :, 1+self.vocab_size:]], dim=-1)
         squad_start = 1 + self.vocab_size
         if self.max_squad:
             slot_valid = squad_mask[:, : self.max_squad]

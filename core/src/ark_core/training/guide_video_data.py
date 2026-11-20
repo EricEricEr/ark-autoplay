@@ -11,9 +11,12 @@ from typing import Any
 
 import numpy as np
 
+from guide_summon_support import KINDS, action_entity, token, attach_entities, validate_record
 from .all_fields_data import observed_state
 from .imitation_data import Vocab, _load_featvec, _load_stagefeat
 from .state_action_data import STATE_DIM, BuildStatsV1, _load_name_map, encode_episode
+
+DEVICE_ACTION_ALIASES = {'DeployDevice': 'Deploy', 'DeviceDeploy': 'Deploy', 'DeviceRemove': 'Retreat', 'RemoveDevice': 'Retreat', 'RetreatDevice': 'Retreat'}
 
 ROSTER_FIELDS = (
     "elite",
@@ -25,6 +28,12 @@ ROSTER_FIELDS = (
     "potential",
     "trust",
 )
+
+
+def operator_identities(path):
+    import pyarrow.parquet as pq
+    table=pq.read_table(path,columns=['name','char_id'])
+    return set(zip(table['name'].to_pylist(),table['char_id'].to_pylist()))
 
 
 def device_vocab(packages: list[Path]) -> list[str]:
@@ -40,6 +49,8 @@ def device_vocab(packages: list[Path]) -> list[str]:
             action = sample.get("action") or {}
             if sample.get("policy_eligible") is True and action.get("target_kind") == "map_device":
                 tokens.add("name:" + str(action.get("name") or ""))
+            if sample.get("policy_eligible") is True and action.get("target_kind") in KINDS:
+                tokens.add(token(action_entity(action, sample["roster"], sample.get("summons") or [])))
     return sorted(tokens)
 
 
@@ -49,7 +60,7 @@ def encode_video_packages(
     """显式接入独立视频数据集；未知值有掩码，不伪造MAA回调或完整动作历史。"""
     stages = _load_stagefeat(processed / "stagefeat.parquet")
     ids, features = _load_featvec(processed / "featvec_operators.parquet")
-    name_map = _load_name_map(processed / "featvec_operators.parquet")
+    identities = operator_identities(processed / "featvec_operators.parquet")
     index = {cid: i for i, cid in enumerate(ids)}
     target_tokens = device_vocab(packages)
     records = []
@@ -110,14 +121,14 @@ def encode_video_packages(
                 raise ValueError(f"攻略关卡缺少静态特征：{stage_id}")
             roster = sample["roster"]
             for operator in roster:
-                if name_map.get(operator["name"]) != operator["char_id"]:
+                if (operator["name"],operator["char_id"]) not in identities:
                     raise ValueError("视频干员名字与静态身份表不一致")
             action = sample["action"]
             if action.get("target_kind") == "map_device":
                 devices = [d for d in sample.get("map_devices") or []
                            if d.get("name") == action.get("name") and d.get("location") == action.get("location")]
                 loc = action.get("location")
-                if (action.get("type") != "Skill" or len(devices) != 1
+                if (DEVICE_ACTION_ALIASES.get(action.get("type"), action.get("type")) not in {"Deploy", "Skill", "Retreat"} or len(devices) != 1
                         or not isinstance(loc, list) or len(loc) != 2
                         or any(not isinstance(v, int) or isinstance(v, bool) for v in loc)
                         or not 0 <= loc[0] < stages[stage_id]["cols"]
@@ -128,7 +139,7 @@ def encode_video_packages(
                         or not devices[0].get("review", {}).get("reviewer")
                         or action.get("name") in {op["name"] for op in roster}):
                     raise ValueError("地图装置目标缺少独立身份、位置或画面复核")
-            if action.get("type") == "Deploy":
+            if DEVICE_ACTION_ALIASES.get(action.get("type"), action.get("type")) == "Deploy" or action.get("target_kind") in KINDS:
                 location = action.get("location")
                 if (
                     not isinstance(location, list)
@@ -138,9 +149,17 @@ def encode_video_packages(
                     or not 0 <= location[1] < stages[stage_id]["rows"]
                 ):
                     raise ValueError("攻略部署格子超出关卡，拒绝默认回退到第零格")
+            if action.get("type") in DEVICE_ACTION_ALIASES and action.get("target_kind") != "map_device":
+                raise ValueError("装置动作不能用干员身份编码")
+            encoding_action = dict(action)
+            if action.get("target_kind") in KINDS:
+                entity = action_entity(action, roster, sample.get("summons") or [])
+                encoding_action["name"] = token(entity)[5:]
+            if action.get("target_kind") == "map_device":
+                encoding_action["type"] = DEVICE_ACTION_ALIASES.get(action["type"], action["type"])
             job = {
                 "opers": [{"name": op["name"], "id": op["char_id"]} for op in roster],
-                "actions": [action],
+                "actions": [encoding_action],
             }
             record = encode_episode(
                 episode_id=sample_id,
@@ -149,7 +168,7 @@ def encode_video_packages(
                 battle_states=[sample["state"]],
                 action_events=None,
                 sf=stages[stage_id],
-                name2cid=name_map,
+                name2cid={op["name"]: op["char_id"] for op in roster},
                 featvec_idx=index,
                 vocab=Vocab(extra_tokens=target_tokens),
                 stats=BuildStatsV1(),
@@ -163,12 +182,19 @@ def encode_video_packages(
                 source_video_id=sample["video_id"],
                 source_video_sha256=sample["video_sha256"],
                 sample_provenance=sample,
+                action_types_raw=np.asarray([action["type"]]),
+                action_target_kinds=np.asarray([action.get("target_kind") or ("operator" if action.get("name") else "global")]),
+                action_direction_observed=np.asarray([action.get("direction") in {"Up", "Down", "Left", "Right"}], dtype=np.bool_),
                 observed_states=values[None, :],
                 observed_mask=mask[None, :],
                 **roster_condition_tensors(roster),
                 operation_type=sample.get("operation_type"),
                 sequence_semantics="independent_reviewed_decision",
             )
+            record["job_raw"]["actions"] = [dict(action)]
+            record["cell_supervision"] = np.asarray([action.get("type") == "Deploy" or action.get("target_kind") in KINDS], dtype=np.bool_)
+            attach_entities(record, sample, target_tokens)
+            validate_record(record, target_tokens)
             # 旧策略输入可消费可见状态；动态练度保留在独立张量，不能声称旧策略已使用它。
             records.append(record)
     report = {

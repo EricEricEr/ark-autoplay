@@ -22,6 +22,8 @@ dev = [
 train = [
     "torch>=2.11",
     "numpy>=2.0",
+    # training/state_action_data.py 与 imitation_data.py 使用；已验证版本 2.0.0
+    "polars>=2.0,<3",
 ]
 
 # PyTorch CUDA 12.8 轮子索引（本机 RTX 4060 实测可用；explicit=true 表示

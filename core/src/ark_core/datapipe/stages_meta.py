@@ -18,8 +18,6 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-import pyarrow as pa
-import pyarrow.parquet as pq
 
 _MAIN_RE = re.compile(r"^(main|tough|hard)_(\d+)")
 _ACT_RE = re.compile(r"^act[0-9a-z]+")
@@ -101,6 +99,8 @@ def build_registry(stages_jsonl: Path, out: Path) -> StagesBuildResult:
                 }
             )
     out.parent.mkdir(parents=True, exist_ok=True)
+    import pyarrow as pa
+    import pyarrow.parquet as pq
     table = pa.Table.from_pylist(rows)
     pq.write_table(table, out)
     return StagesBuildResult(

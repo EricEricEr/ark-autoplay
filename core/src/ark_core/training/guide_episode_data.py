@@ -7,6 +7,7 @@ import copy
 import hashlib
 import json
 import math
+import os
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -14,16 +15,30 @@ from typing import Any
 import numpy as np
 
 from .all_fields_data import observed_state
-from .guide_video_data import encode_video_packages, roster_condition_tensors
+from .guide_video_data import encode_video_packages, roster_condition_tensors, operator_identities
 from .imitation_data import Vocab, _load_featvec, _load_stagefeat
 from .state_action_data import STATE_DIM, BuildStatsV1, _load_name_map, encode_episode
+
+
+def _io_path(path: Path) -> Path:
+    raw = str(Path(path).resolve())
+    if os.name != 'nt' or raw.startswith('\\\\?\\'):
+        return Path(raw)
+    if raw.startswith('\\\\'):
+        return Path('\\\\?\\UNC\\' + raw[2:])
+    return Path('\\\\?\\' + raw)
 
 
 def _member(root: Path, relative: str) -> Path:
     """整局及证据文件必须位于数据集根内。"""
     name = Path(relative)
     result = (root / name).resolve()
-    if name.is_absolute() or ".." in name.parts or not result.is_relative_to(root.resolve()):
+    def scope(path):
+        value=str(path.resolve())
+        if value.startswith('\\\\?\\') and len(value)>7 and value[4].isalpha() and value[5:7]==':\\':
+            return Path(value[4:])
+        return Path(value)
+    if name.is_absolute() or ".." in name.parts or not scope(result).is_relative_to(scope(root)):
         raise ValueError("整局文件路径超出资料根")
     if not result.is_file():
         raise ValueError(f"缺少整局文件：{relative}")
@@ -39,6 +54,7 @@ def _rows(path: Path) -> list[dict[str, Any]]:
 
 def read_episodes(dataset: Path) -> list[dict[str, Any]]:
     """核对一局一份索引、全部文件摘要与时序，不按动作数量过滤对局。"""
+    dataset = _io_path(dataset)
     manifest = json.loads((dataset / "DATASET.json").read_text(encoding="utf-8"))
     index_path = _member(dataset, "index.jsonl")
     if (
@@ -67,16 +83,31 @@ def read_episodes(dataset: Path) -> list[dict[str, Any]]:
         if episode["stage"]["stage_id"] != row["stage_id"]:
             raise ValueError("关卡索引与对局关卡不一致")
         coverage = episode["coverage"]
+        retired = episode.get('source_retirement') or {}
+        retirement_file = root / 'source-retirement.json'
+        retired_valid = (
+            episode.get('video', {}).get('storage') == 'observations_without_source_video/1'
+            and episode['video'].get('path') is None
+            and coverage.get('source_video_removed_by_user_policy') is True
+            and retired.get('schema') == 'guide_source_video_retention/1'
+            and retired.get('verified_original_sha256') == episode['video'].get('sha256') == episode.get('video_sha256')
+            and retired.get('source_url') == episode.get('source_url')
+            and retired.get('all_analysis_frames_preserved') is True
+            and retired.get('user_requested_original_removal') is True
+            and retirement_file.is_file()
+            and json.loads(retirement_file.read_text(encoding='utf-8')) == retired
+            and episode['files_sha256'].get('source-retirement.json') == hashlib.sha256(retirement_file.read_bytes()).hexdigest()
+        )
         if (
-            coverage.get("whole_recording_preserved") is not True
+            (coverage.get("whole_recording_preserved") is not True and not retired_valid)
             or coverage.get("complete_observation_stream_for_declared_sampling") is not True
             or not isinstance(coverage.get("unknown_history_requires_reset"), bool)
             or (
                 not coverage.get("action_annotations_complete")
                 and coverage.get("unknown_history_requires_reset") is not True
             )
-            or episode["video"]["path"] not in episode["files_sha256"]
-            or episode["files_sha256"][episode["video"]["path"]] != episode["video"]["sha256"]
+            or (not retired_valid and episode["video"]["path"] not in episode["files_sha256"])
+            or (not retired_valid and episode["files_sha256"].get(episode["video"]["path"]) != episode["video"]["sha256"])
         ):
             raise ValueError("整局缺少完整录像或标注缺口声明")
         for relative, expected in episode["files_sha256"].items():
@@ -158,12 +189,14 @@ def encode_episode_dataset(
     stages = _load_stagefeat(processed / "stagefeat.parquet")
     operator_ids, _ = _load_featvec(processed / "featvec_operators.parquet")
     name_map = _load_name_map(processed / "featvec_operators.parquet")
+    identities=operator_identities(processed / "featvec_operators.parquet")
     feature_index = {key: i for i, key in enumerate(operator_ids)}
     records = []
     temporal_fields = (
         "type",
         "target",
         "cell",
+        "cell_supervision",
         "dir",
         "state_feat",
         "observed_states",
@@ -171,6 +204,8 @@ def encode_episode_dataset(
     )
     for episode in episodes:
         meta = episode["meta"]
+        if any((op['name'],op['char_id']) not in identities for op in meta['roster']):
+            raise ValueError('视频干员名字与静态身份表不一致')
         members = sorted(
             by_video.get(meta["source_video_id"], []),
             key=lambda row: (
@@ -204,7 +239,7 @@ def encode_episode_dataset(
                 battle_states=[],
                 action_events=None,
                 sf=stages[stage_id],
-                name2cid=name_map,
+                name2cid={op['name']:op['char_id'] for op in meta['roster']},
                 featvec_idx=feature_index,
                 vocab=Vocab(extra_tokens=decision_report["target_vocab"]),
                 stats=BuildStatsV1(),
@@ -244,6 +279,9 @@ def encode_episode_dataset(
             ),
             action_times_ms=np.asarray([p["state"]["t_ms"] for p in provenance], np.float64),
             decision_provenance=provenance,
+            action_types_raw=np.asarray([p["action"]["type"] for p in provenance]),
+            action_target_kinds=np.asarray([p["action"].get("target_kind") or ("operator" if p["action"].get("name") else "global") for p in provenance]),
+            action_direction_observed=np.asarray([p["action"].get("direction") in {"Up", "Down", "Left", "Right"} for p in provenance], dtype=np.bool_),
             episode_provenance=meta,
             episode_bundle_relative=episode["relative"],
             trajectory_raw=episode["trajectory"],

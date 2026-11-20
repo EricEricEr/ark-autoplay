@@ -1,24 +1,54 @@
-"""编队与阵容随机化模块。
+"""编队兼容入口：规划、合法性与界面应用分开。"""
 
-职责（对应设计文档 §5.4 / §10）：按 prts.plus 作业要求的阵容自动完成
-游戏内编队；并生成阵容随机化变体（同关换队，作为数据增强，防止模型
-"认关背答案"）。变体生成受 configs/jobs/ 中每关任务的变体数约束，
-生成结果交给 replay_controller 逐变体重放。
-
-干员以社区通用代号引用（与 prts.wiki 对齐），不涉及任何游戏素材本体。
-"""
-
-# TODO(M0): 实现按作业阵容自动编队（联动 MaaCore 编队界面操作）。
-# TODO(M1): 实现阵容随机化变体生成（同定位干员替换 + 阵容哈希去重）。
+from ark_core.autoplay.team import (
+    Operator,
+    Selection,
+    TeamRules,
+    plan_team,
+    validate_team,
+)
 
 
 class SquadBuilder:
-    """编队构造器（占位 stub，M0 实现）。"""
+    """实例化不操作游戏，所有候选遵守当前账号和用户配置。"""
 
-    def build(self, squad: list[str]) -> None:
-        """按给定干员代号列表完成游戏内编队。"""
-        raise NotImplementedError
+    def __init__(self, roster: list[Operator], rules: TeamRules, *, apply=None):
+        self.roster, self.rules, self.apply = roster, rules, apply
 
-    def variants(self, squad: list[str], n: int) -> list[list[str]]:
-        """生成 n 个阵容随机化变体（占位）。"""
-        raise NotImplementedError
+    def plan(self, required_tags: set[str], *, consider_support=False):
+        return plan_team(self.roster, self.rules, required_tags, consider_support=consider_support)
+
+    def build(self, squad: list[Selection]) -> None:
+        validate_team(squad, self.roster, self.rules)
+        if self.apply is None:
+            raise ValueError("尚未绑定当前模拟器的编队执行器")
+        self.apply(squad)
+
+    def variants(self, squad: list[Selection], n: int) -> list[list[Selection]]:
+        """生成明确请求数量的合法变体，不穷举组合或解除锁定。"""
+        if type(n) is not int or n < 0:
+            raise ValueError("变体数量必须为非负整数")
+        validate_team(squad, self.roster, self.rules)
+        output = [list(squad)] if n else []
+        if len(output) >= n:
+            return output
+        seen = {tuple((s.name, s.skill, s.borrowed) for s in squad)}
+        for operator in self.roster:
+            for skill in operator.skills:
+                for index, old in enumerate(squad):
+                    if old.name in self.rules.locked or old.name in self.rules.locked_support:
+                        continue
+                    variant = list(squad)
+                    variant[index] = Selection(operator.name, skill, not operator.owned)
+                    identity = tuple((s.name, s.skill, s.borrowed) for s in variant)
+                    if identity in seen:
+                        continue
+                    try:
+                        validate_team(variant, self.roster, self.rules)
+                    except (ValueError, PermissionError):
+                        continue
+                    output.append(variant)
+                    seen.add(identity)
+                    if len(output) >= n:
+                        return output
+        return output

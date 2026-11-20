@@ -1,17 +1,31 @@
-"""子弹时间决策时序器。
+"""本地打关调度器，暂停与恢复以持久任务状态为准。"""
 
-时序（见设计文档 §9 执行层设计）：
-    点选待部署卡 → 游戏进入约 0.2 倍速（减速窗口）→ 本地推理（预算 ≤2s）
-    → 拖放落格 → 恢复正常速度。
-    推理超时兜底：超时取当前最高分的合法动作。
-    注意：全暂停（暂停菜单）下不能部署，不作为决策时序基础。
+import threading
+from typing import Any
 
-职责：
-    - 按上述时序编排 capture / runtime / input 三个模块完成一次决策执行；
-    - 执行失败兜底：识别置信度低或输入未生效 → 重试一次 → wait 并记录异常 tick；
-    - 异常 tick 记录可供 DAgger 纠偏收割（走协议落盘，不依赖 bridge 代码）。
 
-TODO(M0): 实现时序状态机、推理超时监控与失败重试逻辑。
-"""
+class Scheduler:
+    """按真实观测推进，不按固定战斗时长或动作数截断。"""
 
-# TODO(M0): 时序状态机占位，实现阶段补齐。
+    def __init__(self, service: Any, interval_s: float = 0.2) -> None:
+        if interval_s <= 0:
+            raise ValueError("观察间隔必须为正")
+        self.service, self.interval_s = service, interval_s
+        self.closed = threading.Event()
+        self.closing = False
+
+    def step(self) -> None:
+        self.service.tick()
+
+    def run(self) -> None:
+        while not self.closed.is_set():
+            self.step()
+            if self.closing and self.service.task.state != "pausing":
+                self.closed.set()
+            self.closed.wait(self.interval_s)
+
+    def close(self) -> None:
+        self.service.user_pause()
+        self.closing = True
+        if self.service.task.state != "pausing":
+            self.closed.set()

@@ -125,7 +125,7 @@ class Settings:
     resource_authorized_at: str = ""
     automatic_recovery: bool = True
     convert_after: bool = False
-    support_unit_usage: int = 1
+    support_unit_usage: int = 0
     demo: bool = False
     accepted_notice: bool = False
     last_run_dir: str = ""

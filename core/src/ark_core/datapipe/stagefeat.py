@@ -52,8 +52,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import pyarrow as pa
-import pyarrow.parquet as pq
 import yaml
 
 from .sources import DataConfig, ResolvedSources, out_path
@@ -327,6 +325,8 @@ def build_stagefeat(
     ``include_variants=False`` 时跳过 ``#f#`` / ``#s`` 变体（它们与主关卡共用
     level_id 且 grid/routes/spawns/options 实测完全一致，重复入表只会放大权重）。
     """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
     section = dict(cfg.raw.get("stagefeat") or {})
     max_rows = int(section.get("max_grid_rows", DEFAULT_MAX_GRID))
     max_cols = int(section.get("max_grid_cols", DEFAULT_MAX_GRID))

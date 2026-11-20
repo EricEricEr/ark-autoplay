@@ -25,12 +25,6 @@ def normalized_template_score(image: np.ndarray, template: np.ndarray) -> float:
     energy = float((centered * centered).sum())
     if energy <= 0:
         return 0.0
-    if image.shape == template.shape:
-        observed = image - image.mean(axis=(0, 1), keepdims=True)
-        denominator = np.sqrt(float((observed * observed).sum()) * energy)
-        if denominator <= 1e-12:
-            return 0.0
-        return float(np.clip((observed * centered).sum() / denominator, -1.0, 1.0))
     shape = (ih + height - 1, iw + width - 1)
     numerator = np.zeros((ih - height + 1, iw - width + 1))
     for channel in range(3):

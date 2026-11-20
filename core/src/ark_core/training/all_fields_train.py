@@ -18,16 +18,9 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from ..models.track_a.all_fields import AllFieldsPolicy
-from ..models.track_a.policy_v2 import TrackAPolicyV2
-from ..models.track_a.policy_v3 import TrackAPolicyV3
-from ..models.track_a.policy_v4 import TrackAPolicyV4
-from .policy_input_v4 import collate_v4, forward_batch_v4
-from .action_timing import interval_loss
 from .imitate import TrainConfig, compute_loss, set_seed, to_device
 from .imitate_v1 import MetricsV1, collate_v1, forward_batch_v1
 from .pretrain_ssl import load_pretrained_into
-from .policy_input_v2 import DYNAMIC_FIELDS, collate_v2, forward_batch_v2
-from .policy_input_v3 import DYNAMIC_FIELDS as DYNAMIC_FIELDS_V3, collate_v3, forward_batch_v3
 from .rotation import write_report
 
 
@@ -70,7 +63,6 @@ def one_loss(
     gen: torch.Generator,
     *,
     evaluate: bool = False,
-    capture_gradients: bool = False,
 ) -> tuple[Tensor, dict, dict[str, Tensor] | None]:
     """有证据的字段才产生损失；计划重构与实际策略模仿分别计数。"""
     device = batch["cells"].device
@@ -101,15 +93,6 @@ def one_loss(
         valid = selections[key]
         if key != "states":
             valid = valid.unsqueeze(-1).expand_as(gold)
-        if key == "squad" and "squad_feature_target_mask" in record:
-            labels = torch.as_tensor(record["squad_feature_target_mask"], dtype=torch.bool, device=device)
-            if tuple(labels.shape) != tuple(gold.shape[1:]):
-                raise ValueError("编队逐字段监督掩码与完整输入不符")
-            valid = valid & labels.unsqueeze(0)
-        # Route channels are contextual inputs, never extra reconstruction targets.
-        if key == "cells" and gold.shape[-1] > 5:
-            valid = valid.clone()
-            valid[..., 5:] = False
         count = int(valid.sum())
         value = (
             F.huber_loss(
@@ -122,17 +105,13 @@ def one_loss(
             else total * 0
         )
         total = total + float(auxiliary["weights"][key]) * value
-        metrics[key] = {"n": count, "loss_sum": float(value.detach()) * count,
-                        "loss": float(value.detach())}
+        metrics[key] = {"n": count, "loss_sum": float(value.detach()) * count}
     count = int(selections["plan"].sum())
-    plan_loss = 0.0
     if count:
         value = F.cross_entropy(out["plan"][selections["plan"]], planned[selections["plan"]])
-        plan_loss = float(value.detach())
         total = total + float(auxiliary["weights"]["plan"]) * value
     metrics["plan"] = {
         "n": count,
-        "loss": plan_loss,
         "correct": int(
             (out["plan"].argmax(-1)[selections["plan"]] == planned[selections["plan"]]).sum()
         ),
@@ -147,42 +126,15 @@ def one_loss(
             label = torch.tensor([target], device=device)
             value = F.cross_entropy(classification[key], label)
             total = total + float(auxiliary["weights"][key]) * value
-            metrics[key] = {"n": 1, "correct": int(classification[key].argmax(-1).item() == target),
-                            "loss": float(value.detach())}
+            metrics[key] = {"n": 1, "correct": int(classification[key].argmax(-1).item() == target)}
         else:
-            metrics[key] = {"n": 0, "correct": 0, "loss": 0.0}
-    gradient_parts = {"auxiliary": total} if capture_gradients else {}
-    policy_loss, policy_parts, timing_loss = 0.0, {}, 0.0
+            metrics[key] = {"n": 0, "correct": 0}
     policy = None
     if record["policy_allowed"]:
-        policy = (forward_batch_v4(model.policy, batch, teacher_forcing=not evaluate, legality=False)
-                  if isinstance(model.policy, TrackAPolicyV4) else
-                  forward_batch_v3(model.policy, batch, teacher_forcing=not evaluate)
-                  if isinstance(model.policy, TrackAPolicyV3) else
-                  forward_batch_v2(model.policy, batch, teacher_forcing=not evaluate)
-                  if isinstance(model.policy, TrackAPolicyV2)
-                  else forward_batch_v1(model.policy, batch))
-        value, policy_parts = compute_loss(policy, batch, cfg)
-        policy_loss = float(value.detach())
-        if capture_gradients:
-            gradient_parts['policy'] = float(auxiliary["weights"]["policy"]) * value
+        policy = forward_batch_v1(model.policy, batch)
+        value, _ = compute_loss(policy, batch, cfg)
         total = total + float(auxiliary["weights"]["policy"]) * value
-    if isinstance(model.policy, TrackAPolicyV4):
-        valid = batch['timing_known']
-        if bool(valid.any()):
-            predicted = model.policy.forward_timing(batch)
-            value = interval_loss(predicted,batch['timing_lower'],batch['timing_upper'],valid)
-            timing_loss = float(value.detach())
-            if capture_gradients:
-                gradient_parts['timing'] = float(auxiliary['timing_loss_weight']) * value
-            total = total + float(auxiliary['timing_loss_weight']) * value
-        metrics['timing'] = {'n':int(valid.sum()), 'loss':timing_loss}
-        if evaluate and record['policy_allowed']:
-            policy = forward_batch_v4(model.policy,batch,legality=True)
-    metrics["policy"] = {"n": len(record["type"]) if policy is not None else 0,
-                         "loss": policy_loss, **{key + '_loss': value for key, value in policy_parts.items()}}
-    if capture_gradients:
-        metrics['_gradient_tensors'] = gradient_parts
+    metrics["policy"] = {"n": len(record["type"]) if policy is not None else 0}
     return total, metrics, policy
 
 
@@ -199,42 +151,20 @@ def evaluate_all(
     model.eval()
     counts: dict[str, Counter] = {}
     policy_metrics = MetricsV1()
-    source_metrics: dict[str, MetricsV1] = {}
-    source_tasks: dict[str, dict[str, Counter]] = {}
-    source_counts: Counter = Counter()
-    source_actions: dict[str, dict[str, Counter]] = {}
     per_record = []
     gen = torch.Generator().manual_seed(cfg.seed)
     for record in records:
-        source = record.get("source_kind", "local_collection")
-        source_counts[source] += 1
         batch = to_device(batches[record["coverage_id"]], device)
         loss, measured, policy = one_loss(model, record, batch, cfg, auxiliary, gen, evaluate=True)
         for key, values in measured.items():
             counts.setdefault(key, Counter()).update(values)
-            source_tasks.setdefault(source, {}).setdefault(key, Counter()).update(values)
         if policy is not None:
             policy_metrics.add_batch(policy, batch, float(loss))
-            source_metrics.setdefault(source, MetricsV1()).add_batch(policy, batch, float(loss))
-            from ..protocol.action import ACTION_TYPES, DIRECTIONS
-            gold = batch["type"][0]
-            predictions = {key: value[0].argmax(-1) for key, value in policy.items()}
-            for index in range(len(record["type"])):
-                name = ACTION_TYPES[int(gold[index])]
-                cell_ok = bool(batch["cell_supervision"][0, index])
-                dir_ok = name == "deploy" and int(batch["dir"][0, index]) != DIRECTIONS.index("None")
-                target_ok = bool(batch["target_supervision"][0, index])
-                current = source_actions.setdefault(source, {}).setdefault(name, Counter())
-                current.update(n=1, type_correct=int(predictions["type"][index] == gold[index]),
-                    target_total=int(target_ok), target_correct=int(target_ok and predictions["target"][index] == batch["target"][0, index]),
-                    cell_total=int(cell_ok), cell_correct=int(cell_ok and predictions["cell"][index] == batch["cell"][0, index]),
-                    dir_total=int(dir_ok), dir_correct=int(dir_ok and predictions["dir"][index] == batch["dir"][0, index]))
         per_record.append(
             {
                 "id": record["coverage_id"],
                 "measured": measured,
                 "collection_dataset": record.get("collection_dataset", "unclassified"),
-                "source_kind": source,
             }
         )
     if len(per_record) != len(records):
@@ -254,12 +184,6 @@ def evaluate_all(
         "policy": policy_metrics.summary(),
         "per_record": per_record,
         "collection_datasets": dict(Counter(row["collection_dataset"] for row in per_record)),
-        "by_source": {source: {
-            "records": count,
-            "tasks": {key: dict(value) for key, value in source_tasks[source].items()},
-            "policy": source_metrics.get(source, MetricsV1()).summary(),
-            "policy_by_action_type": {key: dict(value) for key, value in source_actions.get(source, {}).items()},
-        } for source, count in source_counts.items()},
     }
 
 
@@ -288,13 +212,6 @@ def train_all_fields(
         raise ValueError("损失权重不能为负")
     set_seed(cfg.seed)
     device = torch.device(device_name)
-    version = auxiliary.get('policy_version', 'v1')
-    use_v2 = version == 'v2'
-    use_v4 = version == 'v4'
-    use_v3 = version in ['v3','v4']
-    dynamic_fields = DYNAMIC_FIELDS_V3 if use_v3 else DYNAMIC_FIELDS
-    extra = ({'policy_class': TrackAPolicyV4 if use_v4 else TrackAPolicyV3 if use_v3 else TrackAPolicyV2,
-              'dynamic_dim': len(dynamic_fields)} if use_v2 or use_v3 else {})
     model = AllFieldsPolicy(
         featvec_dim=featvec.shape[1],
         vocab_size=len(vocab) + 1,
@@ -307,14 +224,12 @@ def train_all_fields(
         dropout=cfg.dropout,
         n_plan_types=len(build_report["plan_types"]) + 1,
         n_failure_types=len(build_report["failure_types"]) + 1,
-        **extra,
     ).to(device)
     training = [r for r in records if r["coverage_id"] in train_ids]
     evaluation = [r for r in records if r["coverage_id"] in eval_ids]
     if len(training) != len(train_ids) or len(evaluation) != len(eval_ids):
         raise ValueError("资料划分丢失或身份重复")
-    collate_fn = collate_v4 if use_v4 else collate_v3 if use_v3 else collate_v2 if use_v2 else collate_v1
-    batches = {r["coverage_id"]: collate_fn([r], featvec, 12) for r in records}
+    batches = {r["coverage_id"]: collate_v1([r], featvec, 12) for r in records}
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     generator = torch.Generator().manual_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)
@@ -326,7 +241,6 @@ def train_all_fields(
         "vocab": vocab,
         "plan_types": build_report["plan_types"],
         "failure_types": build_report["failure_types"],
-        "input_contract": build_report.get("input_contract"),
     }
     fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
     last = output / "last.pt"
@@ -372,9 +286,7 @@ def train_all_fields(
             if not bool(torch.isfinite(loss)):
                 raise ValueError(f"非有限损失，资料保留并停止：{identity}")
             loss.backward()
-            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-            if not bool(torch.isfinite(norm)):
-                raise ValueError(f"非有限梯度，未更新权重：{identity}")
+            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
             optimizer.step()
             visits[identity] += 1
             used = applied.setdefault(identity, Counter())
@@ -449,10 +361,6 @@ def train_all_fields(
             ),
             "training_records": len(training),
             "auxiliary_weights_in_last_checkpoint": True,
-            "input_contract": build_report.get("input_contract"),
-            "policy_version": version,
-            "dynamic_fields": list(dynamic_fields) if use_v2 or use_v3 else [],
-            "evaluation_current_fields": 'model_predictions',
         },
     )
     result = {

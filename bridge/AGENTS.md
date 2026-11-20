@@ -1,11 +1,11 @@
 # AGENTS.md —— ark-autoplay-maa-bridge
 
 > 本文件是所有 AI 协作者（Copilot / Codex / Cursor / Gemini CLI / Kimi Code 等）的总入口（AAIF 约定）。
-> **CI 命令变更时必须同步更新本文件**（CI 含本文件与工作流一致性检查的前瞻要求，见设计文档 §13）。
+> 目前仓库 CI 只运行根目录的隐私检查（`.github/workflows/privacy.yml`）；下列测试与检查需在本地运行。CI 命令若有变更，须同步更新本文件。
 
 ## 项目概述
 
-Arknights Autoplay 合并仓的 `bridge/` 子目录：**数据工厂 + 战场状态供给**。职责：MAA 自动重放 prts.plus 作业，逐 tick 落盘结构化战场状态与动作，产出带协议版本戳的通关轨迹。当前为 **v1WIP**：重放工厂链路已实测跑通（导航/接管/落盘），squad_builder 与 instance_pool 仍为占位 stub。
+Arknights Autoplay 合并仓的 `bridge/` 子目录：**数据工厂 + 战场状态供给**。职责：MAA 自动重放 prts.plus 作业，逐 tick 落盘结构化战场状态与动作，产出带协议版本戳的通关轨迹。当前为 **v1WIP**：重放工厂链路已实测跑通（导航/接管/落盘），另有 Windows 采集助手（ArkCollector）与云端调度；instance_pool 仍为占位 stub。按 2026-11-20 的裁决，成品运行时不依赖 MAA，本目录经 MAA 的采集与实验只用于开发期。视频/像素 autoplay 路线已冻结并移出主线（标签 `archive/pixel-route-20261120`）。
 
 ### 铁律（最高优先级）
 
@@ -29,19 +29,38 @@ Arknights Autoplay 合并仓的 `bridge/` 子目录：**数据工厂 + 战场状
 
 ```
 ├── src/bridge/              # Python 包 ark-bridge
-│   ├── maa_driver.py        # MAA 薄封装：连接/回调事件流/Copilot 下发/adb 截图点触
-│   ├── navigator.py         # 主线导航：固定点位（钳位锚定）+ 蓝钮像素校验进 briefing
+│   ├── maa_driver.py        # MAA 驱动封装：连接/回调事件流/Copilot 与 SingleStep 下发/adb 截图点触
+│   ├── nav_maa.py           # Copilot 直达：用 MAA 的 Copilot 任务一次完成导航 + 执行作业
+│   ├── navigator.py         # 主线导航：逐关固定点位（钳位锚定）+ 蓝钮像素校验进 briefing
+│   ├── maa_stages.py        # 关卡可导航性判定（依据 MaaCore 源码）
+│   ├── replay_controller.py # 作业重放调度（数据工厂主循环）：领作业→进图→执行→结算推进→存盘
+│   ├── battle_state.py      # 补丁 MaaCore 的 BattleState 回调 → 协议化状态序列
+│   ├── battle_lifecycle.py  # 战斗生命周期：按 HUD/结算/主页证据判定，不用数值冻结代替结束
 │   ├── state_logger.py      # 作战期节拍截图（1.5s tick + 事件补拍，PNG 落盘）
-│   ├── replay_controller.py # 作业重放调度：领作业→进图→执行→结算推进→存盘
 │   ├── blocker_watchdog.py  # 卡死自愈看门狗：阻断画面像素检出（判负结算/等级过低横幅/
 │   │                        #   同步弹窗）+ 战斗中剧情冻结停滞检测（story_freeze，文本区
 │   │                        #   连点）+ 点屏消解 + episode 记账（blockers_dismissed /
 │   │                        #   battle_result；单测全合成图，真实截图不入库）
+│   ├── live_trace.py        # 采集中即时保存原始事件和状态，中断也保留已收到的数据
 │   ├── episode_writer.py    # 轨迹写出（protocol_version 戳 + 截图校验哈希）
 │   ├── convert_episodes.py  # 采集端离线配对/结构验收；输出新目录，不动原件，无视频依赖
-│   ├── squad_builder.py     # 按作业阵容自动编队；阵容随机化变体生成（占位 stub）
-│   └── instance_pool.py     # MuMu 多开实例池（2-3 并发，多开器管理；占位 stub）
-├── maacore/                 # 上游 pin 与重建说明；本地 _src/ 不入库
+│   ├── gen_queue.py         # 生成重放队列（覆盖优先）
+│   ├── candidate_coverage.py  # 无固定编队作业：每名合格候选至少覆盖一次
+│   ├── roster_state.py      # 名册统一入口：练度双通道 + 部署掩码
+│   ├── collect_operbox.py   # OperBox 名册采集
+│   ├── resource_policy.py   # 账号资源权限：采集者默认禁止源石
+│   ├── copilot_schema.py    # MAA 作业动作语义：保留全部受支持动作和字段
+│   ├── source_originals.py  # 原始作业补全：缺失字段不猜填
+│   ├── stage_modes.py       # 从原始关卡身份解析模式与导航身份
+│   ├── collection_*.py      # 采集用途分库、质量分账、分库转换
+│   ├── manual_*.py          # 玩家手动采集：旁路记录、原始输入解析、离线整理
+│   ├── data_paths.py        # 项目数据与导出路径校验
+│   ├── loop_runner.py       # 实验性模型闭环（需 core 训练环境与本地模型产物）
+│   ├── collector/           # Windows 采集助手（ArkCollector）
+│   ├── cloud/               # 云端采集调度：账号练度、在途任务、可核验的数据交接
+│   ├── resources/           # 运行时资源（战斗生命周期判定参数、post_battle 任务）
+│   └── instance_pool.py     # MuMu 多开实例池（占位 stub）
+├── maacore/                 # 上游 pin 与重建说明；源码 checkout 放在仓库外（见其 README 的 $MAA_SRC）
 ├── patches/                 # 对 fork 的本地改动补丁（按序编号，不直接改 fork 树）
 ├── configs/
 │   ├── jobs_main_v1.json    # v1 主线低星作业队列（内嵌 MAA 形态作业 + prts.plus 署名）
@@ -49,9 +68,9 @@ Arknights Autoplay 合并仓的 `bridge/` 子目录：**数据工厂 + 战场状
 │   ├── jobs/                # 后续每关重放任务定义（作业 id、阵容、变体数）
 │   └── instances/           # MuMu 实例定义（端口/分辨率/DPI；example.yaml 为模板，
 │                            #   mumu_local.yaml 为开发机实例，路径属机器本地配置）
-├── docs/adr/                # 决策记录（0001 = 纯 Python 驱动官方 MAA，不 fork）
+├── docs/                    # 采集者指南、采集助手、手动采集、云端采集；adr/ 为决策记录
+├── tools/skland/            # 森空岛扫码练度导出（Node.js 18+，无 npm 依赖）
 ├── tests/                   # 纯逻辑单测（转换器/写出器/几何表/像素判定）
-├── .github/                 # CI、Copilot 指令、PR/Issue 模板
 ├── LICENSE                  # AGPL-3.0
 └── NOTICE.md                # 衍生作品声明与已核实的上游许可/使用约束
 ```
@@ -78,7 +97,7 @@ uv run ruff format --check   # 格式检查（如启用）
 uv run pyright       # 类型检查（引入 pyright 后启用；当前未配置，属 TODO）
 ```
 
-以上命令与 `.github/workflows/ci.yml` 保持一致；**改 CI 必改本节**。
+以上命令在本地运行；仓库 CI 目前只运行根目录的隐私检查。
 
 ## 代码风格
 
@@ -95,7 +114,7 @@ uv run pyright       # 类型检查（引入 pyright 后启用；当前未配置
 ## PR 约定
 
 - 标题格式：`<type>(<scope>): <摘要>`，type ∈ `feat / fix / chore / docs / test / refactor / ci / protocol`，scope 用模块名（如 `state_logger`、`instance_pool`）。
-- **必须按 ReviewBench 九类打标**（Correctness / Security / Reliability / Maintainability / Testing / Performance / API architecture / Accessibility / Documentation × High / Medium / Low），勾选表已在 `.github/PULL_REQUEST_TEMPLATE.md` 内置，逐项自评后提交。
+- **必须按 ReviewBench 九类打标**（Correctness / Security / Reliability / Maintainability / Testing / Performance / API architecture / Accessibility / Documentation × High / Medium / Low），逐项自评后提交。
 - 协议字段改动：必须升 `PROTOCOL_VERSION` 并在 PR 描述附迁移说明。
 
 ## 安全红线（违反即打回）

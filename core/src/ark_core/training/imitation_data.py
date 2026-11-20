@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import polars as pl
+import pyarrow.parquet as pq
 
 from ..datapipe.stagefeat import normalize_deploy_location
 from ..protocol.action import (
@@ -119,11 +119,11 @@ def _load_stagefeat(path: Path) -> dict[str, dict[str, Any]]:
     缺席（合成测试 parquet / 旧产物）时行内不落该键，消费方按空路线处理。
     """
     want = ["stage_id", "rows", "cols", "grid", "spawns", "opt_initial_cost"]
-    schema_cols = set(pl.read_parquet_schema(path))
+    schema_cols = set(pq.read_schema(path).names)
     cols = want + (["routes"] if "routes" in schema_cols else [])
-    t = pl.read_parquet(path, columns=cols)
+    t = pq.read_table(path, columns=cols)
     out: dict[str, dict[str, Any]] = {}
-    for r in t.to_dicts():
+    for r in t.to_pylist():
         out[str(r["stage_id"])] = r
     return out
 
@@ -133,14 +133,14 @@ def _load_featvec(path: Path) -> tuple[list[str], np.ndarray]:
 
     只取数值列（元信息列不参与），并做列内标准化用不上——featvec 已按配置归一化过。
     """
-    t = pl.read_parquet(path)
-    cols = t.columns
+    t = pq.read_table(path)
+    cols = t.column_names
     meta = {"char_id", "name", "rarity_tier", "sub_profession"}
     vec_cols = [c for c in cols if c not in meta]
-    ids = [str(x) for x in t['char_id'].to_list()]
+    ids = [str(x) for x in t.column("char_id").to_pylist()]
     mat = np.zeros((len(ids), len(vec_cols)), dtype=np.float32)
     for j, c in enumerate(vec_cols):
-        col = t[c].to_list()
+        col = t.column(c).to_pylist()
         mat[:, j] = np.asarray([float(v or 0.0) for v in col], dtype=np.float32)
     return ids, mat
 

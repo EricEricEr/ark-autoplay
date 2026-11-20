@@ -26,7 +26,7 @@ torchvision = { index = "pytorch-cu128" }
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6", "pyright>=1.1.380"]
 train = ["torch>=2.11", "numpy>=2.0", "polars>=2.0,<3"]
-# 冻结路线的归档测试（tests/autoplay）与部分实验脚本需要 OpenCV
+# 仓库外的部分实验脚本需要 OpenCV（冻结路线代码见标签 archive/pixel-route-20261120）
 vision = ["opencv-python>=5"]
 # 原工作区实验环境中的工具：YOLO 敌人识别实验、绘图、资源监控、抓取脚本
 tools = ["torchvision>=0.26", "ultralytics", "matplotlib", "psutil", "nvidia-ml-py", "httpx", "requests"]

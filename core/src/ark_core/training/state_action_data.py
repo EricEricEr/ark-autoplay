@@ -92,7 +92,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import polars as pl
+import pyarrow.parquet as pq
 
 from ..datapipe.routefeat import route_feature_channels
 from ..datapipe.stagefeat import normalize_deploy_location
@@ -361,9 +361,9 @@ def choose_holdout_stages(counts: dict[str, int], n: int, min_eps: int) -> list[
 
 def _load_name_map(path: Path) -> dict[str, str]:
     """读 featvec 的中文名 → char_id 映射（作业里的干员以中文名出现）。"""
-    t = pl.read_parquet(path, columns=["char_id", "name"])
-    ids = [str(x) for x in t['char_id'].to_list()]
-    names = [str(x) for x in t['name'].to_list()]
+    t = pq.read_table(path, columns=["char_id", "name"])
+    ids = [str(x) for x in t.column("char_id").to_pylist()]
+    names = [str(x) for x in t.column("name").to_pylist()]
     return {n: cid for n, cid in zip(names, ids, strict=True)}
 
 
@@ -418,7 +418,6 @@ def encode_episode(
     vocab: Vocab,
     stats: BuildStatsV1,
     grid_channels: int = GRID_CHANNELS,
-    require_recorded_pairing: bool = False,
 ) -> dict[str, Any] | None:
     """单局 → v0 record schema + ``state_feat``；不合规返回 None（已在 stats 计数）。
 
@@ -474,17 +473,7 @@ def encode_episode(
         for index, action in enumerate(job.get("actions") or [])
         if str(action.get("type")) in JOB_TYPE_TO_ACTION
     ]
-    alignment = None
-    paired_state_positions = None
-    if require_recorded_pairing:
-        from .action_alignment import align_recorded_actions
-        # Callback target is the original group/name: notify_action runs before group resolution.
-        alignment = align_recorded_actions(raw_job, raw_states, action_events, JOB_TYPE_TO_ACTION)
-        policy_positions = [item['job_action_index'] for item in alignment['accepted']]
-        paired_state_positions = [item['state_index'] for item in alignment['accepted']]
-        actions_all = [job['actions'][index] for index in policy_positions]
-        battle_states = [raw_states[index] for index in paired_state_positions]
-    elif len(battle_states) == len(job.get("actions") or []):
+    if len(battle_states) == len(job.get("actions") or []):
         battle_states = [battle_states[index] for index in policy_positions]
     total = min(len(actions_all), len(battle_states))
     if len(actions_all) != len(battle_states):
@@ -624,10 +613,6 @@ def encode_episode(
         "resolved_group_assignment": assignments,
         "entity_only": total == 0,
         "policy_action_indices": policy_positions[:total],
-        **({"policy_state_indices": paired_state_positions,
-            "action_alignment": alignment,
-            "history_reset": np.asarray([item['history_reset'] for item in alignment['accepted']], dtype=np.bool_)}
-           if alignment is not None else {}),
         "unpaired_actions": copy.deepcopy(actions_all[total:]),
         "unpaired_states": copy.deepcopy(battle_states[total:]),
         "cells": grid_flat,

@@ -1,37 +1,39 @@
 # AGENTS.md —— ark-autoplay-core
 
 > AI 协作 agent 的总入口（AAIF 开放标准，Copilot / Codex / Cursor / Gemini CLI 通用）。
-> **本文件中的命令必须与 CI 实际命令一致；CI 命令变更时必须同步更新本文件。**
+> 目前仓库 CI 只运行根目录的隐私检查（`.github/workflows/privacy.yml`）；下列测试与检查需在本地运行。CI 命令若有变更，须同步更新本文件。
 
 ## 项目概述
 
-明日方舟自主作战 AI 合并仓的 core 子目录（AGPL-3.0）：协议、数据管线、实体 Transformer、状态行为克隆、SSL/K 折评测与实验性推理。像素轨道、DAgger、完整 ONNX 玩家端仍未交付。与 bridge/client 同属单仓，可相互 import；跨进程使用版本化协议。
+明日方舟自主作战 AI 合并仓的 core 子目录（AGPL-3.0）：协议、数据管线、实体 Transformer、状态行为克隆、SSL/K 折评测与实验性推理。像素轨道、DAgger、完整 ONNX 玩家端仍未交付。视频/像素 autoplay 路线已于 2026-11-20 冻结并移出主线（标签 `archive/pixel-route-20261120`）。与 bridge/client 同属单仓，可相互 import；跨进程使用版本化协议。
 
 ## 目录布局
 
 ```text
 src/ark_core/
-├── protocol/      # 状态/动作/轨迹 pydantic schema（改动必须升版本号）+ migrations/ 迁移器
-├── perception/    # state_builder（bridge 原始输出→标准状态）、tile_map（格子坐标系）、enemy_det/
-├── models/        # track_a/（实体 Transformer+指针网络+掩码头）、track_b/（Qwen3-VL-4B QLoRA 配方）
-├── training/      # pretrain_ssl / imitate / augment / dagger
+├── protocol/      # action 常量在用；state/version 只被测试引用；episode、migrations/ 为占位
+├── perception/    # 占位：state_builder、tile_map、enemy_det
+├── models/        # track_a/：policy_v1（主模型）、policy（v0，仍作基础库）、all_fields（多任务）；
+                   # encoder/features/heads/pointer 与 track_b/ 为占位
+├── training/      # imitate / imitate_v1 / state_action_data / all_fields_* / rotation / kfold / pretrain_ssl；
+                   # augment、dagger 为占位
 ├── infer/         # 在线推理胶水（track_a_v1：battle_state → 合法作业动作，链路冒烟层，非能力证据）
-├── evaluation/    # splits（三档划分+泄漏检查）、runner、report、dispute/（争议重标模板）
-├── export/        # to_onnx / quantize
+├── evaluation/    # 占位（家族划分实际在 datapipe.stages_meta / training.kfold / rotation）
+├── export/        # 占位（to_onnx / quantize）
 ├── datapipe/      # 数据管线 v1（featvec/关卡元数据/作业转换/装置类别词表/低练分桶，ADR-0002；
                    # stagefeat 关卡静态特征 v1（ADR-0003）/ routefeat 路线几何→每格通道（v1.1））
-└── baselines/     # 随机合法动作等基线
+└── baselines/     # 占位
 configs/           # 实验配置（yaml，一实验一配置，禁止代码内超参）
 tests/             # unit / integration / golden（合成样例）/ leak（划分泄漏检查）
 data/              # 仅 schema 说明与合成样例，真实数据永不入库
 docs/              # rfc/（协议）、adr/（决策记录）、评测报告
 ```
 
-## 环境命令（与 CI 一致）
+## 环境命令（本地运行）
 
 | 命令 | 用途 |
 |---|---|
-| `uv sync` | 安装全部依赖（含 dev 组，生成 .venv） |
+| `uv sync --all-packages --all-groups` | 安装或同步整个工作区（三个包共用仓库根的 `.venv`，可在任意子目录执行） |
 | `uv run pytest` | 运行全部测试（unit + leak + 占位） |
 | `uv run ruff check` | lint 检查 |
 | `uv run pyright` | 类型检查 |
@@ -46,6 +48,7 @@ docs/              # rfc/（协议）、adr/（决策记录）、评测报告
 | `uv run python -m ark_core.training.run train` | 训练 track_a（配置见 `configs/imitation_v0.yaml`） |
 | `uv run python -m ark_core.training.run_v1 build` | 构建 **v1** 数据集（真机 battle_states ↔ 作业动作对 → npz，配置见 `configs/imitation_v1.yaml`） |
 | `uv run python -m ark_core.training.run_v1 train` | 训练 v1（状态注入版 track_a；指标含 macro-F1 与同口径常数基线，链路冒烟不作能力证据） |
+| `uv run python -m ark_core.training.all_fields_run --config configs/all_fields.yaml` | **当前最新训练入口**：全部资料按可用字段训练，家族轮换后全量拟合（见 `docs/all-fields.md`） |
 
 torch 缺失时 `tests/unit/test_imitation.py` 自动 skip，故未装 train 组也能跑全部门禁。
 训练任务定义、指标口径与**能力边界**见 `docs/adr/0005-imitation-v0.md`（v0 无战场状态，
@@ -72,8 +75,8 @@ torch 缺失时 `tests/unit/test_imitation.py` 自动 skip，故未装 train 组
 ## PR 约定
 
 - 标题格式：`type(scope): 摘要`，`type ∈ {feat, fix, chore, docs, test, refactor, perf}`，scope 取模块名（如 `protocol`、`track_a`）。
-- 所有 PR（人审或 agent 审）必须按 **ReviewBench 九类缺陷 × 三级严重度**打标，清单已内置在 `.github/PULL_REQUEST_TEMPLATE.md`：Correctness / Security / Reliability / Maintainability / Testing / Performance / API architecture / Accessibility / Documentation × High / Medium / Low。
-- CI 全绿（ci）才可合入；模型类改动须附评测报告（见 `.github/instructions/models.instructions.md`）。
+- 所有 PR（人审或 agent 审）必须按 **ReviewBench 九类缺陷 × 三级严重度**打标：Correctness / Security / Reliability / Maintainability / Testing / Performance / API architecture / Accessibility / Documentation × High / Medium / Low。
+- 本地测试全部通过、隐私检查通过才可合入；模型类改动须附评测报告。
 - 协议改动走 RFC（`docs/rfc/`），必须升 `protocol/version.py` 版本号并在 `protocol/migrations/` 提供迁移器。
 
 ## 安全红线

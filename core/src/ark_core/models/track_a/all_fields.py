@@ -13,10 +13,9 @@ from .policy_v1 import TrackAPolicyV1
 class AllFieldsPolicy(nn.Module):
     """所有资料更新同一编码器；失败记录只走辅助目标，不模仿其动作。"""
 
-    def __init__(self, *args: Any, n_plan_types: int, n_failure_types: int,
-                 policy_class: type[nn.Module] = TrackAPolicyV1, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, n_plan_types: int, n_failure_types: int, **kwargs: Any) -> None:
         super().__init__()
-        self.policy = policy_class(*args, **kwargs)
+        self.policy = TrackAPolicyV1(*args, **kwargs)
         d, state_dim = self.policy.d_model, self.policy.state_dim
         self.cell_recon = nn.Linear(d, self.policy.grid_channels)
         self.spawn_recon = nn.Linear(d, 4)

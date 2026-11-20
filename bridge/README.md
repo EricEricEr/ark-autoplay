@@ -29,6 +29,8 @@ MAA 原生编队支持选助战，2026-10-25 已在好友维什戴尔的 1-8 作
 
 验证环境为 Windows 10/11 x64 + MuMu，基线固定 1920×1080、DPI 320。ADB 端口与安装路径按采集者机器配置，同一实例不同时由 MAA GUI 和脚本控制。
 
+下面的 `uv sync --frozen` 只装采集所需，适合只采集的机器。已装完整共享环境的开发机请改用仓库根的 `uv sync --all-packages --all-groups --frozen`。
+
 ```powershell
 uv sync --frozen
 uv run python -m bridge.replay_controller --help

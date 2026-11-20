@@ -40,7 +40,7 @@ docs/              # rfc/（协议）、adr/（决策记录）、评测报告
 
 | 命令 | 用途 |
 |---|---|
-| `uv sync --group train` | 额外安装训练依赖（CI 与数据管线**不需要**，保持门禁轻量） |
+| `uv sync --all-packages --all-groups` | 开发机安装或同步整个工作区，含训练依赖。三个包共用仓库根的 `.venv`；不要在 core/ 下单独 `uv sync`，那会卸掉 bridge/client |
 | `$env:ARK_ML_ROOT="<数据根>"` | 训练管线所有输入/输出路径的根（机器路径不入库） |
 | `uv run python -m ark_core.training.run build` | 构建模仿学习数据集（episodes → npz） |
 | `uv run python -m ark_core.training.run train` | 训练 track_a（配置见 `configs/imitation_v0.yaml`） |

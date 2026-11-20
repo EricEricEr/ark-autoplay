@@ -65,7 +65,13 @@ uv run python -m bridge.replay_controller --help
 
 练度采集优先用 [森空岛一键扫码](bridge/tools/skland/README.md)（现有 Node.js 18+、无 npm 依赖）：一次扫码后自动获取全干员、全部技能/专精和模组记录。只有无法扫码的账号才使用 OperBox，并补充其缺失字段；好友助战的练度单独记录。
 
-各子目录独立管理依赖；开发检查为 `uv run pytest -q`、`uv run ruff check`，core/client 另运行 `uv run pyright`。core 训练依赖通过 `uv sync --group train` 安装。数据管线见 [core README](core/README.md)。
+core、bridge、client 是一个 uv 工作区，共用仓库根的 `.venv`。依赖分组：dev（测试与检查）、train（torch 等训练依赖）、vision（OpenCV）、tools（实验脚本工具）。
+- **开发机完整安装**：在仓库任意位置执行 `uv sync --all-packages --all-groups`。
+- **已装完整环境的开发机不要单独执行某个包的 `uv sync`**：那会按单个包精确同步，把其他包卸掉。`uv run` 不受影响。
+- 只采集的机器按上面在 `bridge/` 下执行 `uv sync --frozen`，只装采集所需。
+- 开发检查为 `uv run pytest -q`、`uv run ruff check`；core/client 另运行 `uv run pyright`。
+
+数据管线见 [core README](core/README.md)。
 
 ## 素材红线
 

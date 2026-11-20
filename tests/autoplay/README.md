@@ -2,13 +2,12 @@
 
 Regression tests for the 11-14 to 11-20 video/pixel-route experiment rounds. The route was frozen on 2026-11-20; these files are kept as an archive only.
 
-Run them with Python 3.12 plus torch, numpy, Pillow and OpenCV:
+Run them from the repository root with the shared environment. `uv sync --all-packages --all-groups` installs all three packages plus torch and OpenCV, so you don't need to set PYTHONPATH:
 
 ```
-set PYTHONPATH=core\src;bridge\src;client\src
 set TEMP=<a temp directory not on the C drive>
 set TMP=%TEMP%
-python -B -m unittest discover -s tests/autoplay -t tests/autoplay
+.venv\Scripts\python.exe -B -m unittest discover -s tests/autoplay -t tests/autoplay
 ```
 
 - The code refuses to store project data on the C drive. The tests create their databases in the temp directory, so TEMP/TMP must point somewhere other than C before running.

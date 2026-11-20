@@ -1,7 +1,7 @@
 # MuMu 12 实例定义 —— 使用【打过补丁的 MaaCore】（含战场状态回调）
 #
 # 与 mumu_local.yaml 的唯一区别是 maa_dir 指向 patched 运行时：
-#   MaaCore.dll 为本项目自建（bridge/maacore/_src/build/bin/Release/MaaCore.dll，
+#   MaaCore.dll 为本项目自建（仓库外源码 checkout 的 build/bin/Release/MaaCore.dll，见 bridge/maacore/README.md；
 #   含 patches/0001-battle-state-callback.patch），resource/ 取自**同一上游 commit**，
 #   其余 DLL 与官方 v6.18.0 发行版一致。
 # 官方目录**零改动**（本运行时是独立目录，非覆盖）。

@@ -28,22 +28,25 @@ maa_runtime_patched/
 
 重建需要已有 C++ 工具链；普通采集者拿到配套运行目录后无需安装编译工具。开发机验证过 VS 2022 Build Tools、Windows SDK、CMake >=3.28、MaaDeps v2.14.1 x64-windows；准确记录见 [UPSTREAM.json](UPSTREAM.json)。
 
-在本仓根目录执行以下取源码/补丁步骤；不要在已有修改的 checkout 上强行覆盖：
+源码 checkout 连同构建产物约 4.7 GB，放在**本仓库之外**，下文用 `$MAA_SRC` 表示其位置。在本仓根目录执行以下取源码与补丁步骤；不要在已有修改的 checkout 上强行覆盖：
 
 ```powershell
-git clone --no-checkout https://github.com/MaaAssistantArknights/MaaAssistantArknights.git bridge/maacore/_src
-git -C bridge/maacore/_src checkout a82a0e13c68d48cc21ec40380ac08c95f46e9802
-git -C bridge/maacore/_src submodule update --init --recursive
-git -C bridge/maacore/_src apply --check ../../patches/runtime-a82a0e13.patch
-git -C bridge/maacore/_src apply ../../patches/runtime-a82a0e13.patch
+$MAA_SRC = "<仓库外自选目录>\_src"
+git clone --no-checkout https://github.com/MaaAssistantArknights/MaaAssistantArknights.git $MAA_SRC
+git -C $MAA_SRC checkout a82a0e13c68d48cc21ec40380ac08c95f46e9802
+git -C $MAA_SRC submodule update --init --recursive
+git -C $MAA_SRC apply --check (Resolve-Path bridge/patches/runtime-a82a0e13.patch)
+git -C $MAA_SRC apply (Resolve-Path bridge/patches/runtime-a82a0e13.patch)
 ```
 
 然后按该 pin 的 `src/MaaUtils`/MaaDeps 说明准备 `src/MaaUtils/MaaDeps` 依赖；版本与 triplet 见清单。以下配置与开发机构建参数一致，并不自动下载依赖：
 
 ```powershell
-cmake -S bridge/maacore/_src -B bridge/maacore/_src/build -G "Visual Studio 17 2022" -A x64 -DBUILD_WPF_GUI=OFF -DBUILD_DEBUG_DEMO=OFF -DBUILD_RESOURCE_UPDATER=OFF -DINSTALL_RESOURCE=OFF -DINSTALL_PYTHON=OFF -DWITH_EMULATOR_EXTRAS=OFF -DMAADEPS_TRIPLET=maa-x64-windows
-cmake --build bridge/maacore/_src/build --config Release --target MaaCore
+cmake -S $MAA_SRC -B $MAA_SRC/build -G "Visual Studio 17 2022" -A x64 -DBUILD_WPF_GUI=OFF -DBUILD_DEBUG_DEMO=OFF -DBUILD_RESOURCE_UPDATER=OFF -DINSTALL_RESOURCE=OFF -DINSTALL_PYTHON=OFF -DWITH_EMULATOR_EXTRAS=OFF -DMAADEPS_TRIPLET=maa-x64-windows
+cmake --build $MAA_SRC/build --config Release --target MaaCore
 ```
+
+`bridge/patches/0001`～`0005` 历史说明中的 `bridge/maacore/_src` 是当时的位置，对应现在的 `$MAA_SRC`。
 
 从 `build/bin/Release/MaaCore.dll` 取构建产物，与同 pin 完整资源、Python/asst、运行依赖组装成独立 `maa_runtime_patched` 目录，不覆盖普通 MAA 安装。不同工具链重建的 DLL 哈希可以不同；参考哈希用于识别维护者当前实测二进制，不能要求所有重建字节相同。
 

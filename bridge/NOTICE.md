@@ -13,7 +13,7 @@
 
 本目录现已包含上游源码的使用与修改：
 
-- `maacore/_src/` 下为 MaaCore 源码（稀疏克隆，**不入库**，按 pinned commit 重建）；
+- MaaCore 源码 checkout 放在本仓库之外（**不入库**，按 pinned commit 重建，步骤见 `maacore/README.md`）；
 - [`patches/0001-battle-state-callback.patch`](patches/0001-battle-state-callback.patch)
   是早期状态回调补丁；当前可重建的完整修改为 [runtime-a82a0e13.patch](patches/runtime-a82a0e13.patch)，其哈希和目标 tree 见 `maacore/UPSTREAM.json`。
 

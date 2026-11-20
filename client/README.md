@@ -18,7 +18,8 @@ Arknights Autoplay is a fully open-source, community-driven, unofficial, non-com
 ```
 
 - **中文**：本仓库承接 core 仓库发布的 ONNX 决策模型与协议，在本机完成「MuMu 屏幕抓取 → ONNX CPU 推理 → 模拟输入」的闭环，是链路末端的执行侧与玩家侧。
-- **English**: Consuming the ONNX decision model and versioned protocol published by `ark-autoplay-core`, this client closes the on-device loop of "MuMu screen capture → ONNX CPU inference → simulated input". It is the execution and player end of the pipeline.
+- **现状**：按 2026-11-20 的裁决，成品运行时不依赖 MAA。上图中经 MAA 的识别只用于开发期采集，成品所需的自有画面识别尚未实现。
+- **English**: Consuming the ONNX decision model and versioned protocol published by `ark-autoplay-core`, this client closes the on-device loop of "MuMu screen capture → ONNX CPU inference → simulated input". It is the execution and player end of the pipeline. Per the 2026-11-20 decision, the shipped product must not depend on MAA at runtime: the MAA-based recognition above is for development-time data collection only, and the product's own screen recognition is not implemented yet.
 
 ## 支持范围 / Supported Environment
 
@@ -29,8 +30,8 @@ Arknights Autoplay is a fully open-source, community-driven, unofficial, non-com
 
 ## 当前状态 / Current Status
 
-- **中文**：立项骨架（roadmap M0）。目录结构、协议约定、工程质量体系已就位，无实现逻辑。路线图见各仓库设计文档，M3（第 5-6 个月）交付可安装客户端 + 公测。
-- **English**: Project skeleton at milestone M0 — directory layout, protocol conventions and the quality toolchain are in place, with no implementation logic yet. A distributable client plus public beta is targeted at M3.
+- **中文**：立项骨架（M0）。目录结构与协议约定已就位，各模块仍是占位，无实现逻辑。按 2026-11-20 的阶段规划，“普通 PC 本地可跑”属于阶段 5。
+- **English**: Project skeleton (M0): the directory layout and protocol conventions are in place, but every module is still a placeholder. Under the 2026-11-20 phase plan, running locally on an ordinary PC is phase 5.
 
 ## 相关目录 / Sibling Directories
 

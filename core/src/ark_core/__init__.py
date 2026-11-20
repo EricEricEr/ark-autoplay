@@ -4,6 +4,3 @@
 训练（training）、评测（evaluation）、导出（export）与基线（baselines）。
 当前为立项骨架，各子包均为占位 stub。
 """
-
-from pkgutil import extend_path
-__path__ = extend_path(__path__, __name__)

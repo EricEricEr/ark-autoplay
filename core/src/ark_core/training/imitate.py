@@ -237,32 +237,33 @@ def compute_loss(
     dev = batch["type"].device
     valid = torch.arange(t, device=dev).unsqueeze(0) < batch["lengths"].unsqueeze(1)
 
+    def ce(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        return nn.functional.cross_entropy(
+            logits.reshape(b * t, -1), target.reshape(b * t), reduction="none"
+        ).reshape(b, t)
+
+    l_type = ce(out["type"], batch["type"])
+    l_target = ce(out["target"], batch["target"])
+    l_cell = ce(out["cell"], batch["cell"])
+    l_dir = ce(out["dir"], batch["dir"])
+
     deploy = (batch["type"] == 0) & valid
-    spatial = batch.get("cell_supervision", deploy) & valid
     has_dir = deploy & (batch["dir"] != DIRECTIONS.index("None"))
-    target_valid = batch.get("target_supervision", valid) & valid
 
-    def masked_ce(key: str, mask: torch.Tensor) -> torch.Tensor:
-        # 仅选择有标签位置；未知值占位不进入交叉熵，也避免inf乘0得到NaN。
-        if bool(mask.any()):
-            return nn.functional.cross_entropy(out[key][mask], batch[key][mask])
-        return out["type"].sum() * 0
-
-    losses = {
-        "type": masked_ce("type", valid),
-        "target": masked_ce("target", target_valid),
-        "cell": masked_ce("cell", spatial),
-        "dir": masked_ce("dir", has_dir),
-    }
+    def mmean(x: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
+        return (x * m).sum() / m.sum().clamp(min=1)
 
     total = (
-        cfg.w_type * losses["type"]
-        + cfg.w_target * losses["target"]
-        + cfg.w_cell * losses["cell"]
-        + cfg.w_dir * losses["dir"]
+        cfg.w_type * mmean(l_type, valid)
+        + cfg.w_target * mmean(l_target, valid)
+        + cfg.w_cell * mmean(l_cell, deploy)
+        + cfg.w_dir * mmean(l_dir, has_dir)
     )
     parts = {
-        key: float(value.detach()) for key, value in losses.items()
+        "type": float(mmean(l_type, valid).detach()),
+        "target": float(mmean(l_target, valid).detach()),
+        "cell": float(mmean(l_cell, deploy).detach()),
+        "dir": float(mmean(l_dir, has_dir).detach()),
     }
     return total, parts
 

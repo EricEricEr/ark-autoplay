@@ -187,7 +187,6 @@ def encode_sources(
             featvec_idx=index,
             vocab=vocab,
             stats=stats,
-            require_recorded_pairing=True,
         )
         if record is None:
             raise ValueError(f"资料编码失败：{source['id']}")
@@ -218,12 +217,10 @@ def encode_sources(
         )
         if not record["policy_allowed"]:
             # 保留候选对齐视图供复核，但通用策略加载器也不能误把失败局当正例。
-            keys = ("type", "target", "cell", "dir", "state_feat", "history_reset")
+            keys = ("type", "target", "cell", "dir", "state_feat")
             record["non_policy_aligned_view"] = {key: record[key] for key in keys}
             for key in keys:
                 record[key] = record[key][:0].copy()
-            record['policy_state_indices'] = []
-            record['policy_action_indices'] = []
             record["entity_only"] = True
         planned = source["job"].get("actions") or []
         record["plan_type"] = np.asarray(

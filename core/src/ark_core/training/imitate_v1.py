@@ -117,16 +117,10 @@ def collate_v1(
         type=np.zeros((b, t_max), dtype=np.int64),
         target=np.zeros((b, t_max), dtype=np.int64),
         cell=np.zeros((b, t_max), dtype=np.int64),
-        cell_supervision=np.zeros((b, t_max), dtype=np.bool_),
         dir=np.zeros((b, t_max), dtype=np.int64),
         state=np.zeros((b, t_max, state_dim), dtype=np.float32),
         lengths=np.zeros(b, dtype=np.int64),
-        target_supervision=np.zeros((b, t_max), dtype=np.bool_),
     )
-    if any("entity_tokens" in record for record in records):
-        ng = max(len(record.get("entity_tokens", [])) for record in records) + 2
-        arr.update(entity_features=np.zeros((b,ng,13),np.float32), entity_feature_mask=np.zeros((b,ng,13),bool),
-                   entity_owner_features=np.zeros((b,ng,featvec.shape[1]),np.float32), entity_valid=np.zeros((b,ng),bool))
     if any("history_reset" in record for record in records):
         arr["history_reset"] = np.zeros((b, t_max), dtype=np.bool_)
 
@@ -147,25 +141,11 @@ def collate_v1(
             if idx >= 0:
                 arr["squad_feat"][i, j] = featvec[idx]
 
-        if "entity_tokens" in r:
-            from ark_core.training.guide_summon_support import validate_record
-            validate_record(r, r["entity_tokens"])
-            ne = len(r["entity_tokens"])
-            for field in ["entity_features", "entity_feature_mask", "entity_valid"]:
-                arr[field][i,1:ne+1] = r[field]
-            for j, valid in enumerate(r["entity_valid"]):
-                if valid:
-                    owner = int(r["entity_owner_slots"][j])
-                    if not 0 <= owner < nq or r["squad_idx"][owner] < 0:
-                        raise ValueError("Summon owner is not in the actual feature-backed squad")
-                    arr["entity_owner_features"][i,j+1] = featvec[r["squad_idx"][owner]]
         t = len(r["type"])
         arr["lengths"][i] = t
         arr["type"][i, :t] = r["type"]
         arr["target"][i, :t] = r["target"]
-        arr["target_supervision"][i, :t] = r.get("target_supervision", np.ones(t, dtype=np.bool_))
         arr["cell"][i, :t] = r["cell"]
-        arr["cell_supervision"][i, :t] = r.get("cell_supervision", r["type"] == _DEPLOY_IDX)
         arr["dir"][i, :t] = r["dir"]
         arr["state"][i, :t] = r["state_feat"]
         if "history_reset" in arr:
@@ -202,7 +182,6 @@ def forward_batch_v1(model: nn.Module, batch: dict[str, Any]) -> dict[str, torch
         h_cell,
         h_dir,
         batch["state"],
-        **{k: batch[k] for k in ["entity_features", "entity_feature_mask", "entity_owner_features", "entity_valid"] if k in batch},
     )
 
 
@@ -212,7 +191,7 @@ class MetricsV1:
 
     - ``type_*``：三数组均为长度 ``len(ACTION_TYPES)`` 的计数（预测为 c / 真值为 c /
       且预测也为 c），逐类 P/R/F1 由其导出；
-    - ``cell`` 按 cell_supervision 统计部署及已核坐标的召唤物动作；``dir`` 只在「deploy 且
+    - ``cell`` 只在 deploy 帧上统计（其余帧无格子语义）；``dir`` 只在「deploy 且
       真值朝向非 None」帧上统计（与 ``compute_loss`` 的掩码口径一致）；``target``
       在全部有效帧上统计（含 UNK 语义：speed 等无目标动作的真值即 UNK 槽）。
     """
@@ -256,15 +235,13 @@ class MetricsV1:
                 self.type_true[c] += int((g == c).sum())
                 self.type_tp[c] += int(((p == c) & (g == c)).sum())
             deploy = g == _DEPLOY_IDX
-            spatial = batch.get("cell_supervision", batch["type"] == _DEPLOY_IDX)[i, :t].cpu().numpy()
-            self.cell_hit += int((p_cell[i, :t][spatial] == gt_cell[i, :t][spatial]).sum())
-            self.cell_total += int(spatial.sum())
+            self.cell_hit += int((p_cell[i, :t][deploy] == gt_cell[i, :t][deploy]).sum())
+            self.cell_total += int(deploy.sum())
             has_dir = deploy & (gt_dir[i, :t] != _DIR_NONE_IDX)
             self.dir_hit += int((p_dir[i, :t][has_dir] == gt_dir[i, :t][has_dir]).sum())
             self.dir_total += int(has_dir.sum())
-            target_valid = batch.get("target_supervision", torch.ones_like(batch["type"], dtype=torch.bool))[i, :t].cpu().numpy()
-            self.target_hit += int((p_target[i, :t][target_valid] == gt_target[i, :t][target_valid]).sum())
-            self.target_total += int(target_valid.sum())
+            self.target_hit += int((p_target[i, :t] == gt_target[i, :t]).sum())
+            self.target_total += t
 
     def summary(self) -> dict[str, Any]:
         """汇总（分母为 0 时对应率值记 0；macro-F1 只平均 holdout 真值出现过的类）。"""
@@ -299,7 +276,6 @@ class MetricsV1:
             "dir_acc": self.dir_hit / self.dir_total if self.dir_total else 0.0,
             "dir_total": self.dir_total,
             "target_acc": self.target_hit / self.target_total if self.target_total else 0.0,
-            "target_total": self.target_total,
             "loss": self.loss_sum / self.loss_batches if self.loss_batches else 0.0,
         }
 

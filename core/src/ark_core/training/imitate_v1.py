@@ -148,7 +148,7 @@ def collate_v1(
                 arr["squad_feat"][i, j] = featvec[idx]
 
         if "entity_tokens" in r:
-            from guide_summon_support import validate_record
+            from ark_core.training.guide_summon_support import validate_record
             validate_record(r, r["entity_tokens"])
             ne = len(r["entity_tokens"])
             for field in ["entity_features", "entity_feature_mask", "entity_valid"]:

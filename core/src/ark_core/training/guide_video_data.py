@@ -11,7 +11,13 @@ from typing import Any
 
 import numpy as np
 
-from guide_summon_support import KINDS, action_entity, token, attach_entities, validate_record
+from ark_core.training.guide_summon_support import (
+    KINDS,
+    action_entity,
+    attach_entities,
+    token,
+    validate_record,
+)
 from .all_fields_data import observed_state
 from .imitation_data import Vocab, _load_featvec, _load_stagefeat
 from .state_action_data import STATE_DIM, BuildStatsV1, _load_name_map, encode_episode

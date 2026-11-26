@@ -279,8 +279,10 @@ def test_loop_policy_sees_synthesized_state() -> None:
         ("芬", True),
         ("阿米娅", True),
     ]
-    # 第二拍：芬 已在台账 deployed，hand 只剩阿米娅
-    assert [d["name"] for d in s2["deployed"]] == ["芬"]
+    # 第二拍：芬 已在台账 deployed（含 row/col/direction），hand 只剩阿米娅
+    assert s2["deployed"] == [
+        {"name": "芬", "row": 2, "col": 3, "direction": "Right"}
+    ]
     assert [h["name"] for h in s2["hand"]] == ["阿米娅"]
 
 
@@ -574,6 +576,77 @@ def test_shadow_ignores_actions_outside_squad() -> None:
     )
     assert [h["name"] for h in st["hand"]] == ["芬"]
     assert st["deployed"] == []
+
+
+def test_shadow_deployed_records_row_col_and_direction() -> None:
+    """MAA location=[col, row] 转换为 row/col，且保留非空字符串 direction。"""
+    st = lr_synth(
+        {},
+        ["芬", "阿米娅", "克洛丝"],
+        [
+            {"type": "Deploy", "name": "芬", "location": [3, 2], "direction": "Right"},
+            {"type": "Deploy", "name": "阿米娅", "location": (5, 1), "direction": ""},
+            {"type": "Deploy", "name": "克洛丝", "location": [0, 4]},
+        ],
+    )
+    assert st["deployed"] == [
+        {"name": "芬", "row": 2, "col": 3, "direction": "Right"},
+        {"name": "阿米娅", "row": 1, "col": 5},
+        {"name": "克洛丝", "row": 4, "col": 0},
+    ]
+    assert st["hand"] == []
+
+
+def test_shadow_retreat_clears_and_redeploy_updates_location_and_direction() -> None:
+    """Retreat 清除在场记录；再次 Deploy 或重复 Deploy 使用最新坐标与朝向。"""
+    history: list[dict[str, Any]] = [
+        {"type": "Deploy", "name": "芬", "location": [3, 2], "direction": "Right"},
+        {"type": "Deploy", "name": "阿米娅", "location": [6, 1], "direction": "Left"},
+        {"type": "Retreat", "name": "芬"},
+    ]
+    mid = lr_synth({}, ["芬", "阿米娅"], history)
+    assert mid["deployed"] == [
+        {"name": "阿米娅", "row": 1, "col": 6, "direction": "Left"}
+    ]
+    assert mid["hand"] == [{"name": "芬", "available": True, "cooling": True}]
+
+    history.extend(
+        [
+            {"type": "Deploy", "name": "芬", "location": [4, 0], "direction": "Up"},
+            {"type": "Deploy", "name": "阿米娅", "location": [2, 3]},
+        ]
+    )
+    after = lr_synth({}, ["芬", "阿米娅"], history)
+    assert after["deployed"] == [
+        {"name": "阿米娅", "row": 3, "col": 2},
+        {"name": "芬", "row": 0, "col": 4, "direction": "Up"},
+    ]
+    assert after["hand"] == []
+
+
+@pytest.mark.parametrize(
+    "bad_location",
+    [
+        None,
+        [],
+        [3],
+        [3, 2, 1],
+        [True, 2],
+        [3, False],
+        [3.5, 2],
+        ["3", "2"],
+        {"col": 3, "row": 2},
+    ],
+)
+def test_shadow_deployed_backward_compatible_without_valid_location(
+    bad_location: Any,
+) -> None:
+    """无 location 或非法 location（含 bool）不报错，保持 {"name": n} 兼容。"""
+    act: dict[str, Any] = {"type": "Deploy", "name": "芬"}
+    if bad_location is not None:
+        act["location"] = bad_location
+    st = lr_synth({}, ["芬"], [act])
+    assert st["deployed"] == [{"name": "芬"}]
 
 
 # ---------------------------------------------------------------------------

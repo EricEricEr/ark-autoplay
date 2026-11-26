@@ -76,6 +76,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import numbers
 import os
 import shutil
 import sys
@@ -347,6 +348,23 @@ def _vitals_sig(state: dict[str, Any]) -> tuple[Any, Any, Any]:
     )
 
 
+def _parse_deploy_location(location: Any) -> tuple[int, int] | None:
+    """解析 MAA ``Deploy`` 动作的 ``location = [col, row]`` → ``(row, col)``。
+
+    口径与 ``ark_core.datapipe.stagefeat.normalize_deploy_location`` 一致：
+    仅接受长度为 2 的整数列表或元组（显式排除 ``bool``）；缺失或格式不合法时
+    返回 ``None``，保持向后兼容。
+    """
+    if not isinstance(location, (list, tuple)) or len(location) != 2:
+        return None
+    col, row = location[0], location[1]
+    if isinstance(col, bool) or isinstance(row, bool):
+        return None
+    if not isinstance(col, numbers.Integral) or not isinstance(row, numbers.Integral):
+        return None
+    return int(row), int(col)
+
+
 def synthesize_battle_state(
     emit: dict[str, Any],
     squad_names: list[str],
@@ -362,23 +380,34 @@ def synthesize_battle_state(
       口径是缺 cost 按可负担处理；真正在 CD / 阵亡离场无法感知，由 MAA 侧
       Deploy 动作自等待兜底，见 :class:`MaaAppendPerActionChannel` 动作链
       自等待语义）；
-    - ``deployed`` = 台账里 Deploy 且未 Retreat 的干员**名字**（无格子坐标，
-      因而可部署格不被占用扣减——模型可能选到已占格，由游戏自身拒绝兜底）；
-    - Retreat 后的干员按 ``cooling=True`` 放回 hand（保守：不再怂恿重部署）。
+    - ``deployed`` = 台账里 Deploy 且未 Retreat 的在场干员条目，记录最近一次
+      ``Deploy`` 转换后的 ``row``/``col``（MAA ``location=[col, row]``）及非空
+      字符串 ``direction``；未带合法 ``location`` 时退回 ``{"name": n}``；
+    - Retreat 后的干员从在场台账移除，并按 ``cooling=True`` 放回 hand
+      （保守：不再怂恿重部署）。
 
     此外把 ``in_battle`` 强制置 True：**开闸判断已由 battle_decision_loop
     的数值鲜活度完成**，喂给模型时战斗必然在进行中。
     """
-    deployed_names: list[str] = []
+    deployed_by_name: dict[str, dict[str, Any]] = {}
     for act in history:
         name = str(act.get("name") or "")
         if not name or name not in squad_names:
             continue
         atype = str(act.get("type") or "")
-        if atype == "Deploy" and name not in deployed_names:
-            deployed_names.append(name)
-        elif atype == "Retreat" and name in deployed_names:
-            deployed_names.remove(name)
+        if atype == "Deploy":
+            entry: dict[str, Any] = {"name": name}
+            parsed_loc = _parse_deploy_location(act.get("location"))
+            if parsed_loc is not None:
+                row, col = parsed_loc
+                entry["row"] = row
+                entry["col"] = col
+            direction = act.get("direction")
+            if isinstance(direction, str) and direction:
+                entry["direction"] = str(direction)
+            deployed_by_name[name] = entry
+        elif atype == "Retreat":
+            deployed_by_name.pop(name, None)
     hand = [
         {
             "name": n,
@@ -386,9 +415,9 @@ def synthesize_battle_state(
             "cooling": _was_retreated(n, history),
         }
         for n in squad_names
-        if n not in deployed_names
+        if n not in deployed_by_name
     ]
-    deployed = [{"name": n} for n in deployed_names]
+    deployed = list(deployed_by_name.values())
     return {
         **emit,
         "in_battle": True,

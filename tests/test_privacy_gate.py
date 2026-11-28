@@ -8,9 +8,14 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from scripts.check_privacy import (
     findings,
@@ -88,6 +93,47 @@ class PrivacyGateTests(unittest.TestCase):
         phone = "1" + "3" + "0" * 9
         self.assertTrue(findings("note.txt", phone.encode()))
         self.assertFalse(findings("uv.lock", ("ab" + phone + "cd").encode()))
+
+    def test_account_uid_regex_catches_real_uids_without_false_positives(self) -> None:
+        uid_eq = "uid" + "=" + "12345678"
+        uid_colon = "UID: " + '"10000001"'
+        id_sep = "ID: " + "10000001"
+        id_hash = "ID#" + "12345678"
+        for text in (uid_eq, uid_colon, id_sep, id_hash):
+            kinds = {kind for _, kind in findings("note.txt", text.encode())}
+            self.assertIn("account-id", kinds, msg=text)
+        for safe_ident in (
+            "id123456",
+            "ID12345678",
+            "valid100000",
+            "grid102400",
+            "job_id = 102241",
+            "id = 123456",
+        ):
+            self.assertEqual(findings("code.py", safe_ident.encode()), [])
+
+    def test_nul_bytes_and_utf16_do_not_bypass_secret_scanning(self) -> None:
+        token = "ghp_" + "z" * 36
+        nul_injected = b"header\x00" + token.encode("ascii") + b"\n"
+        kinds_nul = {kind for _, kind in findings("sneaky.txt", nul_injected)}
+        self.assertIn("binary-file-requires-review", kinds_nul)
+        self.assertIn("access-token", kinds_nul)
+
+        key = "-" * 5 + "BEGIN RSA " + "PRIVATE KEY" + "-" * 5
+        utf16_payload = f"line1\n{key}\n".encode("utf-16")
+        kinds_utf16 = {kind for _, kind in findings("utf16.txt", utf16_payload)}
+        self.assertIn("binary-file-requires-review", kinds_utf16)
+        self.assertIn("private-key", kinds_utf16)
+
+    def test_hook_script_contains_no_hardcoded_machine_paths(self) -> None:
+        with contextlib.redirect_stdout(io.StringIO()):
+            install_hooks(self.repo)
+        for hook_name in ("pre-commit", "pre-push"):
+            text = (self.repo / ".git/hooks" / hook_name).read_text(encoding="utf-8")
+            self.assertIn("$root/.venv/Scripts/python.exe", text)
+            self.assertIn("$root/.venv/bin/python", text)
+            self.assertNotIn("E:/", text)
+            self.assertNotIn("C:/", text)
 
     def test_staged_content_is_checked_even_after_worktree_is_cleaned(self) -> None:
         self.commit("safe", "baseline")

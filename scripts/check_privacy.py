@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import re
-import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -21,7 +20,9 @@ except ImportError:
 TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")
 KEY = re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----")
 PHONE = re.compile(r"(?<![A-Za-z0-9])1[3-9]\d{9}(?![A-Za-z0-9])")
-ACCOUNT = re.compile(r"(?:\buid\s*[:=]\s*[\"']?|\bID)(\d{6,})", re.IGNORECASE)
+ACCOUNT = re.compile(
+    r"(?:(?i:\buid)\s*[:=]\s*[\"']?\d{6,}|(?-i:\bID)(?:\s*[:=#]\s*[\"']?|\s+)\d{7,})(?![A-Za-z0-9_])"
+)
 LITERAL = re.compile(
     r"\b(password|passwd|api[_-]?key|api[_-]?secret|client[_-]?secret|"
     r"access[_-]?token|refresh[_-]?token|cred|token|sessdata|bili_jct)"
@@ -94,15 +95,8 @@ def private_filename(name: str) -> bool:
     )
 
 
-def findings(name: str, content: bytes) -> list[tuple[int, str]]:
-    """检测常见泄露形态；仍需人工复核无法机械判断的身份和业务信息。"""
-    result = {(line, "personal-profile-path") for line in private_path_lines(content)}
-    if private_filename(name):
-        result.add((1, "private-file-or-export"))
-    if b"\0" in content:
-        result.add((1, "binary-file-requires-review"))
-        return sorted(result)
-    text = content.decode("utf-8", errors="replace")
+def _scan_text_secrets(text: str, result: set[tuple[int, str]]) -> None:
+    """对解码文本扫描令牌、私钥、手机号、玩家账号 UID 与字面量凭据。"""
     for rule, kind in (
         (TOKEN, "access-token"),
         (KEY, "private-key"),
@@ -121,6 +115,37 @@ def findings(name: str, content: bytes) -> list[tuple[int, str]]:
         short_token = field in {"cred", "token"} and len(value) < 12
         if not placeholder and not short_token:
             result.add((text.count("\n", 0, match.start()) + 1, "literal-credential"))
+
+
+def findings(name: str, content: bytes) -> list[tuple[int, str]]:
+    """检测常见泄露形态；仍需人工复核无法机械判断的身份和业务信息。"""
+    result = {(line, "personal-profile-path") for line in private_path_lines(content)}
+    if private_filename(name):
+        result.add((1, "private-file-or-export"))
+    if b"\0" in content:
+        result.add((1, "binary-file-requires-review"))
+        # 防绕过：含 NUL 字节或 UTF-16 编码的内容不得跳过凭据/私钥/手机号/个人路径扫描。
+        stripped = content.replace(b"\0", b"")
+        for line in private_path_lines(stripped):
+            result.add((line, "personal-profile-path"))
+        candidate_texts = [
+            content.decode("utf-8", errors="replace"),
+            stripped.decode("utf-8", errors="replace"),
+        ]
+        for encoding in ("utf-16", "utf-16-le", "utf-16-be"):
+            try:
+                decoded = content.decode(encoding, errors="ignore")
+            except UnicodeError:
+                continue
+            if decoded and decoded not in candidate_texts:
+                candidate_texts.append(decoded)
+                for line in private_path_lines(decoded.encode("utf-8")):
+                    result.add((line, "personal-profile-path"))
+        for text in candidate_texts:
+            _scan_text_secrets(text, result)
+        return sorted(result)
+    text = content.decode("utf-8", errors="replace")
+    _scan_text_secrets(text, result)
     return sorted(result)
 
 
@@ -179,6 +204,31 @@ def scan(
     return 1 if count else 0
 
 
+_HOOK_HEADER = "#!/bin/sh\n# ark-autoplay privacy check; repository-local only\n"
+
+
+def _hook_script(mode: str) -> str:
+    """生成不含本机绝对路径的动态解释器探测 hook 脚本。"""
+    return (
+        _HOOK_HEADER
+        + 'root="$(git rev-parse --show-toplevel)" || exit 2\n'
+        + 'py=""\n'
+        + 'for cand in "$root/.venv/Scripts/python.exe" "$root/.venv/bin/python" '
+        + '"${VIRTUAL_ENV:+$VIRTUAL_ENV/Scripts/python.exe}" '
+        + '"${VIRTUAL_ENV:+$VIRTUAL_ENV/bin/python}" python3 python; do\n'
+        + '    if [ -n "$cand" ] && "$cand" -c "import sys" >/dev/null 2>&1; then\n'
+        + '        py="$cand"\n'
+        + "        break\n"
+        + "    fi\n"
+        + "done\n"
+        + 'if [ -z "$py" ]; then\n'
+        + '    echo "Privacy check could not finish: Python interpreter not found" >&2\n'
+        + "    exit 2\n"
+        + "fi\n"
+        + f'exec "$py" "$root/scripts/check_privacy.py" {mode}\n'
+    )
+
+
 def install_hooks(repo: Path) -> None:
     """仅安装本仓库本地 hook；存在用户 hook 或自定义 hooksPath 时拒绝覆盖。"""
     custom = subprocess.run(
@@ -191,17 +241,15 @@ def install_hooks(repo: Path) -> None:
     directory = (
         Path(git(repo, "rev-parse", "--absolute-git-dir").decode().strip()) / "hooks"
     )
-    interpreter = shlex.quote(Path(sys.executable).as_posix())
-    contents = {}
-    for hook, mode in (("pre-commit", "--staged"), ("pre-push", "--pre-push")):
-        contents[directory / hook] = (
-            "#!/bin/sh\n# ark-autoplay privacy check; repository-local only\n"
-            'root="$(git rev-parse --show-toplevel)" || exit 2\n'
-            f'exec {interpreter} "$root/scripts/check_privacy.py" {mode}\n'
-        )
+    contents = {
+        directory / hook: _hook_script(mode)
+        for hook, mode in (("pre-commit", "--staged"), ("pre-push", "--pre-push"))
+    }
     for path, body in contents.items():
-        if path.exists() and path.read_text(encoding="utf-8") != body:
-            raise ValueError("已有不同 hook，拒绝覆盖；请先检查并整合")
+        if path.exists():
+            existing = path.read_text(encoding="utf-8")
+            if existing != body and not existing.startswith(_HOOK_HEADER):
+                raise ValueError("已有不同 hook，拒绝覆盖；请先检查并整合")
     directory.mkdir(parents=True, exist_ok=True)
     for path, body in contents.items():
         path.write_text(body, encoding="utf-8", newline="\n")

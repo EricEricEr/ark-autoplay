@@ -67,13 +67,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def _run_featvec(cfg: DataConfig, resolved: ResolvedSources) -> dict[str, Any]:
     res = build_featvec(cfg, resolved, resolved.out_dir)
+    outputs = [str(res.op_out), str(res.enemy_out), str(res.schema_out)]
+    if res.loadout_out is not None:
+        outputs.insert(1, str(res.loadout_out))
     return {
         "featvec_version": FEATVEC_VERSION,
         "n_operators": res.n_operators,
+        "n_operator_loadouts": res.n_operator_loadouts,
         "n_enemy_rows": res.n_enemy_rows,
         "n_op_vector_columns": len(res.op_vector_columns),
+        "n_loadout_vector_columns": len(res.loadout_vector_columns),
         "n_enemy_vector_columns": len(res.enemy_vector_columns),
-        "outputs": [str(res.op_out), str(res.enemy_out), str(res.schema_out)],
+        "outputs": outputs,
     }
 
 
@@ -115,7 +120,14 @@ def _run_episodes(cfg: DataConfig, resolved: ResolvedSources) -> dict[str, Any]:
     )
     out = out_path(resolved, "episodes_jsonl")
     drop = bool(cfg.episodes.get("drop_when_all_actions_skipped", False))
-    res = convert_copilot(resolved.require("copilot_jsonl"), ctx, out, drop_when_all_skipped=drop)
+    dedup = bool(cfg.episodes.get("dedup_same_stage_actions", True))
+    res = convert_copilot(
+        resolved.require("copilot_jsonl"),
+        ctx,
+        out,
+        drop_when_all_skipped=drop,
+        dedup_same_stage_actions=dedup,
+    )
     topk = int(cfg.episodes.get("unknown_names_topk_in_report", 100))
     return {
         "n_jobs": res.n_jobs,
@@ -124,6 +136,8 @@ def _run_episodes(cfg: DataConfig, resolved: ResolvedSources) -> dict[str, Any]:
         "drop_reasons": res.drop_reasons,
         "action_hist_kept": dict(ctx.action_hist_kept.most_common()),
         "action_hist_aux_skipped": dict(ctx.action_hist_aux.most_common()),
+        "skill_daemon_jobs": ctx.skill_daemon_jobs,
+        "skill_usage_events": ctx.skill_usage_events,
         "deploy_subtypes": dict(ctx.deploy_subtypes.most_common()),
         "unknown_names_top": ctx.unknown_names.most_common(topk),
         "stage_join_missing": ctx.stage_join_missing,

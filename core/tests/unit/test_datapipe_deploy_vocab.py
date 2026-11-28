@@ -116,3 +116,15 @@ def test_duplicate_term_rejected(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="重复"):
         DeployVocab.load(p)
+
+
+def test_real_deploy_vocab_slang_and_no_duplicates() -> None:
+    """仓库 configs/deploy_vocab.yaml 无重复且正确解析扩充黑话/装置/别名。"""
+    real_vocab = DeployVocab.load()
+    assert real_vocab.canonical_operator_name("塞雷亚") == "塞雷娅"
+    assert real_vocab.canonical_operator_name("异刀") == "麒麟R夜刀"
+    assert real_vocab.classify("触手", _FakeOps()).kind is DeployKind.DEVICE
+    assert real_vocab.classify("法国先锋", _FakeOps()).category.category_id == "pioneer_bearer"
+    assert real_vocab.classify("扩散术士", _FakeOps()).category.category_id == "caster_splashcaster"
+    assert real_vocab.classify("法卫", _FakeOps()).category.category_id == "warrior_artsfghter"
+    assert real_vocab.classify("铁t", _FakeOps()).category.category_id == "tank_any"

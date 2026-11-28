@@ -186,6 +186,15 @@ class ConvertContext:
     deploy_subtypes: Counter[str] = field(default_factory=Counter)
     unknown_names: Counter[str] = field(default_factory=Counter)
     stage_join_missing: int = 0
+    skill_daemon_jobs: int = 0
+    skill_usage_events: int = 0
+
+
+def _action_sequence_signature(job: dict[str, Any]) -> tuple[str, str]:
+    """生成同一关卡内动作序列的规范去重签名。"""
+    sid = str(job.get("stage_id") or "")
+    actions_norm = json.dumps(job.get("actions") or [], sort_keys=True, ensure_ascii=False)
+    return sid, actions_norm
 
 
 def convert_job(job: dict[str, Any], ctx: ConvertContext) -> dict[str, Any]:
@@ -193,6 +202,8 @@ def convert_job(job: dict[str, Any], ctx: ConvertContext) -> dict[str, Any]:
     actions_out: list[dict[str, Any]] = []
     aux_skipped: Counter[str] = Counter()
     deploy_subtypes: Counter[str] = Counter()
+    skill_daemon_steps: list[int] = []
+    skill_usage_events: list[dict[str, Any]] = []
 
     resolver: RosterResolver | None = None
 
@@ -212,10 +223,23 @@ def convert_job(job: dict[str, Any], ctx: ConvertContext) -> dict[str, Any]:
         return resolver
 
     seq = 0
-    for a in job.get("actions") or []:
+    for raw_idx, a in enumerate(job.get("actions") or []):
         maa_type = str(a.get("type", ""))
         proto = ACTION_MAP.get(maa_type)
         if proto is None:
+            if maa_type == "SkillDaemon":
+                skill_daemon_steps.append(seq)
+            elif maa_type == "SkillUsage":
+                target, _ = _target_of(a.get("name"), get_resolver())
+                skill_usage_events.append(
+                    {
+                        "raw_seq": raw_idx,
+                        "after_action_seq": seq,
+                        "target": target,
+                        "skill_usage": a.get("skill_usage"),
+                        "timing": _timing_of(a),
+                    }
+                )
             if maa_type in AUX_ACTION_TYPES:
                 aux_skipped[maa_type] += 1
             # 未登记类型（未来新增）既不算保留也不算 aux：保守起见计入 aux 并留原名
@@ -246,6 +270,9 @@ def convert_job(job: dict[str, Any], ctx: ConvertContext) -> dict[str, Any]:
     ctx.action_hist_kept.update(a["type"] for a in actions_out)
     ctx.action_hist_aux.update(aux_skipped)
     ctx.deploy_subtypes.update(deploy_subtypes)
+    if skill_daemon_steps:
+        ctx.skill_daemon_jobs += 1
+    ctx.skill_usage_events += len(skill_usage_events)
 
     sid = str(job.get("stage_id") or "")
     stage_meta = ctx.stage_index.get(sid)
@@ -262,6 +289,7 @@ def convert_job(job: dict[str, Any], ctx: ConvertContext) -> dict[str, Any]:
 
     job_id = job.get("id")
     squad: list[dict[str, Any]] = []
+    oper_skill_usage: list[dict[str, Any]] = []
     for idx, sl in enumerate(job.get("lineup") or []):
         cid = sl.get("id")
         slot: dict[str, Any] = {
@@ -276,6 +304,16 @@ def convert_job(job: dict[str, Any], ctx: ConvertContext) -> dict[str, Any]:
             _, subtype = _target_of(sl.get("name"), get_resolver())
             slot["placeholder_subtype"] = subtype
         squad.append(slot)
+        if sl.get("skill_usage") is not None or sl.get("skill") is not None:
+            oper_skill_usage.append(
+                {
+                    "slot": idx,
+                    "char_id": str(cid) if cid else None,
+                    "name": str(sl.get("name") or ""),
+                    "skill": sl.get("skill"),
+                    "skill_usage": sl.get("skill_usage"),
+                }
+            )
 
     return {
         "protocol_version": EPISODE_PROTOCOL_VERSION,
@@ -298,6 +336,13 @@ def convert_job(job: dict[str, Any], ctx: ConvertContext) -> dict[str, Any]:
         "source_record_raw": copy.deepcopy(job),
         "actions_raw": copy.deepcopy(job.get("actions") or []),
         "actions": actions_out,
+        "skill_labels": {
+            "has_skill_daemon": bool(skill_daemon_steps),
+            "skill_daemon_count": len(skill_daemon_steps),
+            "skill_daemon_steps": skill_daemon_steps,
+            "skill_usage_events": skill_usage_events,
+            "oper_skill_usage": oper_skill_usage,
+        },
         "stats": {
             "n_actions_kept": len(actions_out),
             "n_actions_aux_skipped": int(sum(aux_skipped.values())),
@@ -323,11 +368,13 @@ def convert_copilot(
     ctx: ConvertContext,
     out: Path,
     drop_when_all_skipped: bool = False,
+    dedup_same_stage_actions: bool = True,
 ) -> EpisodesBuildResult:
-    """流式转换全量作业 → episodes JSONL（一行一局）。"""
+    """流式转换全量作业 → episodes JSONL（支持同关重复动作序列去重）。"""
     out.parent.mkdir(parents=True, exist_ok=True)
     n_jobs = n_kept = 0
     drop_reasons: Counter[str] = Counter()
+    seen_sigs: set[tuple[str, str]] = set()
     with (
         copilot_jsonl.open("r", encoding="utf-8") as fin,
         out.open("w", encoding="utf-8") as fout,
@@ -338,6 +385,12 @@ def convert_copilot(
                 continue
             n_jobs += 1
             job = json.loads(line)
+            if dedup_same_stage_actions:
+                sig = _action_sequence_signature(job)
+                if sig in seen_sigs:
+                    drop_reasons["duplicate_stage_actions"] += 1
+                    continue
+                seen_sigs.add(sig)
             ep = convert_job(job, ctx)
             if drop_when_all_skipped and not ep["actions"]:
                 drop_reasons["all_actions_skipped"] += 1

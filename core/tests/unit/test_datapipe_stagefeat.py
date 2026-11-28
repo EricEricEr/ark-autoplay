@@ -211,12 +211,13 @@ def _synth_stage(stage_id: str, rows: int = 2, cols: int = 3) -> dict:
         "routes": [
             {
                 "mode": "WALK",
-                "start": [0, 0],
-                "end": [0, cols - 1],
+                # stages.jsonl 中 routes 为自底向上 row；rows=2 时 raw row=1 翻转后对齐 grid[0]
+                "start": [rows - 1, 0],
+                "end": [rows - 1, cols - 1],
                 "checkpoints": [
-                    {"type": "MOVE", "pos": [1, 1], "time": 0.0},
+                    {"type": "MOVE", "pos": [0, 1], "time": 0.0},
                     {"type": "WAIT_FOR_SECONDS", "pos": [0, 0], "time": 3.0},
-                    {"type": "MOVE", "pos": [0, 2], "time": 0.0},
+                    {"type": "MOVE", "pos": [rows - 1, 2], "time": 0.0},
                 ],
             },
             None,  # 实测存在 null 占位，必须跳过并计数
@@ -256,15 +257,72 @@ def test_build_stagefeat_end_to_end(tmp_path, vocab):
     idx_end = (0 * row["cols"] + 2) * GRID_CHANNELS
     assert row["grid"][idx_end + 4] == 1
 
-    # 路线：只有 2 个 move 点，wait 的 [0,0] 不得进 points
+    # 路线：Y 轴已按 rows - 1 - r 翻转并与 grid 对齐；wait 的 [0,0] 不得进 points
     route = row["routes"][0]
     assert route["n_points"] == 2
+    assert route["start"] == [0, 0]
+    assert route["end"] == [0, 2]
     assert route["points"] == [1, 1, 0, 2]
     assert route["wait_ms"] == [3000]
     assert route["mode"] == 0
 
     # 出怪按 t 升序
     assert [s["t_ms"] for s in row["spawns"]] == [2000, 5000]
+
+
+def test_route_y_axis_flip_aligns_with_grid_tiles(tmp_path, vocab):
+    """6 行地图自底向上 route [2, 8] / [3, 0] 翻转后必须精准落在 grid[3, 8] / grid[2, 0]。"""
+    import pyarrow.parquet as pq
+
+    stage = _synth_stage("main_00-01", rows=6, cols=9)
+    # 清空默认端点并在 (3, 8) 设 start、(2, 0) 设 end
+    for r in range(6):
+        for c in range(9):
+            stage["grid"][r][c] = {"key": "tile_road", "h": "LOWLAND", "build": "MELEE"}
+    stage["grid"][3][8] = {"key": "tile_start", "h": "LOWLAND", "build": "NONE"}
+    stage["grid"][2][0] = {"key": "tile_end", "h": "LOWLAND", "build": "NONE"}
+    stage["routes"] = [
+        {
+            "mode": "WALK",
+            "start": [2, 8],
+            "end": [3, 0],
+            "checkpoints": [{"type": "MOVE", "pos": [4, 5], "time": 0.0}],
+        },
+        {
+            "mode": "E_NUM",
+            "start": [0, 0],
+            "end": [0, 0],
+            "checkpoints": [],
+        },
+    ]
+    cfg, resolved = _write_sources(tmp_path, [stage])
+    res = build_stagefeat(cfg, resolved, tmp_path, vocab=vocab)
+    row = pq.read_table(res.out_path).to_pylist()[0]
+    rt = row["routes"][0]
+    assert rt["start"] == [3, 8]
+    assert rt["end"] == [2, 0]
+    assert rt["points"] == [1, 5]
+    # E_NUM 占位路线不翻转
+    assert row["routes"][1]["start"] == [0, 0]
+
+
+def test_tough_difficulty_and_challenge_missing_grid_rejected(tmp_path, vocab):
+    """tough_* 必须标为 TOUGH/is_tough=1；突袭/磨难关缺地形严禁静默回退。"""
+    import pyarrow.parquet as pq
+
+    tough = _synth_stage("tough_10-01")
+    tough["difficulty"] = "NORMAL"
+    cfg, resolved = _write_sources(tmp_path, [tough])
+    res = build_stagefeat(cfg, resolved, tmp_path, vocab=vocab)
+    row = pq.read_table(res.out_path).to_pylist()[0]
+    assert row["difficulty"] == "TOUGH"
+    assert row["is_tough"] == 1
+
+    bad_raid = _synth_stage("main_00-01#f#")
+    bad_raid["grid"] = []
+    cfg2, resolved2 = _write_sources(tmp_path, [bad_raid])
+    with pytest.raises(StagefeatError, match="禁止静默回退"):
+        build_stagefeat(cfg2, resolved2, tmp_path, vocab=vocab)
 
 
 def test_variant_detection():

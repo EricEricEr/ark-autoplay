@@ -200,11 +200,18 @@ def test_episode_schema_shape(ctx: ConvertContext) -> None:
     slot0 = ep["squad"][0]
     assert slot0["char_id"] == "char_syn_alpha"
     assert slot0["skill"] == 2
+    assert slot0["skill_usage"] == 1
     assert slot0["req"]["elite"] == 2
     slot1 = ep["squad"][1]
     assert slot1["char_id"] is None
     assert slot1["placeholder_subtype"] == "category"
     assert ep["groups"][0]["name"] == "近卫"
+    sl = ep["skill_labels"]
+    assert sl["has_skill_daemon"] is True
+    assert sl["skill_daemon_count"] == 1
+    assert sl["skill_daemon_steps"] == [8]
+    assert len(sl["skill_usage_events"]) == 1
+    assert sl["oper_skill_usage"][0]["skill_usage"] == 1
 
 
 def test_actions_mapping_and_aux_counts(ctx: ConvertContext) -> None:
@@ -286,3 +293,27 @@ def test_convert_copilot_end_to_end(ctx: ConvertContext, tmp_path: Path) -> None
     assert len(lines) == 2
     ep = json.loads(lines[0])
     assert ep["protocol_version"] == EPISODE_PROTOCOL_VERSION
+
+
+def test_convert_copilot_deduplicates_same_stage_actions(
+    ctx: ConvertContext, tmp_path: Path
+) -> None:
+    """同关重复动作序列只保留首条，重复副本计入 duplicate_stage_actions。"""
+    copilot_path = tmp_path / "copilot_dup.jsonl"
+    j1 = _synth_job()
+    j2 = _synth_job()
+    j2["id"] = 999002
+    j3 = _synth_job(actions=[{"type": "SpeedUp"}])
+    j3["id"] = 999003
+    j4 = _synth_job()
+    j4["id"] = 999004
+    j4["stage_id"] = "main_02-03"
+    copilot_path.write_text(
+        "\n".join(json.dumps(j, ensure_ascii=False) for j in (j1, j2, j3, j4)) + "\n",
+        encoding="utf-8",
+    )
+    out_path = tmp_path / "episodes_dup.jsonl"
+    res = convert_copilot(copilot_path, ctx, out_path, dedup_same_stage_actions=True)
+    assert res.n_jobs == 4
+    assert res.n_kept == 3
+    assert res.drop_reasons == {"duplicate_stage_actions": 1}

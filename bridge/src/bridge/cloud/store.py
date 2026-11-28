@@ -22,7 +22,7 @@ from bridge.collection_origin import PRESCRIBED, validate_dataset
 from bridge.data_paths import data_path
 from bridge.stage_modes import MODE_LABELS, stage_mode
 
-from . import PROTOCOL, RETENTION_SECONDS
+from . import ASSIGNED_TTL_SECONDS, PROTOCOL, RETENTION_SECONDS
 from .archive import verify_archive
 from .matching import eligible, ranked_candidates, stage_access_reason
 from .presentation import display_fields, load_presentation, stage_order
@@ -30,18 +30,30 @@ from .protocol import digest, encoded, file_hash, safe_id
 
 # HMAC 域前缀：区分令牌与身份摘要的派生（常量，非凭据）
 _TOKEN_DOMAIN = "token:"
+_SQLITE_BUSY_TIMEOUT_MS = 30000
 
 
 class CloudStore:
     """事务内派单和确认，断电或重传不会生成重复训练样本。"""
 
-    def __init__(self, root: Path, *, enrollment_key: str, admin_token: str):
+    def __init__(
+        self,
+        root: Path,
+        *,
+        enrollment_key: str,
+        admin_token: str,
+        task_ttl_seconds: float = ASSIGNED_TTL_SECONDS,
+    ):
         self.root = data_path(root, label="云端资料位置")
         self.root.mkdir(parents=True, exist_ok=True)
         self.enrollment_key, self.admin_token = enrollment_key, admin_token
         if not enrollment_key or not admin_token:
             raise ValueError("须配置采集接入码和维护者访问凭据")
+        self.task_ttl_seconds = float(task_ttl_seconds)
         self.lock = threading.RLock()
+        self._lock = self.lock
+        self._batch_locks_guard = threading.Lock()
+        self._batch_locks: dict[str, threading.RLock] = {}
         secret = self.root / "server-secret.local"
         if not secret.exists():
             with secret.open("xb") as stream:
@@ -102,12 +114,25 @@ class CloudStore:
                         ),
                     )
 
+    def _connect(self) -> sqlite3.Connection:
+        db = sqlite3.connect(
+            self.root / "cloud.sqlite3", timeout=_SQLITE_BUSY_TIMEOUT_MS / 1000.0
+        )
+        db.row_factory = sqlite3.Row
+        db.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
+        db.execute("PRAGMA journal_mode=WAL")
+        return db
+
+    def _batch_lock(self, batch: str) -> threading.RLock:
+        key = safe_id(batch)
+        with self._batch_locks_guard:
+            return self._batch_locks.setdefault(key, threading.RLock())
+
     @contextmanager
     def transaction(self):
-        """单服务多线程原子记账；连接按请求关闭。"""
+        """单服务多线程原子记账；连接开启 WAL 与 busy_timeout 并按请求关闭。"""
         with self.lock:
-            db = sqlite3.connect(self.root / "cloud.sqlite3", timeout=30)
-            db.row_factory = sqlite3.Row
+            db = self._connect()
             try:
                 with db:
                     yield db
@@ -144,9 +169,12 @@ class CloudStore:
         if not isinstance(roster.get("own_opers"), list) or not roster["own_opers"]:
             raise ValueError("须先获取练度")
         version = digest(roster)
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        alias = str(value.get("alias", "采集账号"))
+        roster_text = encoded(roster).decode()
         with self.transaction() as db:
             row = db.execute(
-                "SELECT id FROM accounts WHERE client_hash=?", (client_hash,)
+                "SELECT id,version FROM accounts WHERE client_hash=?", (client_hash,)
             ).fetchone()
             account = row["id"] if row else uuid.uuid4().hex
             if not row:
@@ -155,13 +183,25 @@ class CloudStore:
                     (
                         account,
                         client_hash,
-                        hashlib.sha256(token.encode()).hexdigest(),
-                        str(value.get("alias", "采集账号")),
-                        encoded(roster).decode(),
+                        token_hash,
+                        alias,
+                        roster_text,
                         version,
                         "{}",
                     ),
                 )
+            else:
+                db.execute(
+                    "UPDATE accounts SET token_hash=?,alias=?,roster=?,version=? "
+                    "WHERE id=?",
+                    (token_hash, alias, roster_text, version, account),
+                )
+                if row["version"] != version:
+                    db.execute(
+                        "UPDATE tasks SET status='superseded' "
+                        "WHERE account=? AND status='assigned'",
+                        (account,),
+                    )
         return {
             "schema": PROTOCOL,
             "account_id": account,
@@ -263,12 +303,38 @@ class CloudStore:
                     (dataset, row["stage"], count),
                 )
 
-    def tasks(self, account: str, value: dict) -> dict:
+    def _expire_stale_tasks(
+        self, db: sqlite3.Connection, *, clock: float | None = None
+    ) -> int:
+        """超过配置 TTL 未完成确认的在途 assigned 任务自动释放，防掉线卡死。"""
+        if self.task_ttl_seconds <= 0:
+            return 0
+        now = time.time() if clock is None else clock
+        cursor = db.execute(
+            "UPDATE tasks SET status='expired' WHERE status='assigned' AND created<=?",
+            (now - self.task_ttl_seconds,),
+        )
+        return int(cursor.rowcount or 0)
+
+    def expire_stale_tasks(self, *, clock: float | None = None) -> int:
+        """显式触发超时在途任务回收，返回本次释放的任务条数。"""
+        with self.transaction() as db:
+            return self._expire_stale_tasks(db, clock=clock)
+
+    def tasks(
+        self, account: str, value: dict, *, clock: float | None = None
+    ) -> dict:
         """按缺口领取一关的全部可执行作业；完成后可立即领取下一关。"""
         capabilities = value["capabilities"]
+        now = time.time() if clock is None else clock
         with self.transaction() as db:
+            self._expire_stale_tasks(db, clock=now)
             row = db.execute("SELECT * FROM accounts WHERE id=?", (account,)).fetchone()
-            if not row or row["version"] != value.get("roster_version"):
+            if (
+                not row
+                or not row["roster"]
+                or row["version"] != value.get("roster_version")
+            ):
                 raise ValueError("练度版本变化，请先更新练度")
             db.execute(
                 "UPDATE accounts SET capabilities=? WHERE id=?",
@@ -384,7 +450,7 @@ class CloudStore:
                         stage,
                         encoded(entry).decode(),
                         "assigned",
-                        time.time(),
+                        now,
                     ),
                 )
             return {
@@ -467,16 +533,24 @@ class CloudStore:
     def append_chunk(
         self, account: str, batch: str, offset: int, payload: bytes
     ) -> dict:
-        """只追加完整收到的分块；重传相同块不重复追加。"""
-        with self.transaction() as db:
-            row = db.execute(
-                "SELECT * FROM batches WHERE id=? AND account=?", (batch, account)
-            ).fetchone()
-            if not row or row["status"] != "uploading":
-                raise ValueError("批次不处于上传状态")
+        """只追加完整收到的分块；磁盘 I/O 与 fsync 在全局数据库锁外执行。"""
+        batch = safe_id(batch)
+        with self._batch_lock(batch):
+            with self.transaction() as db:
+                row = db.execute(
+                    "SELECT status,bytes FROM batches WHERE id=? AND account=?",
+                    (batch, account),
+                ).fetchone()
+                if not row or row["status"] != "uploading":
+                    raise ValueError("批次不处于上传状态")
+                expected_bytes = int(row["bytes"])
             path = self.batch_path(batch, partial=True)
             current = path.stat().st_size if path.exists() else 0
-            if offset < 0 or offset > current or offset + len(payload) > row["bytes"]:
+            if (
+                offset < 0
+                or offset > current
+                or offset + len(payload) > expected_bytes
+            ):
                 raise ValueError("上传分块位置无效")
             if offset < current:
                 with path.open("rb") as stream:
@@ -491,15 +565,24 @@ class CloudStore:
             return {"offset": path.stat().st_size}
 
     def commit_batch(self, account: str, batch: str) -> dict:
-        """核验完整包和逐文件清单后原子入账；确认丢失后重试返回同一收据。"""
-        with self.transaction() as db:
-            row = db.execute(
-                "SELECT * FROM batches WHERE id=? AND account=?", (batch, account)
-            ).fetchone()
-            if not row:
-                raise ValueError("批次不存在")
-            if row["status"] != "uploading":
-                return json.loads(row["receipt"])
+        """核验完整包和逐文件清单后原子入账；压缩包解压与哈希校验移出全局锁外。"""
+        batch = safe_id(batch)
+        with self._batch_lock(batch):
+            with self.transaction() as db:
+                row = db.execute(
+                    "SELECT status,dataset,hash,bytes,receipt "
+                    "FROM batches WHERE id=? AND account=?",
+                    (batch, account),
+                ).fetchone()
+                if not row:
+                    raise ValueError("批次不存在")
+                if row["status"] != "uploading":
+                    return json.loads(row["receipt"])
+                dataset = str(row["dataset"])
+                expected_hash = str(row["hash"])
+                expected_bytes = int(row["bytes"])
+
+            # 耗时的整包 SHA-256、Zip 读取、逐文件摘要与配对核验全部在全局数据库锁外执行
             partial, final = (
                 self.batch_path(batch, partial=True),
                 self.batch_path(batch),
@@ -507,59 +590,74 @@ class CloudStore:
             path = final if final.exists() else partial
             if (
                 not path.exists()
-                or path.stat().st_size != row["bytes"]
-                or file_hash(path) != row["hash"]
+                or path.stat().st_size != expected_bytes
+                or file_hash(path) != expected_hash
             ):
                 raise ValueError("整批上传尚未完整或校验不符")
-            manifest, records = verify_archive(path, row["dataset"])
+            manifest, records = verify_archive(path, dataset)
             if manifest["batch_id"] != batch:
                 raise ValueError("包内批次身份不匹配")
-            for record in records:
-                task = record["task_id"]
-                if task:
-                    owner = db.execute(
-                        "SELECT account,stage FROM tasks WHERE id=?", (task,)
-                    ).fetchone()
-                    if (
-                        not owner
-                        or owner["account"] != account
-                        or owner["stage"] != record["stage"]
-                    ):
-                        raise ValueError("记录与当前账号任务不匹配")
-                db.execute(
-                    "INSERT OR IGNORE INTO records VALUES (?,?,?,?,?,?,?,?,?)",
-                    (
-                        account,
-                        record["record_id"],
-                        row["dataset"],
-                        record["stage"],
-                        task,
-                        record["entered"],
-                        record["won"],
-                        record["accepted"],
-                        encoded(record).decode(),
-                    ),
-                )
-                if task:
+            serialized_records = [
+                (record, encoded(record).decode()) for record in records
+            ]
+
+            with self.transaction() as db:
+                current = db.execute(
+                    "SELECT status,receipt FROM batches WHERE id=? AND account=?",
+                    (batch, account),
+                ).fetchone()
+                if not current:
+                    raise ValueError("批次不存在")
+                if current["status"] != "uploading":
+                    return json.loads(current["receipt"])
+                for record, detail_text in serialized_records:
+                    task = record["task_id"]
+                    if task:
+                        owner = db.execute(
+                            "SELECT account,stage FROM tasks WHERE id=?", (task,)
+                        ).fetchone()
+                        if (
+                            not owner
+                            or owner["account"] != account
+                            or owner["stage"] != record["stage"]
+                        ):
+                            raise ValueError("记录与当前账号任务不匹配")
                     db.execute(
-                        "UPDATE tasks SET status='received' WHERE id=? AND account=?",
-                        (task, account),
+                        "INSERT OR IGNORE INTO records VALUES (?,?,?,?,?,?,?,?,?)",
+                        (
+                            account,
+                            record["record_id"],
+                            dataset,
+                            record["stage"],
+                            task,
+                            record["entered"],
+                            record["won"],
+                            record["accepted"],
+                            detail_text,
+                        ),
                     )
-            if path == partial:
-                partial.replace(final)
-            receipt = {
-                "batch_id": batch,
-                "sha256": row["hash"],
-                "bytes": row["bytes"],
-                "records": len(records),
-                "received_at": time.time(),
-                "confirmed": True,
-            }
-            db.execute(
-                "UPDATE batches SET status='received',committed=?,receipt=? WHERE id=?",
-                (receipt["received_at"], encoded(receipt).decode(), batch),
-            )
-            return receipt
+                    if task:
+                        db.execute(
+                            "UPDATE tasks SET status='received' "
+                            "WHERE id=? AND account=?",
+                            (task, account),
+                        )
+                if path == partial and partial.exists():
+                    partial.replace(final)
+                receipt = {
+                    "batch_id": batch,
+                    "sha256": expected_hash,
+                    "bytes": expected_bytes,
+                    "records": len(records),
+                    "received_at": time.time(),
+                    "confirmed": True,
+                }
+                db.execute(
+                    "UPDATE batches SET status='received',committed=?,receipt=? "
+                    "WHERE id=?",
+                    (receipt["received_at"], encoded(receipt).decode(), batch),
+                )
+                return receipt
 
     def _stats(self, db, dataset: str) -> dict:
         """用途与质量分开统计，在途、尝试、进入战斗和验收不混为一项。"""
@@ -581,18 +679,20 @@ class CloudStore:
                 rows.setdefault(item["stage"], {}).update(dict(item))
         return rows
 
-    def stats(self) -> dict:
+    def stats(self, *, clock: float | None = None) -> dict:
         """仅提供汇总数量，不暴露账号名册、令牌或昵称。"""
         with self.transaction() as db:
+            self._expire_stale_tasks(db, clock=clock)
             return {
                 kind: self._stats(db, kind)
                 for kind in ("prescribed", "everyday", "unclassified")
             }
 
-    def public_stats(self) -> dict:
+    def public_stats(self, *, clock: float | None = None) -> dict:
         """公开汇总采用固定字段；玩家自填标签、账号、明细和凭据不进入响应。"""
         metrics = ("planned", "in_flight", "attempted", "entered", "won", "accepted")
         with self.transaction() as db:
+            self._expire_stale_tasks(db, clock=clock)
             known = {
                 str(row["stage"]): str(row["code"])
                 for row in db.execute("SELECT stage,code FROM stage_catalog")

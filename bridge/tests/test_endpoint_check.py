@@ -142,3 +142,27 @@ def test_hard_navigation_accepts_dark_red_button(monkeypatch) -> None:
     monkeypatch.delenv("ARK_NAV_SKIP", raising=False)
     driver = _FakeDriver([_completed()], _frame(blue=True, fill=(95, 26, 17)))
     assert navigate_only(driver, "11-2-Hard", endpoint_cfg=CFG)
+
+
+def test_navigate_only_retries_after_returning_home_on_edge_miss(monkeypatch) -> None:
+    """战败或停在章节地图边缘致首轮校验未过时，先回主页再重进成功。"""
+    import bridge.nav_maa as nav_mod
+
+    monkeypatch.delenv("ARK_NAV_SKIP", raising=False)
+    frames = iter([_frame(blue=False), _frame(blue=True)])
+
+    class _RetryDriver(_FakeDriver):
+        def events_since(self, mark: int) -> tuple[list[Any], int]:
+            return [_completed()], mark + 1
+
+        def screencap(self) -> np.ndarray:
+            return next(frames)
+
+    settle_calls: list[int] = []
+    monkeypatch.setattr(
+        nav_mod, "wait_settle", lambda drv, **kw: (settle_calls.append(1), True)[1]
+    )
+    monkeypatch.setattr(nav_mod, "wait_idle", lambda drv, **kw: True)
+    drv = _RetryDriver([_completed()], _frame(blue=True))
+    assert navigate_only(drv, "1-11", endpoint_cfg=CFG, max_retries=1) is True
+    assert len(settle_calls) == 1

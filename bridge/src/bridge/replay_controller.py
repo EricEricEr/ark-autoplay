@@ -48,7 +48,7 @@ from bridge.battle_state import battle_state_to_record, summarize_states
 from bridge.blocker_watchdog import (
     BLOCKER_SETTLE_LOST,
     BlockerSentry,
-    resolve_battle_result,
+    resolve_settlement_metadata,
 )
 from bridge.candidate_coverage import execution_key, stamp_execution_identity
 from bridge.collection_origin import PRESCRIBED, collection_info
@@ -344,12 +344,9 @@ class ReplayController:
             return summary
 
         observation_only = not entry["maa_job"].get("actions")
-        # 只观察的作业必须在进图前验证判终资产，不能开打后才发现缺模板。
-        observer = (
-            BattleLifecycleObserver(self._driver._cfg["maa_dir"])
-            if observation_only
-            else None
-        )
+        # 所有作业（含预设动作回放）均须在进图前装配生命周期观察器，
+        # 用于监测局内漏怪与捕获真实 3 星结算画面，杜绝动作链发完盲判 win。
+        observer = BattleLifecycleObserver(self._driver._cfg["maa_dir"])
         observation: dict[str, Any] = {}
         t0 = time.time()
         t0_wall = int(t0 * 1000)
@@ -415,6 +412,7 @@ class ReplayController:
                 watchdog=sentry,
                 endpoint_cfg=self._brief_check,
                 mode_plan=mode_plan,
+                max_retries=1,
             )
         except NavigationError as exc:
             print(f"[job {job_id}] 导航失败: {exc}", flush=True)
@@ -570,8 +568,11 @@ class ReplayController:
         # （实测：episode 里明明有 TaskChainCompleted，却报"任务链收尾=None"）。
         fresh, cursor = self._driver.events_since(cursor)
         drain(fresh)
-        if observation_only and terminal == "TaskChainCompleted":
-            # 惰性导入避免 loop_runner 对本模块的复用形成装配期循环。
+        settlement_files: list[str] = []
+        if terminal == "TaskChainCompleted":
+            # 关键修复（2026-11-27）：动作链完成只代表预设动作发完，战斗仍在继续！
+            # 不得立即 logger.set_active(False) 停录截屏，必须持续采样监测直到真正进入
+            # 结算页（捕获明确的结算画面帧）或确认判负后，再执行结算推进。
             from bridge.loop_runner import (
                 MaaAppendPerActionChannel,
                 maa_tick_stream,
@@ -585,10 +586,20 @@ class ReplayController:
                 frame_number += 1
                 file = f"shots/observation_{frame_number:08d}.png"
                 evidence.frame.save(run_dir / file)
+                if (
+                    evidence.result in ("win", "lost")
+                    or evidence.three_star_confirmed
+                    or evidence.stars is not None
+                ):
+                    settlement_files.append(file)
                 rec(
                     "BattleLifecycle",
                     active=evidence.active,
                     result=evidence.result,
+                    stars=evidence.stars,
+                    leak_status=evidence.leak_status,
+                    leak_detected=evidence.leak_detected,
+                    three_star_confirmed=evidence.three_star_confirmed,
                     home=evidence.home,
                     scores=evidence.scores,
                     file=file,
@@ -617,7 +628,10 @@ class ReplayController:
                 loss_event_mark=battle_mark,
             )
             observation = observe_battle(samples, deadline=deadline)
-            if observation["observation_cause"] != "result_observed":
+            if (
+                observation_only
+                and observation["observation_cause"] != "result_observed"
+            ):
                 terminal = (
                     "Timeout"
                     if observation["observation_cause"] == "expert_chain_timeout"
@@ -644,13 +658,27 @@ class ReplayController:
                 flush=True,
             )
 
-        # 作战自然结束 + 结算推进：链收尾≠作战结束。
-        # 交给 MAA 的 StartUp 回主界面——它会自己识别并处理结算/公告等弹窗，
-        # 不依赖像素阈值（原做法是轮询蓝钮像素点屏幕，已随自建导航一并废弃）。
-        logger.set_active(False)
-        result_files: list[str] = []
+        # 结算抓帧与推进：此时已停在真实结算页，先补拍 settle 帧再停录推进回主页。
+        result_files: list[str] = list(settlement_files)
         rel = logger.snap("settle")
-        result_files.append(rel)
+        if not is_dropped_shot(rel) and rel not in result_files:
+            result_files.append(rel)
+            if (
+                not observation.get("three_star_confirmed")
+                and observation.get("stars") is None
+                and (run_dir / rel).is_file()
+            ):
+                from PIL import Image  # noqa: PLC0415
+
+                with Image.open(run_dir / rel) as settle_img:
+                    snap_obs = observer.observe(settle_img.copy(), single_frame=True)
+                if snap_obs.result is not None or snap_obs.stars is not None:
+                    observation["observed_terminal_result"] = snap_obs.result
+                    observation["stars"] = snap_obs.stars
+                    observation["leak_status"] = snap_obs.leak_status
+                    observation["leak_detected"] = snap_obs.leak_detected
+                    observation["three_star_confirmed"] = snap_obs.three_star_confirmed
+        logger.set_active(False)
         settled = wait_settle(
             self._driver, timeout_s=_SETTLE_TIMEOUT_S, watchdog=sentry
         )
@@ -673,6 +701,15 @@ class ReplayController:
         state_summary = summarize_states(states)
         result_first = result_files[0] if result_files else ""
         result_last = result_files[-1] if result_files else ""
+        verdict = resolve_settlement_metadata(
+            lost_confirmed=bool(lost_hits)
+            or observation.get("leak_status") == "defeat",
+            three_star_confirmed=bool(observation.get("three_star_confirmed")),
+            leak_detected=bool(
+                observer.leak_detected or observation.get("leak_detected")
+            ),
+            stars=observation.get("stars"),
+        )
         episode = {
             "episode_id": f"replay-{job_id}-{time.strftime('%Y%m%d-%H%M%S')}",
             "collection": src["collection"],
@@ -692,17 +729,13 @@ class ReplayController:
             # [{kind, t_ms, n}]，t_ms 与 action_events.jsonl 同基准；
             # 空列表 = 全程无阻断，不省略该字段（与旧 bundle 区分口径）。
             "blockers_dismissed": sentry.events(),
-            # 胜负标记（bridge 自有字段，不动 core/protocol）：
-            # "win"/"lost"/"unknown"，规则见 blocker_watchdog.resolve_battle_result。
-            # 方案 §10「只留通关局」→ 下游按 battle_result == "win" 过滤。
-            "battle_result": observation.get("observed_terminal_result")
-            or resolve_battle_result(
-                lost_confirmed=bool(lost_hits),
-                chain_completed=(
-                    terminal == "TaskChainCompleted" and not observation_only
-                ),
-                settled=settled,
-            ),
+            # 胜负标记（严格 3 星无漏唯一胜利标准）：
+            # "win"/"lost"/"unknown"，仅 3 星零漏怪为 "win"，2 星有漏为 "lost"。
+            "battle_result": verdict["battle_result"],
+            "stars": verdict["stars"],
+            "leak_status": verdict["leak_status"],
+            "leak_detected": verdict["leak_detected"],
+            "three_star_confirmed": verdict["three_star_confirmed"],
             # 失败阶段摘要（可选字段，bridge 自有；与 battle_result 正交）：
             # nav|formation|start|battle|done，推导见 classify_fail_stage。
             "fail_stage": classify_fail_stage(terminal, failures),
@@ -743,6 +776,10 @@ class ReplayController:
             settled=settled,
             shots_dropped_black=logger.shots_dropped_black,
             battle_result=episode["battle_result"],
+            stars=episode["stars"],
+            leak_status=episode["leak_status"],
+            leak_detected=episode["leak_detected"],
+            three_star_confirmed=episode["three_star_confirmed"],
             fail_stage=episode["fail_stage"],
             blockers_dismissed=len(sentry.events()),
             observation_only=observation_only,

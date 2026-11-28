@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 from PIL import Image
@@ -23,6 +25,7 @@ from bridge.blocker_watchdog import (
     BlockerSentry,
     detect_blocker,
     resolve_battle_result,
+    resolve_settlement_metadata,
 )
 
 # ---------------------------------------------------------------------------
@@ -106,8 +109,36 @@ def test_detect_prts_level_low() -> None:
 
 
 def test_detect_settle_lost() -> None:
-    """判负结算假图命中 settle_lost。"""
+    """判负结算假图（含 ap=0 灰紫微暖暗底）命中 settle_lost，带暂停钮不误报。"""
     assert detect_blocker(lost_img()) == BLOCKER_SETTLE_LOST
+    # 仿 ap=0 教学失败页：微暖暗底 (69, 57, 63) + 左白字 + 右两行白字（约 0.06）
+    ap0 = _canvas((69, 57, 63))
+    ap0[455:545, 190:660] = (235, 235, 235)
+    ap0[420:448, 1160:1540] = (230, 230, 230)
+    ap0[500:528, 1160:1510] = (230, 230, 230)
+    assert detect_blocker(ap0) == BLOCKER_SETTLE_LOST
+    # 叠加右上角局内暂停双竖线亮图标时必须排除，确保正常局内画面零误报
+    hud = ap0.copy()
+    hud[60:98, 1785:1830] = (245, 245, 245)
+    assert detect_blocker(hud) is None
+
+
+def test_detect_ap0_real_failure_screenshot_offline_regression() -> None:
+    """若通过环境变量提供本地 0 理智失败页原图，离线回归校验命中且正常帧零误报。"""
+    import os
+
+    raw_path = os.environ.get("ARK_OFFLINE_AP0_FAIL_SHOT", "").strip()
+    if not raw_path:
+        pytest.skip("未设置 ARK_OFFLINE_AP0_FAIL_SHOT，跳过本地原图离线回归")
+    ap0_shot = Path(raw_path)
+    if not ap0_shot.is_file():
+        pytest.skip("指定的离线回归样本不存在")
+    with Image.open(ap0_shot) as fail_im:
+        assert detect_blocker(fail_im) == BLOCKER_SETTLE_LOST
+    normal_shot = ap0_shot.parent / "005_tick.png"
+    if normal_shot.is_file():
+        with Image.open(normal_shot) as battle_im:
+            assert detect_blocker(battle_im) is None
 
 
 def test_detect_sync_updated() -> None:
@@ -251,24 +282,83 @@ def test_sentry_kinds_independent_pending() -> None:
 
 
 @pytest.mark.parametrize(
-    ("lost", "chain_ok", "settled", "expect"),
+    (
+        "lost",
+        "chain_ok",
+        "settled",
+        "three_star",
+        "leaked",
+        "stars",
+        "complete_state",
+        "gold_scale",
+        "expect",
+    ),
     [
-        (True, True, True, "lost"),  # 判负屏是最高证据，链状态不问
-        (True, False, False, "lost"),
-        (False, True, True, "win"),
-        (False, True, False, "unknown"),  # 收尾没成功 → 不确定
-        (False, False, True, "unknown"),  # 链异常（如超时）→ 不确定
-        (False, False, False, "unknown"),
+        # 判负屏优先判 lost
+        (True, True, True, True, False, 3, 3, 1.2, "lost"),
+        (True, False, False, False, False, None, None, None, "lost"),
+        # 废除旧盲标：仅链完成+settled 但无 3 星正向证据 → unknown（绝不盲判 win！）
+        (False, True, True, False, False, None, None, None, "unknown"),
+        # 严格 3 星无漏正向确认 → win
+        (False, True, True, True, False, 3, None, None, "win"),
+        (False, False, True, True, False, 3, 3, 1.2, "win"),
+        # 局内漏怪或 2 星/1 星有漏过关 → lost
+        (False, True, True, True, True, 3, None, None, "lost"),
+        (False, True, True, False, False, 2, None, None, "lost"),
+        (False, True, True, False, False, 1, None, None, "lost"),
+        # 本地服后端回执 complete_state!=3 或 gold_scale!=1.2 → lost
+        (False, True, True, True, False, 3, 2, 1.2, "lost"),
+        (False, True, True, True, False, 3, 3, 1.0, "lost"),
+        # 全无证据 → unknown
+        (False, False, False, False, False, None, None, None, "unknown"),
     ],
 )
 def test_resolve_battle_result(
-    lost: bool, chain_ok: bool, settled: bool, expect: str
+    lost: bool,
+    chain_ok: bool,
+    settled: bool,
+    three_star: bool,
+    leaked: bool,
+    stars: int | None,
+    complete_state: int | None,
+    gold_scale: float | None,
+    expect: str,
 ) -> None:
-    """win/lost/unknown 三支推导（判负优先，win 需要链路+收尾双保险）。"""
+    """严格 3 星零漏怪唯一胜利标准：无正向 3 星不盲判 win，2 星有漏一律判 lost。"""
     got = resolve_battle_result(
-        lost_confirmed=lost, chain_completed=chain_ok, settled=settled
+        lost_confirmed=lost,
+        chain_completed=chain_ok,
+        settled=settled,
+        three_star_confirmed=three_star,
+        leak_detected=leaked,
+        stars=stars,
+        complete_state=complete_state,
+        gold_scale=gold_scale,
     )
     assert got == expect
+
+
+def test_resolve_settlement_metadata_distinguishes_zero_leak_and_defeat() -> None:
+    zero = resolve_settlement_metadata(three_star_confirmed=True, stars=3)
+    assert zero["battle_result"] == "win"
+    assert zero["stars"] == 3
+    assert zero["leak_status"] == "zero_leak"
+
+    two_star = resolve_settlement_metadata(three_star_confirmed=False, stars=2)
+    assert two_star["battle_result"] == "lost"
+    assert two_star["stars"] == 2
+    assert two_star["leak_status"] == "leaked"
+    assert two_star["leak_detected"] is True
+
+    defeat = resolve_settlement_metadata(lost_confirmed=True)
+    assert defeat["battle_result"] == "lost"
+    assert defeat["stars"] == 0
+    assert defeat["leak_status"] == "defeat"
+
+    blind = resolve_settlement_metadata()
+    assert blind["battle_result"] == "unknown"
+    assert blind["stars"] is None
+    assert blind["leak_status"] == "unknown"
 
 
 # ---------------------------------------------------------------------------

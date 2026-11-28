@@ -339,13 +339,18 @@ class MaaDriver:
                 terminal = evt.msg
             if terminal is not None:
                 break
-            time.sleep(0.2)
+            time.sleep(0.03)
         ok = terminal == "TaskChainCompleted"
-        if ok:
-            # AllTasksCompleted 紧随其后，补收一个拍
-            time.sleep(0.5)
-            fresh, cursor = self.events_since(cursor)
-            seen.extend(fresh)
+        if ok and not any(e.msg == "AllTasksCompleted" for e in seen):
+            # AllTasksCompleted 紧随其后：短粒度轮询收敛即退，避免每拍固定硬睡 0.5s
+            drain_deadline = time.monotonic() + 0.15
+            while time.monotonic() < drain_deadline:
+                fresh, cursor = self.events_since(cursor)
+                seen.extend(fresh)
+                all_done = any(e.msg == "AllTasksCompleted" for e in fresh)
+                if all_done or not self.running():
+                    break
+                time.sleep(0.02)
         return ChainResult(ok, terminal, seen)
 
     # ---- 连接与任务 ----

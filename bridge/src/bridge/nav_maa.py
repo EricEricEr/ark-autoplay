@@ -297,6 +297,9 @@ def navigate_only(
     watchdog: BlockerSentry | None = None,
     endpoint_cfg: dict[str, Any] | None = None,
     mode_plan: dict | None = None,
+    *,
+    ensure_home_before: bool = False,
+    max_retries: int = 0,
 ) -> bool:
     """把游戏从主页导航到 ``stage_code`` 的准备界面，**不开打、不碰代理**。
 
@@ -304,33 +307,11 @@ def navigate_only(
     任务增加 ``nav_only`` 参数，只保留启动与关卡导航子任务、禁用作战
     （``m_fight_task_ptr``），从而绕开 ``UsePrts``（游戏内代理作战）。
 
-    ⚠️ 未打该补丁的 MaaCore 会忽略 ``nav_only`` 并**照常开打**，故使用前
-    应确认运行时已应用 patch 0002（见 ``maacore/UPSTREAM.json``）。
-
-    为什么不用 Copilot 自带的导航：``MultiCopilotTaskPlugin::navigate_to_stage``
-    **只做地图内滑动找关卡**，没有"主页→章节地图"的章节寻路（``Episode{N}``），
-    在主页会卡死（实测其 OCR 反复读到主界面文本）。
-
-    为什么不用普通 ``Fight``：``FightBegin`` 的 next 里 ``UsePrts`` 排在
-    ``StartButton1`` **之前**，只要该关有代理记录就必然先点代理；而自抽号的
-    代理记录是号商机械刷出的异常数值，对训练无价值。
-
-    ``watchdog``（2026-10-20 卡死自愈）：等待循环里每次迭代过一遍阻断器
-    哨兵（同步弹窗等可在导航途中弹出）；不传则行为与旧版完全一致。
-
-    ``endpoint_cfg``（2026-10-21，1-11 假成功 RCA 修复方案 A）：形如
-    ``{"region": [x,y,w,h], "threshold": float}`` 的 briefing 按钮校验
-    参数（来自 ``configs/nav_main.yaml`` 的 ``brief_blue_check``，经
-    ``Navigator.load_nav_config`` 提取）。给出时，拿到链完成事件后必须
-    再按普通蓝钮 / -Hard 磨难红钮通过终点屏判定才返回 True；
-    不给 = 旧行为（不校验）——剿灭兜底分支（Annihilation→列表点选后停在
-    作战地图，本就没有 briefing 蓝钮）**不适用**该校验，天然豁免。
-
-    ⚠️ 为什么需要它：MAA 任务图找不到关卡时走 ``<stage>@Home@QuickSwitch``
-    兜底回主页且正常收尾（实测 1-11 八连假成功，asst.log 58858-58881 行），
-    ``TaskChainCompleted`` 语义上**不保证已到准备界面**。
-
-    返回是否在超时内导航完成 **且（开启时）终点屏确为 briefing**。
+    战败后选关导航加固（2026-11-27）：
+    - ``ensure_home_before=True`` 时，进导航前先调用 :func:`wait_settle` 可靠回退至
+      罗德岛主页（消除上一关战败或触发战后剧情后停在章节地图边缘原地开划的问题）；
+    - ``max_retries > 0`` 时，若首次导航因章节地图滚动位置在边缘导致滑动超限
+      （``endpoint_check_failed``），先强制回退至罗德岛主页再从终端重进章节重试。
     """
     import os as _os
 
@@ -339,13 +320,59 @@ def navigate_only(
     if _os.environ.get("ARK_NAV_SKIP") == "1":
         if mode_plan is not None:
             raise NavigationError("跳过导航无法提供作战模式回执，拒绝自动采集")
-        # 人工把游戏停在目标关卡的准备界面时用（2026-10-14 加入）：
-        # 直接认为导航已完成，避免 MAA 把用户摆好的界面挪走。
         print(
             f"[nav] ARK_NAV_SKIP=1，跳过导航，假定已停在 {stage_code} 准备界面",
             flush=True,
         )
         return True
+
+    if ensure_home_before and not wait_settle(
+        driver, timeout_s=min(max(timeout_s, 30.0), 180.0), watchdog=watchdog
+    ):
+        print(
+            f"[nav] 进导航前回退罗德岛主页未完成（{stage_code}），放弃本次导航",
+            flush=True,
+        )
+        return False
+
+    total_attempts = 1 + max(0, int(max_retries))
+    for attempt in range(total_attempts):
+        if attempt > 0:
+            print(
+                f"[nav] {stage_code} 导航未到位，先回退罗德岛主页后从终端重进"
+                f"（重试 {attempt}/{total_attempts - 1}）",
+                flush=True,
+            )
+            wait_idle(driver, timeout_s=20.0)
+            if not wait_settle(
+                driver, timeout_s=min(max(timeout_s, 30.0), 180.0), watchdog=watchdog
+            ):
+                print(
+                    f"[nav] {stage_code} 重试前回退罗德岛主页失败",
+                    flush=True,
+                )
+                return False
+        if _navigate_once(
+            driver,
+            stage_code,
+            timeout_s=timeout_s,
+            watchdog=watchdog,
+            endpoint_cfg=endpoint_cfg,
+            mode_plan=mode_plan,
+        ):
+            return True
+    return False
+
+
+def _navigate_once(
+    driver: MaaDriver,
+    stage_code: str,
+    timeout_s: float = 180.0,
+    watchdog: BlockerSentry | None = None,
+    endpoint_cfg: dict[str, Any] | None = None,
+    mode_plan: dict | None = None,
+) -> bool:
+    """执行单轮 ``Fight(nav_only=True)`` 导航与终点屏校验。"""
     camp_fallback = False
     # 2026-10-14 修根因(2)：剿灭关卡一律直接走 Annihilation 兜底。
     # 实测 append_task(Fight, {"stage": "camp_XX"}) 偶尔返回非 0 并"完成"，
@@ -500,13 +527,13 @@ def wait_idle(driver: MaaDriver, timeout_s: float = 30.0) -> bool:
         for evt in evts:
             if evt.msg in ("AllTasksCompleted", "TaskChainStopped"):
                 # 再排空一拍，确保没有紧随其后的事件
-                time.sleep(0.3)
+                time.sleep(0.08)
                 driver.events_since(driver.mark())
                 return True
         if not driver.running():
-            time.sleep(0.3)
+            time.sleep(0.08)
             return True
-        time.sleep(0.15)
+        time.sleep(0.05)
     return False
 
 

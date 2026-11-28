@@ -689,3 +689,90 @@ def test_bootstrap_read_alone_never_enables_cloud_or_exports_secret(tmp_path):
     assert "synthetic-private-bootstrap" not in json.dumps(
         service.runtime_settings(tmp_path / "data")
     )
+
+
+def test_reregister_updates_roster_version_and_prevents_tasks_deadlock(server):
+    """已有账号重连 register() 更新练度时，accounts 表必须同步更新 roster/version。"""
+    store, _ = server
+    store.import_catalog([entry()])
+    first = register(store, practice=roster(1))
+    assert not store.tasks(
+        first["account_id"],
+        {"roster_version": first["roster_version"], "capabilities": capabilities()},
+    )["jobs"]
+    second = register(store, practice=roster(80))
+    assert second["account_id"] == first["account_id"]
+    assert second["roster_version"] != first["roster_version"]
+    pulled = store.tasks(
+        second["account_id"],
+        {"roster_version": second["roster_version"], "capabilities": capabilities()},
+    )
+    assert len(pulled["jobs"]) == 1
+
+
+def test_assigned_tasks_expire_after_ttl_and_can_be_reassigned(tmp_path):
+    """客户端掉线超 TTL 未回报确认时，在途 assigned 任务自动释放供其他客户端领取。"""
+    store = CloudStore(
+        tmp_path / "ttl-store",
+        enrollment_key="synthetic-enrollment",
+        admin_token="synthetic-admin",
+        task_ttl_seconds=60.0,
+    )
+    store.import_catalog([entry()])
+    a, b = register(store, "a"), register(store, "b")
+    req = {"roster_version": a["roster_version"], "capabilities": capabilities()}
+    assert len(store.tasks(a["account_id"], req, clock=1000.0)["jobs"]) == 1
+    assert not store.tasks(b["account_id"], req, clock=1030.0)["jobs"]
+    assert store.stats(clock=1030.0)[PRESCRIBED]["main_00-01"]["in_flight"] == 1
+    reassigned = store.tasks(b["account_id"], req, clock=1061.0)
+    assert len(reassigned["jobs"]) == 1
+    assert store.stats(clock=1061.0)[PRESCRIBED]["main_00-01"]["in_flight"] == 1
+
+
+def test_sqlite_wal_enabled_and_archive_verification_runs_outside_global_lock(
+    server, tmp_path, monkeypatch
+):
+    """SQLite 开启 WAL 与 busy_timeout，且解压哈希校验不在全局锁内执行。"""
+    import bridge.cloud.store as store_mod
+
+    store, url = server
+    with store.transaction() as db:
+        mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+        busy = db.execute("PRAGMA busy_timeout").fetchone()[0]
+    assert str(mode).lower() == "wal"
+    assert int(busy) >= 5000
+
+    store.import_catalog([entry()])
+    sync = client(tmp_path, url)
+    sync.synchronize()
+    record(sync, next(iter(sync.state["entries"].values())))
+    batch = sync.make_batch(PRESCRIBED, sync.completed())
+    account = sync.credentials["account_id"]
+    store.begin_batch(account, batch)
+    payload = Path(batch["path"]).read_bytes()
+    store.append_chunk(account, batch["batch_id"], 0, payload)
+
+    real_verify = store_mod.verify_archive
+    concurrent_probe_ok = False
+
+    def checked_verify(path, dataset):
+        nonlocal concurrent_probe_ok
+        # 在另一线程中验证全局 store.lock 未被当前线程持有！
+        acquired = []
+
+        def worker():
+            got = store.lock.acquire(blocking=False)
+            if got:
+                store.lock.release()
+            acquired.append(got)
+
+        th = threading.Thread(target=worker)
+        th.start()
+        th.join(5)
+        concurrent_probe_ok = bool(acquired and acquired[0])
+        return real_verify(path, dataset)
+
+    monkeypatch.setattr(store_mod, "verify_archive", checked_verify)
+    receipt = store.commit_batch(account, batch["batch_id"])
+    assert receipt["confirmed"] is True
+    assert concurrent_probe_ok is True

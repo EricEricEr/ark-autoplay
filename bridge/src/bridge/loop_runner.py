@@ -91,7 +91,7 @@ from bridge.battle_state import battle_state_to_record, summarize_states
 from bridge.blocker_watchdog import (
     BLOCKER_SETTLE_LOST,
     BlockerSentry,
-    resolve_battle_result,
+    resolve_settlement_metadata,
 )
 from bridge.episode_writer import EpisodeWriter
 from bridge.live_trace import LiveTrace
@@ -112,7 +112,7 @@ if TYPE_CHECKING:
 HEARTBEAT_ACTION: dict[str, Any] = {"type": "Output"}
 """心跳动作：上游真 no-op，触发一次 BattleState 回调即取到新鲜快照。"""
 
-_EVENT_DRAIN_S = 0.1
+_EVENT_DRAIN_S = 0.03
 """真机节拍流内事件排空的睡眠粒度（秒）。"""
 
 _IDLE_RESTART_WAIT_S = 30.0
@@ -142,6 +142,10 @@ class LoopRunConfig:
     """战斗开幕闸门：连续 N 个状态帧数值签名发生变化即判定战斗已打响。"""
     freeze_ticks: int = 0
     """战斗结束判据：战斗打响后连续 N 个状态帧数值签名冻结即自然结束。"""
+    verify_deploy_dp: bool = True
+    """是否启用待核验部署机制（下一帧核验 DP 真实扣减，回滚未落位幽灵部署）。"""
+    deploy_dp_margin: float = 1.5
+    """DP 核验容差：new_costs >= min(99, prev_costs + regen) - margin 判未扣费。"""
 
 
 @dataclass
@@ -193,6 +197,8 @@ def load_loop_config(path: str | Path) -> LoopConfig:
         channel_mode=str(r.get("channel_mode", "append_per_action")),
         gate_change_ticks=int(r.get("gate_change_ticks", 0)),
         freeze_ticks=int(r.get("freeze_ticks", 0)),
+        verify_deploy_dp=bool(r.get("verify_deploy_dp", True)),
+        deploy_dp_margin=float(r.get("deploy_dp_margin", 1.5)),
     )
     stages = []
     for s in raw.get("stages") or []:
@@ -301,6 +307,10 @@ class TickSample:
     heartbeat_ok: bool = True
     battle_active: bool | None = None
     terminal_result: str | None = None
+    stars: int | None = None
+    leak_status: str = "unknown"
+    leak_detected: bool = False
+    three_star_confirmed: bool = False
 
 
 @dataclass
@@ -312,9 +322,11 @@ class LoopStats:
     heartbeats: int = 0
     """心跳（Output）下发次数。"""
     actions_sent: int = 0
-    """模型动作下发成功次数。"""
+    """模型动作下发成功（且未被幽灵部署核验撤销）次数。"""
     actions_lost: int = 0
-    """模型动作下发被拒/回收超时次数（不计入 history，不中止循环）。"""
+    """模型动作下发被拒/无坐标盲发拦截/幽灵部署撤销次数（不计入 history）。"""
+    unverified_deploys_reverted: int = 0
+    """下发 Deploy 返回 True 但下一帧确认未扣费落位而从台账撤销的次数。"""
     idle_restarts: int = 0
     """链路 idle 后重开次数（= 累计开张数 - 1；append 模式约为链数-1）。"""
     no_state_max_streak: int = 0
@@ -325,8 +337,12 @@ class LoopStats:
     terminal_result: str | None = None
     """收尾原因：out_of_battle / battle_never_started / no_state_timeout /
     timeout / channel_dead / action_cap / stream_end。"""
+    stars: int | None = None
+    leak_status: str = "unknown"
+    leak_detected: bool = False
+    three_star_confirmed: bool = False
     model_actions: list[dict[str, Any]] = field(default_factory=list)
-    """模型实际下发的作业形态动作序列（episode.model_actions 原样落盘）。"""
+    """模型实际生效下发的作业形态动作序列（episode.model_actions 原样落盘）。"""
 
 
 def _vitals_sig(state: dict[str, Any]) -> tuple[Any, Any, Any]:
@@ -390,11 +406,15 @@ def synthesize_battle_state(
     的数值鲜活度完成**，喂给模型时战斗必然在进行中。
     """
     deployed_by_name: dict[str, dict[str, Any]] = {}
+    speedup_toggles = 0
     for act in history:
+        atype = str(act.get("type") or "")
+        if atype == "SpeedUp":
+            speedup_toggles += 1
+            continue
         name = str(act.get("name") or "")
         if not name or name not in squad_names:
             continue
-        atype = str(act.get("type") or "")
         if atype == "Deploy":
             entry: dict[str, Any] = {"name": name}
             parsed_loc = _parse_deploy_location(act.get("location"))
@@ -418,13 +438,113 @@ def synthesize_battle_state(
         if n not in deployed_by_name
     ]
     deployed = list(deployed_by_name.values())
-    return {
+    out: dict[str, Any] = {
         **emit,
         "in_battle": True,
         "hand": hand,
         "deployed": deployed,
         "synthesized": True,
     }
+    if "in_speedup" in emit or speedup_toggles > 0:
+        out["in_speedup"] = bool(emit.get("in_speedup", False)) ^ (
+            speedup_toggles % 2 == 1
+        )
+    return out
+
+
+def attach_deployed_location(
+    action: dict[str, Any], synth_state: dict[str, Any]
+) -> dict[str, Any] | None:
+    """为 ``Skill`` / ``Retreat`` 动作强制校验并补齐在场干员坐标 ``[col, row]``。
+
+    根因修复（2026-11-27）：补丁 MAA ``SingleStepTask.cpp:56`` 每拍新建瞬态实例导致
+    ``m_battlefield_opers`` 恒空，无 ``location`` 按名下发 ``Skill``/``Retreat`` 在
+    ``BattleHelper.cpp`` 中 100% 报 ``No oper`` 不点击却返回 ``true`` 假成功。
+
+    规则：
+    - 非 ``Skill``/``Retreat`` 动作原样返回浅拷贝；
+    - ``Skill``/``Retreat`` 必须在 ``synth_state["deployed"]`` 台账中找到同名在场干员：
+      * 若台账条目含合法整数 ``(row, col)``，强制写入 ``"location": [col, row]``；
+      * 若台账条目无坐标但动作自身已携带合法 ``[col, row]``，归一化后放行；
+      * 若干员根本不在场或无任何合法坐标，返回 ``None`` 拒绝盲发。
+    """
+    atype = str(action.get("type") or "")
+    if atype not in ("Skill", "Retreat"):
+        return dict(action)
+    name = str(action.get("name") or "")
+    if not name:
+        return None
+    deployed_entry: dict[str, Any] | None = None
+    for item in synth_state.get("deployed") or []:
+        if isinstance(item, dict) and str(item.get("name") or "") == name:
+            deployed_entry = item
+            break
+    if deployed_entry is None:
+        return None
+    row = deployed_entry.get("row")
+    col = deployed_entry.get("col")
+    if (
+        not isinstance(row, bool)
+        and not isinstance(col, bool)
+        and isinstance(row, numbers.Integral)
+        and isinstance(col, numbers.Integral)
+    ):
+        out = dict(action)
+        out["location"] = [int(col), int(row)]
+        return out
+    fallback = _parse_deploy_location(action.get("location"))
+    if fallback is not None:
+        r_fb, c_fb = fallback
+        out = dict(action)
+        out["location"] = [c_fb, r_fb]
+        return out
+    return None
+
+
+def _is_unspent_ghost_deploy(
+    pending: dict[str, Any], state: dict[str, Any], margin: float
+) -> bool:
+    """核验上一拍已下发的 ``Deploy`` 在紧接下一帧是否完全未扣部署费（幽灵部署）。"""
+    # 若上游提供了非合成的鲜活在场列表，优先以真实在场名册为准
+    if not state.get("synthesized"):
+        raw_deployed = state.get("deployed")
+        if isinstance(raw_deployed, list) and raw_deployed:
+            names = {
+                str(d.get("name") or "") for d in raw_deployed if isinstance(d, dict)
+            }
+            return str(pending["action"].get("name") or "") not in names
+
+    prev_costs = pending.get("prev_costs")
+    new_costs = state.get("costs")
+    prev_t_ms = pending.get("prev_t_ms")
+    new_t_ms = state.get("t_ms")
+    if (
+        isinstance(prev_costs, bool)
+        or isinstance(new_costs, bool)
+        or not isinstance(prev_costs, numbers.Real)
+        or not isinstance(new_costs, numbers.Real)
+        or isinstance(prev_t_ms, bool)
+        or isinstance(new_t_ms, bool)
+        or not isinstance(prev_t_ms, numbers.Integral)
+        or not isinstance(new_t_ms, numbers.Integral)
+    ):
+        return False
+    if int(new_t_ms) < int(prev_t_ms):
+        return False
+    dt_s = (int(new_t_ms) - int(prev_t_ms)) / 1000.0
+    dp_rate = 2.0 if pending.get("in_2x") else 1.0
+    expected_unspent = min(99.0, float(prev_costs) + dt_s * dp_rate)
+    return float(new_costs) >= expected_unspent - float(margin)
+
+
+def _remove_last_identity(
+    items: list[dict[str, Any]], target: dict[str, Any]
+) -> bool:
+    for idx in range(len(items) - 1, -1, -1):
+        if items[idx] is target:
+            items.pop(idx)
+            return True
+    return False
 
 
 def _was_retreated(name: str, history: list[dict[str, Any]]) -> bool:
@@ -479,9 +599,11 @@ def battle_decision_loop(
     prev_sig: tuple[Any, Any, Any] | None = None
     change_streak = 0
     frozen_streak = 0
+    pending_deploy: dict[str, Any] | None = None
     for sample in tick_samples:
         if on_tick is not None:
             on_tick()
+        stats.leak_detected = stats.leak_detected or bool(sample.leak_detected)
         if cfg.chain_timeout_s > 0 and clock() - t0 > cfg.chain_timeout_s:
             stats.terminal_cause = (
                 "timeout" if stats.battle_started else ("battle_never_started")
@@ -490,10 +612,25 @@ def battle_decision_loop(
         if sample.terminal_result is not None:
             if sample.terminal_result in ("win", "lost"):
                 stats.battle_started = True
-            stats.terminal_result = sample.terminal_result
+            stats.stars = sample.stars
+            stats.leak_status = sample.leak_status
+            stats.three_star_confirmed = bool(
+                sample.three_star_confirmed
+                or (
+                    sample.terminal_result == "win"
+                    and sample.stars is None
+                    and not stats.leak_detected
+                )
+            )
+            if sample.terminal_result == "win" and stats.leak_detected:
+                stats.terminal_result = "lost"
+                stats.leak_status = "leaked"
+                stats.three_star_confirmed = False
+            else:
+                stats.terminal_result = sample.terminal_result
             stats.terminal_cause = (
                 "out_of_battle"
-                if sample.terminal_result in ("win", "lost")
+                if stats.terminal_result in ("win", "lost")
                 else "left_battle_no_result"
             )
             break
@@ -542,27 +679,89 @@ def battle_decision_loop(
             else:
                 frozen_streak = 0
             prev_sig = sig
+
+        # 待核验部署机制（Pending Deploy Verification）：若上一拍 Deploy 未扣费落位，
+        # 从 history 与 model_actions 撤销幽灵记录，释放格子并允许后续重部署。
+        if pending_deploy is not None:
+            if cfg.verify_deploy_dp and _is_unspent_ghost_deploy(
+                pending_deploy, state, cfg.deploy_dp_margin
+            ):
+                ghost_act = pending_deploy["action"]
+                _remove_last_identity(history, ghost_act)
+                _remove_last_identity(stats.model_actions, ghost_act)
+                stats.actions_sent = max(0, stats.actions_sent - 1)
+                stats.actions_lost += 1
+                stats.unverified_deploys_reverted += 1
+            pending_deploy = None
+
         if (
             cfg.max_model_actions > 0
             and stats.actions_sent + stats.actions_lost >= cfg.max_model_actions
         ):
             stats.terminal_cause = "action_cap"
             break
-        action = policy.decide(
-            synthesize_battle_state(state, squad_names, history),
+        synth_state = synthesize_battle_state(state, squad_names, history)
+        raw_action = policy.decide(
+            synth_state,
             list(history),
             t=stats.ticks,
         )
-        if not action:
+        if not raw_action:
             continue
-        if not channel.push_actions([action]):
+
+        # 消除开局 SpeedUp 抢拍空窗 + Skill/Retreat 在场坐标强制对齐
+        if str(raw_action.get("type") or "") == "SpeedUp":
+            speed_act = dict(raw_action)
+            batch: list[dict[str, Any]] = [speed_act]
+            can_chain_follow = (
+                cfg.max_model_actions <= 0
+                or stats.actions_sent + stats.actions_lost + 1 < cfg.max_model_actions
+            )
+            if can_chain_follow:
+                temp_history = [*history, speed_act]
+                next_synth = synthesize_battle_state(state, squad_names, temp_history)
+                follow_raw = policy.decide(
+                    next_synth,
+                    list(temp_history),
+                    t=stats.ticks,
+                )
+                if follow_raw and str(follow_raw.get("type") or "") != "SpeedUp":
+                    follow_act = attach_deployed_location(follow_raw, next_synth)
+                    if follow_act is None:
+                        stats.actions_lost += 1
+                    elif (
+                        not bool(synth_state.get("in_speedup", False))
+                        and not synth_state["deployed"]
+                        and str(follow_act.get("type") or "") == "Deploy"
+                    ):
+                        # 开局首名干员尚未下场且当前 1X：先部署再同链开 2X，零抢拍空窗
+                        batch = [follow_act, speed_act]
+                    else:
+                        batch = [speed_act, follow_act]
+        else:
+            prepared = attach_deployed_location(raw_action, synth_state)
+            if prepared is None:
+                stats.actions_lost += 1
+                continue
+            batch = [prepared]
+
+        if not channel.push_actions(batch):
             # 动作链被拒/回收超时（如 Deploy 等费自等待超窗口）：
             # 计入丢失、不入台账，循环继续等下一拍
-            stats.actions_lost += 1
+            stats.actions_lost += len(batch)
             continue
-        stats.actions_sent += 1
-        stats.model_actions.append(action)
-        history.append(action)
+        for act in batch:
+            stats.actions_sent += 1
+            stats.model_actions.append(act)
+            history.append(act)
+            if str(act.get("type") or "") == "Deploy":
+                post_synth = synthesize_battle_state(state, squad_names, history)
+                pending_deploy = {
+                    "action": act,
+                    "prev_costs": state.get("costs"),
+                    "prev_t_ms": state.get("t_ms"),
+                    "in_2x": bool(post_synth.get("in_speedup", False)),
+                }
     else:
         stats.terminal_cause = "stream_end"
     stats.idle_restarts = max(0, channel.opens - 1)
@@ -799,7 +998,46 @@ def maa_tick_stream(
     cursor = driver.mark()
     was_active = False
     home_frames = 0
+    leak_detected_any = False
+    next_beat_at = 0.0
+
+    def _drain_state() -> dict[str, Any] | None:
+        nonlocal cursor
+        found: dict[str, Any] | None = None
+        fresh, cursor = driver.events_since(cursor)
+        for evt in fresh:
+            on_event(evt)
+            if evt.msg != "SubTaskExtraInfo":
+                continue
+            d = evt.details if isinstance(evt.details, dict) else {}
+            if d.get("what") != "BattleState":
+                continue
+            details = d.get("details") if isinstance(d.get("details"), dict) else {}
+            rec = battle_state_to_record(
+                details or {},
+                int(time.time() * 1000) - t0_wall_ms,
+                job_id=job_tag,
+                stage_code=stage_code,
+            )
+            found = rec
+            rec["raw_state"] = details
+            if on_state is not None:
+                on_state(rec)
+        return found
+
     while True:
+        # 在发 Output 心跳前补齐与上一拍的剩余节拍间隔（首拍与刚下完长动作后零等待），
+        # 确保采到的 BattleState 0ms 零陈旧立即交给模型决策！
+        while next_beat_at > 0.0 and time.monotonic() < next_beat_at:
+            sentry.poll()
+            _drain_state()
+            remain = next_beat_at - time.monotonic()
+            if remain <= 0:
+                break
+            time.sleep(min(_EVENT_DRAIN_S, remain))
+
+        beat_started_at = time.monotonic()
+        next_beat_at = beat_started_at + max(0.0, heartbeat_s)
         try:
             hb_ok = channel.push_actions([dict(HEARTBEAT_ACTION)])
         except Exception as error:
@@ -812,32 +1050,21 @@ def maa_tick_stream(
                     {"error": f"{type(error).__name__}: {error}"},
                 )
             )
-        deadline = time.monotonic() + heartbeat_s
-        latest: dict[str, Any] | None = None
-        while time.monotonic() < deadline:
-            sentry.poll()
-            fresh, cursor = driver.events_since(cursor)
-            for evt in fresh:
-                on_event(evt)
-                if evt.msg != "SubTaskExtraInfo":
-                    continue
-                d = evt.details if isinstance(evt.details, dict) else {}
-                if d.get("what") != "BattleState":
-                    continue
-                details = d.get("details") if isinstance(d.get("details"), dict) else {}
-                rec = battle_state_to_record(
-                    details or {},
-                    int(time.time() * 1000) - t0_wall_ms,
-                    job_id=job_tag,
-                    stage_code=stage_code,
-                )
-                latest = rec
-                rec["raw_state"] = details
-                if on_state is not None:
-                    on_state(rec)
-            time.sleep(_EVENT_DRAIN_S)
+        sentry.poll()
+        latest = _drain_state()
+        if latest is None and hb_ok:
+            # 备用异步通道（single_step_inplace）回调可能稍后到达，做有界排空等待
+            wait_deadline = time.monotonic() + max(_EVENT_DRAIN_S, heartbeat_s)
+            while latest is None and time.monotonic() < wait_deadline:
+                time.sleep(_EVENT_DRAIN_S)
+                sentry.poll()
+                latest = _drain_state()
+
         active = None
         result = None
+        stars = None
+        leak_status = "leaked" if leak_detected_any else "unknown"
+        three_star_confirmed = False
         if observer is not None:
             try:
                 observation = observer.observe(driver.screencap())
@@ -850,16 +1077,33 @@ def maa_tick_stream(
                         {"error": f"{type(error).__name__}: {error}"},
                     )
                 )
-                yield TickSample(state=latest, heartbeat_ok=hb_ok)
+                yield TickSample(
+                    state=latest,
+                    heartbeat_ok=hb_ok,
+                    leak_status=leak_status,
+                    leak_detected=leak_detected_any,
+                )
                 continue
             active = observation.active
             result = observation.result
+            stars = observation.stars
+            leak_detected_any = leak_detected_any or observation.leak_detected
+            leak_status = observation.leak_status
+            three_star_confirmed = observation.three_star_confirmed
             was_active = was_active or observation.active
             home_frames = home_frames + 1 if observation.home and was_active else 0
             if result is None and home_frames >= 2:
                 result = "unknown"
             if sentry.hits_since(loss_event_mark, BLOCKER_SETTLE_LOST):
                 result = "lost"
+                stars = 0
+                leak_status = "defeat"
+                three_star_confirmed = False
+            elif result == "win" and leak_detected_any:
+                result = "lost"
+                stars = 2 if stars is None or stars == 3 else stars
+                leak_status = "leaked"
+                three_star_confirmed = False
             if on_lifecycle is not None:
                 on_lifecycle(observation)
             if (
@@ -883,6 +1127,10 @@ def maa_tick_stream(
             heartbeat_ok=hb_ok,
             battle_active=active,
             terminal_result=result,
+            stars=stars,
+            leak_status=leak_status,
+            leak_detected=leak_detected_any,
+            three_star_confirmed=three_star_confirmed,
         )
 
 
@@ -892,10 +1140,14 @@ def observe_battle(
     deadline: float,
     clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
-    """空作业只采集真实战斗，不发明战术动作；保留专家链既有超时边界。"""
+    """持续观测真实战斗直至结算页（或判负/超时），输出严格 3 星无漏证据。"""
     summary: dict[str, Any] = {
         "entered_battle": False,
         "observed_terminal_result": None,
+        "stars": None,
+        "leak_status": "unknown",
+        "leak_detected": False,
+        "three_star_confirmed": False,
         "measurement_actions": 0,
         "measurement_failures": 0,
         "observation_cause": "stream_end",
@@ -904,9 +1156,33 @@ def observe_battle(
         summary["measurement_actions"] += 1
         summary["measurement_failures"] += not sample.heartbeat_ok
         summary["entered_battle"] |= sample.battle_active is True
+        summary["leak_detected"] |= bool(sample.leak_detected)
+        if summary["leak_detected"] and summary["leak_status"] == "unknown":
+            summary["leak_status"] = "leaked"
         if sample.terminal_result is not None:
-            summary["observed_terminal_result"] = sample.terminal_result
-            summary["entered_battle"] |= sample.terminal_result in ("win", "lost")
+            three_star_ok = bool(
+                sample.three_star_confirmed
+                or (
+                    sample.terminal_result == "win"
+                    and sample.stars is None
+                    and not summary["leak_detected"]
+                )
+            )
+            term = sample.terminal_result
+            stars = sample.stars
+            leak_st = sample.leak_status
+            if term == "win" and (summary["leak_detected"] or not three_star_ok):
+                term = "lost" if summary["leak_detected"] else "unknown"
+                leak_st = "leaked" if summary["leak_detected"] else leak_st
+                three_star_ok = False
+            elif term == "win" and stars is None:
+                stars = 3
+                leak_st = "zero_leak"
+            summary["observed_terminal_result"] = term
+            summary["stars"] = stars
+            summary["leak_status"] = leak_st
+            summary["three_star_confirmed"] = three_star_ok
+            summary["entered_battle"] |= term in ("win", "lost")
             summary["observation_cause"] = "result_observed"
             break
         if deadline > 0 and clock() >= deadline:
@@ -1138,6 +1414,7 @@ class LoopRunner:
                 stage.stage_code,
                 watchdog=sentry,
                 endpoint_cfg=self._brief_check,
+                max_retries=max(1, cfg.pre_retry_attempts),
             )
         except NavigationError as exc:
             summary.update(ok=False, error=f"nav: {exc}")
@@ -1244,6 +1521,7 @@ class LoopRunner:
                     prts_seen.append(tail)
 
         lifecycle_frame_number = 0
+        lifecycle_result_files: list[str] = []
 
         def on_state(state: dict[str, Any]) -> None:
             states.append(state)
@@ -1255,10 +1533,20 @@ class LoopRunner:
             lifecycle_frame_number += 1
             file = f"shots/lifecycle_{lifecycle_frame_number:08d}.png"
             observation.frame.save(run_dir / file)
+            if (
+                observation.result in ("win", "lost")
+                or observation.three_star_confirmed
+                or observation.stars is not None
+            ):
+                lifecycle_result_files.append(file)
             rec(
                 "BattleLifecycle",
                 active=observation.active,
                 result=observation.result,
+                stars=observation.stars,
+                leak_status=observation.leak_status,
+                leak_detected=observation.leak_detected,
+                three_star_confirmed=observation.three_star_confirmed,
                 home=observation.home,
                 scores=observation.scores,
                 file=file,
@@ -1302,10 +1590,31 @@ class LoopRunner:
         self._driver.stop()
         wait_idle(self._driver, timeout_s=_IDLE_RESTART_WAIT_S)
 
-        # 结算推进 + 判负证据（原样复用 replay_controller 尾段）
+        # 结算抓帧与推进：保留生命周期观测到的真实结算帧 + 补拍 settle 帧
         logger.set_active(False)
+        result_files: list[str] = list(lifecycle_result_files)
         rel = logger.snap("settle")
-        result_files = [rel] if not is_dropped_shot(rel) else []
+        if not is_dropped_shot(rel) and rel not in result_files:
+            result_files.append(rel)
+            if (
+                not stats.three_star_confirmed
+                and stats.stars is None
+                and (run_dir / rel).is_file()
+            ):
+                from PIL import Image  # noqa: PLC0415
+
+                with Image.open(run_dir / rel) as settle_img:
+                    snap_obs = lifecycle_observer.observe(
+                        settle_img.copy(), single_frame=True
+                    )
+                if snap_obs.result is not None or snap_obs.stars is not None:
+                    stats.terminal_result = snap_obs.result
+                    stats.stars = snap_obs.stars
+                    stats.leak_status = snap_obs.leak_status
+                    stats.leak_detected = (
+                        stats.leak_detected or snap_obs.leak_detected
+                    )
+                    stats.three_star_confirmed = snap_obs.three_star_confirmed
         settle_mark = self._driver.mark()
         settled = wait_settle(
             self._driver, timeout_s=cfg.settle_timeout_s, watchdog=sentry
@@ -1330,15 +1639,15 @@ class LoopRunner:
         self._writer.write_events(run_dir, records)
         states_path = self._writer.write_battle_states(run_dir, states)
         state_summary = summarize_states(states)
-        battle_result = (
-            stats.terminal_result
-            if stats.terminal_result in ("win", "lost")
-            else resolve_battle_result(
-                lost_confirmed=bool(lost_hits),
-                chain_completed=False,
-                settled=settled,
-            )
+        verdict = resolve_settlement_metadata(
+            lost_confirmed=bool(lost_hits) or stats.leak_status == "defeat",
+            three_star_confirmed=stats.three_star_confirmed,
+            leak_detected=bool(
+                lifecycle_observer.leak_detected or stats.leak_detected
+            ),
+            stars=stats.stars,
         )
+        battle_result = verdict["battle_result"]
         # fail_stage 口径（本运行器）：闭环观测到战斗自然结束 → done；否则战斗段
         # 失败（超时/断流/通道拒收）。编队壳失败在上方提前返回、不产生 episode，
         # 与 replay_controller 的 nav 提前返回同款口径。
@@ -1362,6 +1671,10 @@ class LoopRunner:
             "action_events_file": "action_events.jsonl",
             "blockers_dismissed": sentry.events(),
             "battle_result": battle_result,
+            "stars": verdict["stars"],
+            "leak_status": verdict["leak_status"],
+            "leak_detected": verdict["leak_detected"],
+            "three_star_confirmed": verdict["three_star_confirmed"],
             "fail_stage": fail_stage,
             "battle_states_file": states_path.name if states_path else None,
             "battle_states": state_summary,
@@ -1371,9 +1684,14 @@ class LoopRunner:
             "model_loop": {
                 "terminal_cause": stats.terminal_cause,
                 "observed_terminal_result": stats.terminal_result,
+                "stars": verdict["stars"],
+                "leak_status": verdict["leak_status"],
+                "leak_detected": verdict["leak_detected"],
+                "three_star_confirmed": verdict["three_star_confirmed"],
                 "ticks": stats.ticks,
                 "heartbeats": stats.heartbeats,
                 "actions_sent": stats.actions_sent,
+                "unverified_deploys_reverted": stats.unverified_deploys_reverted,
                 "idle_restarts": stats.idle_restarts,
                 "no_state_max_streak": stats.no_state_max_streak,
                 "battle_started": stats.battle_started,
@@ -1391,9 +1709,14 @@ class LoopRunner:
             ok=True,
             episode=str(ep_path),
             battle_result=battle_result,
+            stars=verdict["stars"],
+            leak_status=verdict["leak_status"],
+            leak_detected=verdict["leak_detected"],
+            three_star_confirmed=verdict["three_star_confirmed"],
             fail_stage=fail_stage,
             terminal_cause=stats.terminal_cause,
             actions_sent=stats.actions_sent,
+            unverified_deploys_reverted=stats.unverified_deploys_reverted,
             ticks=stats.ticks,
             heartbeats=stats.heartbeats,
             idle_restarts=stats.idle_restarts,

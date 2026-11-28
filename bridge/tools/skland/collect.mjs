@@ -12,9 +12,35 @@ import {
 } from './lib/skland.mjs'
 import { renderTerminalQr } from './lib/qr_terminal.mjs'
 
-// 沿用本项目已验证的客户端指纹常量，不是用户凭证。
-const DEVICE_ID = 'BqbjCY5HN8T+MFmjvDT4ceaUO6zSMuvdts2+67sjAL4QTA3GfE7M1rDkuUo8Hbhl03557VponqkJW2Z1wh+/nYA=='
+// ⚠️ 安全护栏：严禁在面向外部用户的正式发行版中让所有客户端共用同一静态数美设备指纹（dId）！
+// 默认优先读取环境变量 ARK_SKLAND_DEVICE_ID（或显式传入 --device-id / deviceId）；
+// 仅当显式设置 ARK_SKLAND_DEV_FALLBACK=1 时，才允许在本地开发/测试环境回退此内置测试指纹。
+const DEV_FALLBACK_DEVICE_ID = 'BqbjCY5HN8T+MFmjvDT4ceaUO6zSMuvdts2+67sjAL4QTA3GfE7M1rDkuUo8Hbhl03557VponqkJW2Z1wh+/nYA=='
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+export function resolveDeviceId({
+  deviceId = null,
+  env = process.env,
+  allowDevFallback = false,
+  warn = console.warn,
+} = {}) {
+  if (typeof deviceId === 'string' && deviceId.trim())
+    return deviceId.trim()
+  const fromEnv = env?.ARK_SKLAND_DEVICE_ID
+  if (typeof fromEnv === 'string' && fromEnv.trim())
+    return fromEnv.trim()
+  if (allowDevFallback || env?.ARK_SKLAND_DEV_FALLBACK === '1') {
+    warn(
+      '[安全警告] 未设置 ARK_SKLAND_DEVICE_ID，当前因显式开启开发回退（ARK_SKLAND_DEV_FALLBACK=1）使用内置测试设备指纹；'
+      + '严禁在面向外部用户的发行版构建中共用静态设备指纹！',
+    )
+    return DEV_FALLBACK_DEVICE_ID
+  }
+  throw new Error(
+    '缺少森空岛设备指纹：请设置环境变量 ARK_SKLAND_DEVICE_ID'
+    + '（仅本地开发调试可显式设置 ARK_SKLAND_DEV_FALLBACK=1 回退内置测试指纹，严禁对外发行版共用静态指纹）',
+  )
+}
 
 async function readJson(filename) {
   return JSON.parse(await readFile(filename, 'utf8'))
@@ -75,8 +101,10 @@ export function buildRoster(info, role = {}, now = new Date()) {
 }
 
 export async function login({ fetchImpl = globalThis.fetch, log = console.log,
-  pause = sleep, timeoutMs = 180000, now = Date.now, onQr = null } = {}) {
-  const scan = await hgGenScanLogin(fetchImpl, DEVICE_ID)
+  warn = console.warn, pause = sleep, timeoutMs = 180000, now = Date.now, onQr = null,
+  deviceId = null, env = process.env, allowDevFallback = false } = {}) {
+  const resolvedDeviceId = resolveDeviceId({ deviceId, env, allowDevFallback, warn })
+  const scan = await hgGenScanLogin(fetchImpl, resolvedDeviceId)
   if (!scan?.scanId) throw new Error('扫码响应缺少 scanId')
   log('请用手机森空岛 APP 扫码并确认，程序随后自动导出练度：')
   const scanUrl = scan.scanUrl || `${DEEP_LINK_PREFIX}${scan.scanId}`
@@ -85,16 +113,16 @@ export async function login({ fetchImpl = globalThis.fetch, log = console.log,
   const deadline = now() + timeoutMs
   let scanCode
   while (now() < deadline) {
-    const state = interpretScanEnvelope(await hgScanStatus(fetchImpl, DEVICE_ID, scan.scanId))
+    const state = interpretScanEnvelope(await hgScanStatus(fetchImpl, resolvedDeviceId, scan.scanId))
     if (state.done) { scanCode = state.scanCode; break }
     await pause(2000)
   }
   if (!scanCode) throw new Error('扫码过期或未确认，请重新运行命令')
-  const token = await hgTokenByScanCode(fetchImpl, DEVICE_ID, scanCode)
-  const grant = await hgGrant(fetchImpl, DEVICE_ID, token)
-  const cred = await sklandCredByCode(fetchImpl, DEVICE_ID, grant.code)
+  const token = await hgTokenByScanCode(fetchImpl, resolvedDeviceId, scanCode)
+  const grant = await hgGrant(fetchImpl, resolvedDeviceId, token)
+  const cred = await sklandCredByCode(fetchImpl, resolvedDeviceId, grant.code)
   return {
-    cred: cred.cred, token: cred.token, dId: DEVICE_ID,
+    cred: cred.cred, token: cred.token, dId: resolvedDeviceId,
     savedAt: new Date().toISOString(),
   }
 }

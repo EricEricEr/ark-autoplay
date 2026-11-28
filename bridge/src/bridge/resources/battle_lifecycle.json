@@ -1,9 +1,15 @@
 {
   "pause": {"roi": [1178, 33, 53, 39], "luminance": 235, "pixels": 200},
+  "third_star_cyan": {"roi": [215, 295, 60, 60], "ratio": 0.18},
+  "top_leak_badge": {"roi": [680, 0, 260, 42], "red_pixels": 45, "white_pixels": 8},
   "templates": {
-    "stars": {"names": ["StageDrops-Stars-2.png", "StageDrops-Stars-3.png", "StageDrops-Stars-Adverse.png"], "roi": [40, 270, 320, 130], "threshold": 0.9},
+    "stars_3": {"names": ["StageDrops-Stars-3.png"], "roi": [40, 270, 320, 130], "threshold": 0.9},
+    "stars_adverse": {"names": ["StageDrops-Stars-Adverse.png"], "roi": [40, 270, 320, 130], "threshold": 0.9},
+    "stars_2": {"names": ["StageDrops-Stars-2.png"], "roi": [40, 270, 320, 130], "threshold": 0.9},
     "result_marker": {"names": ["EndOfAction.png"], "roi": [0, 270, 90, 100], "threshold": 0.9},
     "home": {"names": ["SwitchTheme@ToggleSettingsMenu.png"], "roi": [227, 327, 159, 152], "threshold": 0.9},
-    "cost_marker": {"names": ["BattleCostFlag.png"], "roi": [1150, 480, 80, 80], "threshold": 0.8}
+    "cost_marker": {"names": ["BattleCostFlag.png"], "roi": [1150, 480, 80, 80], "threshold": 0.8},
+    "hp_flag": {"names": ["BattleHpFlag.png"], "roi": [400, 0, 650, 60], "threshold": 0.85},
+    "hp_leak": {"names": ["BattleHpFlag2.png"], "roi": [400, 0, 650, 60], "threshold": 0.88}
   }
 }

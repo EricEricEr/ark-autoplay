@@ -1,9 +1,35 @@
-"""MuMu ADB 模拟输入模块。
+"""触控模拟输入模块：MuMu IPC / ADB 回退链、720p 坐标换算与明日方舟战术手势封装。"""
 
-职责：
-    - 通过 ADB 向 MuMu 模拟器下发模拟输入（tap / swipe），覆盖点卡、拖放落格、开技能、撤退等操作；
-    - 坐标基于 1920×1080（DPI 320）基线标定，使用协议格子坐标换算；
-    - 输入未生效时上报给 scheduler 走重试与保守决策流程。
+from client.input.adb_touch import AdbTouchBackend
+from client.input.base import (
+    ANDROID_TO_LINUX_KEYCODE,
+    DIRECTION_VECTORS,
+    Direction,
+    InputError,
+    TouchBackend,
+    normalize_direction,
+)
+from client.input.chain import FallbackTouchChain
+from client.input.controller import (
+    LOGICAL_720P_SIZE,
+    ArknightsTouchController,
+    CoordinateMapper,
+    TacticalHudLayout720p,
+)
+from client.input.nemu_touch import NemuTouchBackend
 
-TODO(M0): 实现 ADB 连接管理、tap/swipe 原语与格子坐标换算。
-"""
+__all__ = [
+    "ANDROID_TO_LINUX_KEYCODE",
+    "DIRECTION_VECTORS",
+    "LOGICAL_720P_SIZE",
+    "AdbTouchBackend",
+    "ArknightsTouchController",
+    "CoordinateMapper",
+    "Direction",
+    "FallbackTouchChain",
+    "InputError",
+    "NemuTouchBackend",
+    "TacticalHudLayout720p",
+    "TouchBackend",
+    "normalize_direction",
+]

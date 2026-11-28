@@ -1,9 +1,25 @@
-"""屏幕抓取模块。
+"""屏幕抓取模块：MuMu `nemu_ipc`、Win32（DXGI/GDI）与 ADB screencap 三级高速截图抽象。"""
 
-职责：
-    - 从 MuMu 模拟器获取游戏画面，两条通道：ADB screencap / 渲染管道截图；
-    - 运行基线：MuMu 12，分辨率固定 1920×1080（DPI 320），启动时校验实例参数，不符则拒绝运行并提示；
-    - 输出供感知协议消费的图像帧与元信息（时间戳、实例标识）。
+from client.capture.adb import AdbCaptureBackend, SubprocessOutput, decode_adb_raw_screencap
+from client.capture.base import CaptureBackend, CaptureError, CaptureFrame, normalize_rgb_frame
+from client.capture.chain import BackendHealth, FallbackCaptureChain
+from client.capture.nemu_ipc import NemuCaptureBackend, NemuIpcClient, find_mumu_ipc_dll
+from client.capture.win32 import GdiWin32Provider, Win32CaptureBackend, Win32WindowProvider
 
-TODO(M0): 实现 ADB screencap 通道、渲染管道截图通道与实例参数校验。
-"""
+__all__ = [
+    "AdbCaptureBackend",
+    "BackendHealth",
+    "CaptureBackend",
+    "CaptureError",
+    "CaptureFrame",
+    "FallbackCaptureChain",
+    "GdiWin32Provider",
+    "NemuCaptureBackend",
+    "NemuIpcClient",
+    "SubprocessOutput",
+    "Win32CaptureBackend",
+    "Win32WindowProvider",
+    "decode_adb_raw_screencap",
+    "find_mumu_ipc_dll",
+    "normalize_rgb_frame",
+]

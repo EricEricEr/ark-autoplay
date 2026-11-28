@@ -1,10 +1,17 @@
-"""本地推理运行时。
+"""本地推理运行时：加载导出 ONNX 模型并在 CPU 线程约束下执行实时决策推理。"""
 
-职责：
-    - 加载 core 仓库发布的 ONNX 决策模型权重（artifact 消费，不做训练）；
-    - ONNX Runtime CPU 实时推理：结构化状态 → 动作分布；
-    - 应用动作掩码，屏蔽非法动作（费用不足 / 格子占用 / 冷却中）；
-    - 推理耗时不确定性兜底：配合 scheduler 的子弹时间预算（≤2s）工作。
+from client.runtime.onnx_policy import (
+    ACTION_NAMES,
+    FACING_NAMES,
+    TRIGGER_NAMES,
+    OnnxUnifiedPolicyRunner,
+    PolicyDecision,
+)
 
-TODO(M0): 实现 ONNX 会话封装、状态/动作编解码与动作掩码应用。
-"""
+__all__ = [
+    "ACTION_NAMES",
+    "FACING_NAMES",
+    "TRIGGER_NAMES",
+    "OnnxUnifiedPolicyRunner",
+    "PolicyDecision",
+]

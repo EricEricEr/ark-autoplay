@@ -114,25 +114,31 @@ _PRTS_ICON_ZONE = (370, 650, 460, 670)  # y1,y2,x1,x2
 _PRTS_ICON_MIN = 0.12
 """图标区亮色占比阈值（实测约 0.26）。"""
 
-# settle_lost：整体昏暗 + 暖色调（暖色暗底是判负屏与昼夜战场/亮结算屏的分界）
+# settle_lost：昏暗暖调底（常规关 R-B≈20.5，ap=0 教学关 R-B≈5.5/R-G≈11.1）
 _LOST_SCENE_Y = (200, 900)
 _LOST_SCENE_LUM_MAX = 110.0
-"""场景亮度上限（实测判负屏 66，主页 115+，编队/助战屏 145+）。"""
+"""场景亮度上限（实测常规判负 66、ap=0 判负 61.1，主页 115+，编队屏 145+）。"""
 _LOST_SCENE_WARM_MIN = 8.0
-"""暖色下限 R-B 均值差（实测判负屏 20.5，主页约 -12，夜战帧可负可小正）。"""
+"""常规判负暖色下限 R-B 均值差（实测常规判负屏 20.5，主页约 -12）。"""
+_LOST_AP0_WARM_RB_MIN = 3.0
+_LOST_AP0_WARM_RG_MIN = 4.0
+"""ap=0 教学关判负屏微暖暗底阈值（实测 01-02 失败页 R-B=5.45, R-G=11.10）。"""
 
 # settle_lost：左中大白字块（"任务失败 MISSION FAILED"）
 _LOST_LEFT_ZONE = (430, 640, 160, 700)  # y1,y2,x1,x2
 _LOST_LEFT_WHITE_MIN = 0.06
-"""左区白色占比阈值（实测 0.174；同屏暖色战场帧 ≤0.03）。"""
+"""左区白色占比阈值（常规与 ap=0 判负均约 0.174；同屏暖色战场帧 ≤0.03）。"""
 
-# settle_lost：右侧提示框白字
+# settle_lost：右侧提示白字（常规 3 行约 0.237；ap=0 教学仅 2 行约 0.061）
 _LOST_RIGHT_ZONE = (360, 580, 1100, 1650)  # y1,y2,x1,x2
 _LOST_RIGHT_WHITE_MIN = 0.08
-"""右区白色占比阈值（实测 0.237；红横幅弹窗同区仅 0.025）。"""
+_LOST_AP0_RIGHT_WHITE_MIN = 0.045
+"""右区白色占比阈值（红横幅弹窗同区仅 0.025，正常局内帧 <0.01）。"""
 
-# settle_lost 的排除条件：不能同时命中红横幅特征
+# settle_lost 的排除条件：排除红横幅特征与右上角局内暂停亮白图标
 _LOST_BAND_RED_MAX = 0.40
+_LOST_HUD_PAUSE_ZONE = (50, 108, 1768, 1848)  # 1920x1080 局内右上角 || 暂停钮
+_LOST_HUD_PAUSE_BRIGHT_MAX = 0.10
 
 # sync_updated：底部圆形 ✓ 按钮签名（规格驱动）
 _SYNC_CENTER = (980, 960)  # (cy, cx)
@@ -237,20 +243,40 @@ def detect_blocker(img: Any) -> str | None:
             return BLOCKER_PRTS_LEVEL_LOW
         # 大面积暗红带但缺黄字/图标 → 不明变体，按未知屏处理（不误判其他类）
 
-    # --- settle_lost：暖暗底 + 左右白字块；先排除红横幅屏 ---
+    # --- settle_lost：暖暗底（含 ap=0 微暖暗底）+ 左右白字；排除红横幅与局内 HUD ---
     if band_red < _LOST_BAND_RED_MAX:
-        scene = _zone(a, *_LOST_SCENE_Y, 0, BASELINE[0])
-        scene_lum = float(
-            (scene[..., 0] + scene[..., 1] + scene[..., 2]).mean() / 3.0
+        pause_patch = _zone(a, *_LOST_HUD_PAUSE_ZONE)
+        pause_bright = float(
+            (
+                (pause_patch[..., 0] > 220)
+                & (pause_patch[..., 1] > 220)
+                & (pause_patch[..., 2] > 220)
+            ).mean()
         )
-        warm = float(scene[..., 0].mean() - scene[..., 2].mean())
-        if scene_lum < _LOST_SCENE_LUM_MAX and warm > _LOST_SCENE_WARM_MIN:
-            left_white = float(_zone(white, *_LOST_LEFT_ZONE).mean())
-            right_white = float(_zone(white, *_LOST_RIGHT_ZONE).mean())
-            left_ok = left_white >= _LOST_LEFT_WHITE_MIN
-            right_ok = right_white >= _LOST_RIGHT_WHITE_MIN
-            if left_ok and right_ok:
-                return BLOCKER_SETTLE_LOST
+        if pause_bright < _LOST_HUD_PAUSE_BRIGHT_MAX:
+            scene = _zone(a, *_LOST_SCENE_Y, 0, BASELINE[0])
+            scene_lum = float(
+                (scene[..., 0] + scene[..., 1] + scene[..., 2]).mean() / 3.0
+            )
+            warm_rb = float(scene[..., 0].mean() - scene[..., 2].mean())
+            warm_rg = float(scene[..., 0].mean() - scene[..., 1].mean())
+            if scene_lum < _LOST_SCENE_LUM_MAX:
+                left_white = float(_zone(white, *_LOST_LEFT_ZONE).mean())
+                right_white = float(_zone(white, *_LOST_RIGHT_ZONE).mean())
+                left_ok = left_white >= _LOST_LEFT_WHITE_MIN
+                standard_lost = (
+                    warm_rb > _LOST_SCENE_WARM_MIN
+                    and left_ok
+                    and right_white >= _LOST_RIGHT_WHITE_MIN
+                )
+                ap0_lost = (
+                    warm_rb > _LOST_AP0_WARM_RB_MIN
+                    and warm_rg > _LOST_AP0_WARM_RG_MIN
+                    and left_ok
+                    and right_white >= _LOST_AP0_RIGHT_WHITE_MIN
+                )
+                if standard_lost or ap0_lost:
+                    return BLOCKER_SETTLE_LOST
 
     # --- sync_updated：✓ 圆形按钮签名 + 中央灰底白字框（规格驱动）---
     ring_mask, inner_mask = _sync_masks()
@@ -442,23 +468,85 @@ class BlockerSentry:
 
 
 def resolve_battle_result(
-    *, lost_confirmed: bool, chain_completed: bool, settled: bool
+    *,
+    lost_confirmed: bool = False,
+    chain_completed: bool = False,
+    settled: bool = False,
+    three_star_confirmed: bool = False,
+    leak_detected: bool = False,
+    stars: int | None = None,
+    complete_state: int | None = None,
+    gold_scale: float | None = None,
 ) -> str:
-    """推导 episode 的 ``battle_result`` 字段（"win"/"lost"/"unknown"）。
+    """推导 episode 的 ``battle_result`` 字段（"win" | "lost" | "unknown"）。
 
-    口径（2026-10-20 拍板）：
+    严格 3 星无漏唯一胜利标准（2026-11-27 锁死）：
 
-    - 作战+结算窗口内检出判负屏（``settle_lost`` 消解成功）→ ``"lost"``
-      （窗口从 Copilot 下发起算，避开上局残屏错记，见 replay_controller）；
-    - 否则任务链正常完成 **且** 收尾成功回到可操作态 → ``"win"``
-      （best-effort：当前无胜利屏正向校验，判负屏检测是主要证据）；
-    - 其余（链超时/收尾失败/截图通道故障等）→ ``"unknown"``。
-
-    数据口径提醒（方案 §10）：训练只留通关局 → 下游按
-    ``battle_result == "win"`` 过滤即可，"lost"/"unknown" 一律不进训练集。
+    - 任一失败或漏怪证据成立 → ``"lost"``：
+      * ``lost_confirmed``（检出任务失败屏 ``settle_lost``）；
+      * ``leak_detected``（局内检出防卫点漏怪变红或扣血气泡）；
+      * ``stars in (0, 1, 2)``（结算页为 2 星 / 1 星有漏过关或 0 星）；
+      * 本地服后端回执 ``complete_state != 3`` 或 ``gold_scale != 1.2``（若提供）。
+    - 必须具备 **正向 3 星无漏证据**（``three_star_confirmed=True`` 且无任何漏怪，
+      若提供后端回执须同时满足 ``complete_state == 3`` 与 ``gold_scale == 1.2``）
+      才返回 ``"win"``；仅 ``chain_completed and settled`` 绝不再盲判 ``"win"``！
+    - 其余（无正向 3 星证据也无判负/漏怪证据）→ ``"unknown"``。
     """
-    if lost_confirmed:
+    del chain_completed, settled
+    if lost_confirmed or leak_detected or stars in (0, 1, 2):
         return "lost"
-    if chain_completed and settled:
+    if complete_state is not None and int(complete_state) != 3:
+        return "lost"
+    if gold_scale is not None and abs(float(gold_scale) - 1.2) > 1e-6:
+        return "lost"
+    if three_star_confirmed and (stars is None or stars == 3):
         return "win"
     return "unknown"
+
+
+def resolve_settlement_metadata(
+    *,
+    lost_confirmed: bool = False,
+    three_star_confirmed: bool = False,
+    leak_detected: bool = False,
+    stars: int | None = None,
+    complete_state: int | None = None,
+    gold_scale: float | None = None,
+) -> dict[str, Any]:
+    """统一生成严格无漏口径下的 ``(battle_result, stars, leak_status)`` 元数据。"""
+    result = resolve_battle_result(
+        lost_confirmed=lost_confirmed,
+        three_star_confirmed=three_star_confirmed,
+        leak_detected=leak_detected,
+        stars=stars,
+        complete_state=complete_state,
+        gold_scale=gold_scale,
+    )
+    resolved_stars = stars
+    if lost_confirmed and resolved_stars is None:
+        resolved_stars = 0
+    elif result == "win" and resolved_stars is None:
+        resolved_stars = 3
+    elif complete_state in (2, 3) and resolved_stars is None:
+        resolved_stars = int(complete_state)
+
+    if lost_confirmed or resolved_stars == 0 or complete_state == 1:
+        leak_status = "defeat"
+    elif result == "win":
+        leak_status = "zero_leak"
+    elif (
+        leak_detected
+        or resolved_stars in (1, 2)
+        or (complete_state is not None and int(complete_state) == 2)
+        or (gold_scale is not None and abs(float(gold_scale) - 1.0) <= 1e-6)
+    ):
+        leak_status = "leaked"
+    else:
+        leak_status = "unknown"
+    return {
+        "battle_result": result,
+        "stars": resolved_stars,
+        "leak_status": leak_status,
+        "leak_detected": bool(leak_detected or leak_status == "leaked"),
+        "three_star_confirmed": bool(result == "win"),
+    }

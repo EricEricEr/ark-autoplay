@@ -6,7 +6,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
-import { buildRoster, login, pickRole, resolveLocations, runCollect } from './collect.mjs'
+import { buildRoster, login, pickRole, resolveDeviceId, resolveLocations, runCollect } from './collect.mjs'
 
 const fixture = {
   status: { uid: 'SYNTHETIC_UID', name: '合成博士' },
@@ -127,9 +127,40 @@ test('QR confirmation, token exchange and grant run with mocked endpoints', asyn
     return respond(data)
   }
   const messages = []
-  const cred = await login({ fetchImpl, log: s => messages.push(s) })
+  const warnings = []
+  const cred = await login({
+    fetchImpl,
+    env: { ARK_SKLAND_DEV_FALLBACK: '1' },
+    warn: s => warnings.push(s),
+    log: s => messages.push(s),
+  })
   assert.equal(cred.cred, 'SYN_PRIVATE_CRED')
   assert.ok(!messages.join('\n').includes('SYN_PRIVATE_'))
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /ARK_SKLAND_DEVICE_ID/)
+})
+
+test('device fingerprint guardrail requires ARK_SKLAND_DEVICE_ID unless dev fallback is explicit', async () => {
+  let networkCalled = false
+  const failFetch = async () => { networkCalled = true; throw new Error('Must not reach network') }
+  await assert.rejects(
+    login({ fetchImpl: failFetch, env: {} }),
+    /ARK_SKLAND_DEVICE_ID/,
+  )
+  assert.equal(networkCalled, false)
+
+  const envWarns = []
+  assert.equal(
+    resolveDeviceId({ env: { ARK_SKLAND_DEVICE_ID: 'SYN_ENV_DID_001' }, warn: s => envWarns.push(s) }),
+    'SYN_ENV_DID_001',
+  )
+  assert.equal(envWarns.length, 0)
+
+  const fallbackWarns = []
+  const fallbackId = resolveDeviceId({ env: { ARK_SKLAND_DEV_FALLBACK: '1' }, warn: s => fallbackWarns.push(s) })
+  assert.ok(fallbackId.length >= 32)
+  assert.equal(fallbackWarns.length, 1)
+  assert.match(fallbackWarns[0], /严禁/)
 })
 
 test('invalid/empty response does not overwrite an existing export', async t => {

@@ -44,7 +44,7 @@ def runtime(tmp_path, monkeypatch):
 def test_nested_runtime_templates_are_loaded_and_validated(runtime):
     assert discovery.check_runtime(runtime)["core_sha256"]
     observer = BattleLifecycleObserver(runtime)
-    assert len(observer.templates) == 6
+    assert len(observer.templates) == 8
     assert all(template.shape == (8, 8, 3) for template in observer.templates.values())
 
 
@@ -57,6 +57,8 @@ def test_nested_runtime_templates_are_loaded_and_validated(runtime):
         "EndOfAction.png",
         "SwitchTheme@ToggleSettingsMenu.png",
         "BattleCostFlag.png",
+        "BattleHpFlag.png",
+        "BattleHpFlag2.png",
     ],
 )
 def test_core_hash_alone_cannot_accept_missing_battle_templates(runtime, name):

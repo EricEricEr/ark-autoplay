@@ -44,3 +44,33 @@ def test_classify_fail_stage() -> None:
     assert classify_fail_stage("TaskChainError", ["BattleProcessTask:"]) == "battle"
     assert classify_fail_stage("Timeout", []) == "battle"
     assert classify_fail_stage(None, []) == "battle"
+
+
+def test_replay_verdict_never_blind_labels_win_without_three_star_evidence() -> None:
+    """预设动作发完+回主页绝不盲标 win；必须 3 星零漏才判 win，2 星漏怪判 lost。"""
+    from bridge.blocker_watchdog import resolve_settlement_metadata
+
+    # 旧盲标场景：无判负、无漏怪、但也无 3 星结算截图 -> 必须为 unknown
+    blind = resolve_settlement_metadata(
+        lost_confirmed=False,
+        three_star_confirmed=False,
+        leak_detected=False,
+        stars=None,
+    )
+    assert blind["battle_result"] == "unknown"
+
+    # 2 星有漏过关 -> battle_result 为 lost，stars=2，leak_status=leaked
+    leaked_2s = resolve_settlement_metadata(
+        lost_confirmed=False, three_star_confirmed=False, leak_detected=True, stars=2
+    )
+    assert leaked_2s["battle_result"] == "lost"
+    assert leaked_2s["stars"] == 2
+    assert leaked_2s["leak_status"] == "leaked"
+
+    # 正向确认 3 星无漏 -> win
+    strict_3s = resolve_settlement_metadata(
+        lost_confirmed=False, three_star_confirmed=True, leak_detected=False, stars=3
+    )
+    assert strict_3s["battle_result"] == "win"
+    assert strict_3s["stars"] == 3
+    assert strict_3s["leak_status"] == "zero_leak"

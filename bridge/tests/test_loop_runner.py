@@ -29,6 +29,7 @@ from bridge.loop_runner import (
     MaaSingleStepChannel,
     SingleStepParams,
     TickSample,
+    attach_deployed_location,
     battle_decision_loop,
     load_loop_config,
     make_channel,
@@ -845,3 +846,107 @@ def test_shipping_milestone_config_loads(
     assert cfg.run.channel_mode == "append_per_action"
     assert Path(cfg.ckpt_path or "") == tmp_path / "runs/imitation_v1/track_a_v1.pt"
     assert Path(cfg.infer_cfg_path or "") == root.parent / "core/configs/infer_v1.yaml"
+
+
+# ---------------------------------------------------------------------------
+# 5. SingleStep Skill/Retreat 坐标补齐、幽灵部署回滚、开局 SpeedUp 防抢拍
+# ---------------------------------------------------------------------------
+
+
+def test_attach_deployed_location_injects_coords_and_blocks_undeployed() -> None:
+    """Skill/Retreat 从在场台账注入 [col, row]；不在场拒绝盲发并计入 actions_lost。"""
+    synth = lr_synth(
+        {"costs": 20},
+        ["芬", "阿米娅"],
+        [{"type": "Deploy", "name": "芬", "location": [3, 2], "direction": "Right"}],
+    )
+    skill_aligned = attach_deployed_location({"type": "Skill", "name": "芬"}, synth)
+    assert skill_aligned == {"type": "Skill", "name": "芬", "location": [3, 2]}
+    retreat_aligned = attach_deployed_location({"type": "Retreat", "name": "芬"}, synth)
+    assert retreat_aligned == {"type": "Retreat", "name": "芬", "location": [3, 2]}
+    # 阿米娅尚未部署，盲发 Skill/Retreat 必须返回 None
+    assert attach_deployed_location({"type": "Skill", "name": "阿米娅"}, synth) is None
+
+    # 在主循环中：对不在场干员发 Skill 计入 actions_lost；在场干员自动带 location 下发
+    ch = _FakeChannel()
+    policy = _FakePolicy(
+        [
+            {"type": "Skill", "name": "阿米娅"},  # 不在场 -> 拒绝盲发
+            _DEPLOY,  # 芬 部署在 [3, 2]
+            {"type": "Skill", "name": "芬"},  # 在场 -> 自动补齐 location=[3, 2]
+            {"type": "Retreat", "name": "芬"},  # 在场 -> 自动补齐 location=[3, 2]
+        ]
+    )
+    samples = [
+        TickSample(_state(in_battle=True, costs=20, t_ms=1000)),
+        TickSample(_state(costs=22, t_ms=2000)),
+        TickSample(_state(costs=14, t_ms=3500)),  # 芬部署真实扣费 (22+1.5-10=13.5≈14)
+        TickSample(_state(costs=16, t_ms=5000)),
+    ]
+    stats = _loop(ch, policy, samples, _cfg(freeze_ticks=0))
+    assert stats.actions_lost == 1
+    assert stats.actions_sent == 3
+    assert ch.pushes == [
+        [_DEPLOY],
+        [{"type": "Skill", "name": "芬", "location": [3, 2]}],
+        [{"type": "Retreat", "name": "芬", "location": [3, 2]}],
+    ]
+
+
+def test_pending_deploy_reverts_unspent_ghost_deploy_and_allows_redeploy() -> None:
+    """Deploy 返回 True 但下一帧 DP 未发生合理下降时，撤销幽灵台账并允许重部署。"""
+    ch = _FakeChannel()
+    deploy_fang_1 = {
+        "type": "Deploy",
+        "name": "芬",
+        "location": [3, 2],
+        "direction": "Right",
+    }
+    deploy_fang_2 = {
+        "type": "Deploy",
+        "name": "芬",
+        "location": [3, 2],
+        "direction": "Right",
+    }
+    policy = _FakePolicy([deploy_fang_1, deploy_fang_2, None])
+    samples = [
+        # 拍 1 (t=1.0s, costs=9)：尝试下发 10 费芬，拖拽未落位但 push 返回 True
+        TickSample(_state(in_battle=True, costs=9, t_ms=1000)),
+        # 拍 2 (t=2.5s, costs=11)：自然回费 +1.5，未扣费！必须回滚幽灵部署！
+        TickSample(_state(costs=11, t_ms=2500)),
+        # 拍 3 (t=4.0s, costs=3)：重部署真实扣 10 费 (11+1.5-10≈3)，确认落位！
+        TickSample(_state(costs=3, t_ms=4000)),
+    ]
+    stats = _loop(ch, policy, samples, _cfg(freeze_ticks=0))
+    assert stats.unverified_deploys_reverted == 1
+    assert stats.actions_lost == 1
+    assert stats.actions_sent == 1
+    assert stats.model_actions == [deploy_fang_2]
+    # 拍 2 决策时芬已从幽灵 deployed 回退回 hand，且拍 3 确认保留在 deployed
+    assert [h["name"] for h in policy.states[1]["hand"]] == ["芬", "阿米娅"]
+    assert policy.states[1]["deployed"] == []
+    assert [d["name"] for d in policy.states[2]["deployed"]] == ["芬"]
+
+
+def test_opening_speedup_chains_after_first_deploy_without_stealing_tick() -> None:
+    """开局同拍既有 SpeedUp 又有首名 Deploy 时，按 [Deploy, SpeedUp] 合并下发。"""
+    ch = _FakeChannel()
+    speedup = {"type": "SpeedUp"}
+    policy = _FakePolicy(
+        [speedup, dict(_DEPLOY), {"type": "SpeedUp"}, {"type": "Skill", "name": "芬"}]
+    )
+    samples = [
+        # 开局首拍：先给 SpeedUp，同拍二次决策给 _DEPLOY -> [Deploy, SpeedUp]
+        TickSample(_state(in_battle=True, costs=15, t_ms=1000)),
+        # 第二拍（已在 2X，扣 10 费剩 8 费）：降速 SpeedUp + Skill(自动补齐坐标)
+        TickSample(_state(costs=8, t_ms=2500)),
+    ]
+    stats = _loop(ch, policy, samples, _cfg(freeze_ticks=0))
+    assert stats.actions_sent == 4
+    assert stats.actions_lost == 0
+    assert len(ch.pushes) == 2
+    assert ch.pushes[0] == [_DEPLOY, speedup]
+    assert ch.pushes[1] == [
+        {"type": "SpeedUp"},
+        {"type": "Skill", "name": "芬", "location": [3, 2]},
+    ]

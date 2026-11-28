@@ -57,8 +57,9 @@ import pyarrow.parquet as pq
 import yaml
 
 from .sources import DataConfig, ResolvedSources, out_path
+from .stages_meta import normalize_stage_difficulty
 
-STAGEFEAT_VERSION = "0.1.0"
+STAGEFEAT_VERSION = "0.2.0"
 
 GRID_CHANNELS = 5
 """每格通道：h / build / deployable / is_start / is_end。"""
@@ -226,6 +227,15 @@ def is_variant(stage_id: str) -> bool:
     return "#" in stage_id
 
 
+def is_challenge_stage(stage_id: str) -> bool:
+    """突袭 / 磨难 / 绝境等高难或变体关卡判定（严禁静默回退普通关地形）。"""
+    return (
+        is_variant(stage_id)
+        or stage_id.startswith(("tough_", "hard_"))
+        or "_challenge_mode" in stage_id.lower()
+    )
+
+
 def _encode_grid(
     grid: list[list[dict[str, Any]]],
     vocab: TileVocab,
@@ -271,15 +281,25 @@ def _encode_route(
     vocab: TileVocab,
     stats: StagefeatStats,
     max_points: int,
+    n_rows: int = 0,
 ) -> dict[str, Any]:
     """单条路线 → 几何摘要。
 
-    只把 **move 类** checkpoint 的 ``pos`` 计入路径（wait 类的 pos 是 [0,0] 占位，
-    计入会污染几何）；wait 类的时长单独收集到 ``wait_ms``。
+    - 只把 **move 类** checkpoint 的 ``pos`` 计入路径（wait 类的 pos 是 [0,0] 占位，
+      计入会污染几何）；wait 类的时长单独收集到 ``wait_ms``。
+    - ``stages.jsonl`` 的 ``grid`` 为自顶向下（row=0 在顶部），而 ``routes`` 的 row 源自
+      ``level_*.json`` 自底向上坐标系；当 ``n_rows > 0`` 且非 ``E_NUM`` 占位路线时，
+      做 ``row = n_rows - 1 - row`` Y 轴翻转以对齐 ``grid``。
     """
-    mode_code = vocab.mode_code(route.get("mode"))
+    raw_mode = route.get("mode")
+    mode_code = vocab.mode_code(raw_mode)
     if mode_code == GRID_UNKNOWN:
-        stats.unknown_mode_codes[str(route.get("mode"))] += 1
+        stats.unknown_mode_codes[str(raw_mode)] += 1
+
+    should_flip_y = n_rows > 0 and str(raw_mode) != "E_NUM"
+
+    def _norm_row(r: int) -> int:
+        return (n_rows - 1 - int(r)) if should_flip_y else int(r)
 
     points: list[int] = []
     wait_ms: list[int] = []
@@ -288,7 +308,7 @@ def _encode_route(
         kind = vocab.kind_of_checkpoint(raw_type)
         if kind == "move":
             pos = cp.get("pos") or [0, 0]
-            points.extend([int(pos[0]), int(pos[1])])
+            points.extend([_norm_row(int(pos[0])), int(pos[1])])
         elif kind == "wait":
             wait_ms.append(int(round(float(cp.get("time") or 0.0) * 1000)))
         elif str(raw_type) not in (vocab.checkpoint_kind or {}):
@@ -306,8 +326,8 @@ def _encode_route(
     end = route.get("end") or [0, 0]
     return {
         "mode": mode_code,
-        "start": [int(start[0]), int(start[1])],
-        "end": [int(end[0]), int(end[1])],
+        "start": [_norm_row(int(start[0])), int(start[1])],
+        "end": [_norm_row(int(end[0])), int(end[1])],
         "n_points": n_points,
         "points": points,
         "wait_ms": wait_ms,
@@ -358,6 +378,10 @@ def build_stagefeat(
             grid = s.get("grid") or []
             n_rows = len(grid)
             n_cols = len(grid[0]) if n_rows else 0
+            if is_challenge_stage(sid) and (n_rows <= 0 or n_cols <= 0):
+                raise StagefeatError(
+                    f"突袭/磨难/变体关卡 {sid} 缺少独立地形网格，禁止静默回退普通关"
+                )
             stats.max_grid_rows = max(stats.max_grid_rows, n_rows)
             stats.max_grid_cols = max(stats.max_grid_cols, n_cols)
 
@@ -366,7 +390,7 @@ def build_stagefeat(
                 if r is None:
                     stats.n_null_routes += 1
                     continue
-                routes.append(_encode_route(r, vocab, stats, max_points))
+                routes.append(_encode_route(r, vocab, stats, max_points, n_rows=n_rows))
             stats.n_routes += len(routes)
 
             spawns: list[dict[str, Any]] = []
@@ -394,9 +418,10 @@ def build_stagefeat(
                     "code": str(s.get("code") or ""),
                     "name": str(s.get("name") or ""),
                     "type": str(s.get("type") or ""),
-                    "difficulty": str(s.get("difficulty") or ""),
+                    "difficulty": normalize_stage_difficulty(sid, s.get("difficulty")),
                     "level_id": str(s.get("level_id") or ""),
                     "is_variant": int(is_variant(sid)),
+                    "is_tough": int(sid.startswith("tough_")),
                     "rows": n_rows,
                     "cols": n_cols,
                     "n_routes": len(routes),

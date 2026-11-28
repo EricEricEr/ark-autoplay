@@ -62,11 +62,23 @@ def test_family_grouped_split_is_green() -> None:
 
 
 def test_family_split_covers_tough_joining() -> None:
-    """tough_00-01 与 main_00-01 同族：同族关必须落在同一侧（家族语义正确性）。"""
+    """tough_00-01 与 main_00-01 同族、sub_04-* 与 main_04 同族：同族关必须落在同一侧。"""
     episodes = _synth_episodes()
     train, _ = split_by_family(episodes, "main_00")
     assert_family_members = {e["stage_id"] for e in train if e["family"] == "main_00"}
     assert assert_family_members == set()
+
+    main14_eps = [
+        {"episode_id": f"syn_{i}", "stage_id": sid, "family": family_of(sid)}
+        for i, sid in enumerate(
+            ("main_01-01", "main_04-01", "sub_04-1-1", "sub_04-4-1", "tough_04-02#f#", "main_02-01")
+        )
+    ]
+    tr = [e for e in main14_eps if e["family"] not in {"main_01", "main_04"}]
+    te = [e for e in main14_eps if e["family"] in {"main_01", "main_04"}]
+    assert_leak_free(tr, te)
+    assert {e["stage_id"] for e in tr} == {"main_02-01"}
+    assert {"sub_04-1-1", "sub_04-4-1", "tough_04-02#f#"}.issubset({e["stage_id"] for e in te})
 
 
 def test_leak_checker_catches_dirty_split() -> None:

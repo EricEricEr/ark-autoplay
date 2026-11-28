@@ -12,11 +12,41 @@
 # 把 unknown_name 长尾（当前约 2.6k 个低频名）中的真装置批量吸收进来；
 # categories 维持人工维护的小词表，不做自动扩充。
 
-vocab_version: "0.1.0"
+vocab_version: "0.2.0"
 
 # 别名：作业里的写法 → 官方干员名（解析时先按别名改写，再走干员名解析）
 aliases:
   麒麟X夜刀: 麒麟R夜刀 # 官方名为 麒麟R夜刀（char_1029_yato2），社区常写作 X
+  异刀: 麒麟R夜刀
+  塞雷亚: 塞雷娅
+  安塞尔: 安赛尔
+  异德: 缄默德克萨斯
+  水陈: 假日威龙陈
+  耀光: 耀骑士临光
+  百嘉: 百炼嘉维尔
+  小绵羊: 艾雅法拉
+  小羊: 艾雅法拉
+  小火龙: 伊芙利特
+  银老板: 银灰
+  能天: 能天使
+  阿能: 能天使
+  鸡精: 极境
+  桃子: 桃金娘
+  山哥: 山
+  泥岩: 泥岩
+  42: 史尔特尔
+  四十二: 史尔特尔
+  叔叔: 玛恩纳
+  老鲤: 鲤
+  老玛: 玛恩纳
+  红蒂: 浊心斯卡蒂
+  令姐: 令
+  艾拉: Ela
+  EW: 维什戴尔
+  ew: 维什戴尔
+  雪王: 圣聆初雪
+  logos: 逻各斯
+  Log: 逻各斯
 
 # 关卡装置 / 召唤物 token（带子类型的正名；原始名在 episode 中始终保留）
 devices:
@@ -95,6 +125,21 @@ devices:
   - 枯朽祭坛
   - 轰隆隆先生
   - 斩
+  - 触手
+  - 书刀
+  - 印字
+  - 中继器
+  - 医疗探机
+  - 纯净结晶
+  - 河流
+  - 废墟
+  - 田地
+  - 先遣侦测器
+  - 血裔胞体
+  - 结构性原理
+  - 御龙：影丝蛛
+  - 陷阱
+  - 召唤物
   # 画中画字类装置（邪魔事件机制）
   - 兵字
   - 山字
@@ -107,16 +152,16 @@ devices:
 # position_hint 额外给出高台 / 地面约束（MELEE=地面，RANGED=高台），可缺省。
 categories:
   # —— 重装 ——
-  - {id: tank_any, terms: [盾, 坦克, 重装, 硬盾, 铁盾, 防御盾, 肉盾, 挡3盾, 挡三盾, 任意盾], profession: TANK, sub_hint: any}
+  - {id: tank_any, terms: [盾, 坦克, 重装, 重裝, 硬盾, 铁盾, 防御盾, 肉盾, 挡3盾, 挡三盾, 任意盾, T, t, 铁t, 铁T, 沙包, 防盾, 小盾, 大盾, 高强盾, 物抗盾, 法抗重装, 法抗盾, 抗伤盾, 盾位], profession: TANK, sub_hint: any}
   - {id: tank_protector, terms: [铁卫, 重装-铁卫], profession: TANK, sub_hint: protector}
   - {id: tank_guardian, terms: [奶盾, 守护者, 大奶盾, 重装-守护者, 盾奶], profession: TANK, sub_hint: guardian}
   - {id: tank_unyield, terms: [不屈者, 重装-不屈者], profession: TANK, sub_hint: unyield}
-  - {id: tank_fortress, terms: [要塞], profession: TANK, sub_hint: fortress}
+  - {id: tank_fortress, terms: [要塞, 重装-要塞], profession: TANK, sub_hint: fortress}
   - {id: tank_duelist, terms: [决战者], profession: TANK, sub_hint: duelist}
   - {id: tank_shotprotector, terms: [哨戒铁卫, 枪盾], profession: TANK, sub_hint: shotprotector}
   # —— 医疗 ——
-  - {id: medic_any, terms: [奶, 奶妈, 医疗, 治疗, 医疗师, 任意奶], profession: MEDIC, sub_hint: any}
-  - {id: medic_physician, terms: [单奶, 医师, 医疗-医师, 任意单奶], profession: MEDIC, sub_hint: physician}
+  - {id: medic_any, terms: [奶, 奶妈, 医疗, 治疗, 医疗师, 任意奶, 医疗干员, 补奶, 给一口奶, 急救, 奶位, 治疗干员, 辅助奶], profession: MEDIC, sub_hint: any}
+  - {id: medic_physician, terms: [单奶, 医师, 医疗-医师, 任意单奶, 单体奶], profession: MEDIC, sub_hint: physician}
   - {id: medic_ringhealer, terms: [群奶, 群愈师, 医疗-群愈师], profession: MEDIC, sub_hint: ringhealer}
   - {id: medic_wandermedic, terms: [行医, 元素奶, 医疗-行医, 元素], profession: MEDIC, sub_hint: wandermedic}
   - {id: medic_healer, terms: [疗养师, 医疗-疗养师, 广域奶, 抵抗奶, 大范围奶], profession: MEDIC, sub_hint: healer}
@@ -124,42 +169,42 @@ categories:
   # —— 先锋 ——
   - {id: pioneer_any, terms: [先锋, 拦人先锋, 回费, 回费先锋], profession: PIONEER, sub_hint: any}
   - {id: pioneer_pioneer, terms: [尖兵, 先锋-尖兵, 挡二先锋, 挡2先锋], profession: PIONEER, sub_hint: pioneer}
-  - {id: pioneer_bearer, terms: [执旗手, 投锋, 投降先锋, 先锋-执旗手], profession: PIONEER, sub_hint: bearer}
-  - {id: pioneer_charger, terms: [冲锋手, 先锋-冲锋手, 撤退回费先锋], profession: PIONEER, sub_hint: charger}
+  - {id: pioneer_bearer, terms: [执旗手, 投锋, 投降先锋, 先锋-执旗手, 法国先锋, 回费投锋, 旗手], profession: PIONEER, sub_hint: bearer}
+  - {id: pioneer_charger, terms: [冲锋手, 先锋-冲锋手, 撤退回费先锋, 挡一先锋, 挡1先锋, 杀回先锋], profession: PIONEER, sub_hint: charger}
   - {id: pioneer_tactician, terms: [战术家, 高台先锋], profession: PIONEER, sub_hint: tactician}
   # —— 狙击 ——
-  - {id: sniper_any, terms: [狙击, 狙, 射手], profession: SNIPER, sub_hint: any, position_hint: RANGED}
-  - {id: sniper_fastshot, terms: [速狙, 速射手, 狙击-速射手, 速射], profession: SNIPER, sub_hint: fastshot, position_hint: RANGED}
+  - {id: sniper_any, terms: [狙击, 狙, 射手, 任意狙击, 补漏狙击, 狙位], profession: SNIPER, sub_hint: any, position_hint: RANGED}
+  - {id: sniper_fastshot, terms: [速狙, 速射手, 狙击-速射手, 速射, 快狙, 对空单体狙, 对空狙, 防空狙, 打蚊子], profession: SNIPER, sub_hint: fastshot, position_hint: RANGED}
   - {id: sniper_aoesniper, terms: [群狙, 炮手], profession: SNIPER, sub_hint: aoesniper, position_hint: RANGED}
   - {id: sniper_longrange, terms: [神射手, 远狙], profession: SNIPER, sub_hint: longrange, position_hint: RANGED}
   - {id: sniper_closerange, terms: [重射手, 近狙], profession: SNIPER, sub_hint: closerange, position_hint: RANGED}
-  - {id: sniper_siegesniper, terms: [攻城手], profession: SNIPER, sub_hint: siegesniper, position_hint: RANGED}
+  - {id: sniper_siegesniper, terms: [攻城手, 狙击-攻城手], profession: SNIPER, sub_hint: siegesniper, position_hint: RANGED}
   - {id: sniper_bombarder, terms: [投掷手], profession: SNIPER, sub_hint: bombarder, position_hint: RANGED}
   # —— 术师 ——
-  - {id: caster_any, terms: [术士, 术师, 法师, 法], profession: CASTER, sub_hint: any, position_hint: RANGED}
-  - {id: caster_corecaster, terms: [单法, 中坚术师, 中坚术士, 术师-中坚术师], profession: CASTER, sub_hint: corecaster, position_hint: RANGED}
-  - {id: caster_splashcaster, terms: [群法, 扩散术师], profession: CASTER, sub_hint: splashcaster, position_hint: RANGED}
+  - {id: caster_any, terms: [术士, 术师, 法师, 法, 法伤, 法术输出, 法系输出], profession: CASTER, sub_hint: any, position_hint: RANGED}
+  - {id: caster_corecaster, terms: [单法, 中坚术师, 中坚术士, 术师-中坚术师, 中铁术士], profession: CASTER, sub_hint: corecaster, position_hint: RANGED}
+  - {id: caster_splashcaster, terms: [群法, 扩散术师, 扩散术士], profession: CASTER, sub_hint: splashcaster, position_hint: RANGED}
   - {id: caster_chain, terms: [链术师], profession: CASTER, sub_hint: chain, position_hint: RANGED}
   - {id: caster_blastcaster, terms: [轰击术师, 术师-轰击术师], profession: CASTER, sub_hint: blastcaster, position_hint: RANGED}
-  - {id: caster_funnel, terms: [驭械术师, 术师-驭械术师], profession: CASTER, sub_hint: funnel, position_hint: RANGED}
+  - {id: caster_funnel, terms: [驭械术师, 术师-驭械术师, 御械], profession: CASTER, sub_hint: funnel, position_hint: RANGED}
   - {id: caster_phalanx, terms: [阵法术师], profession: CASTER, sub_hint: phalanx, position_hint: RANGED}
   - {id: caster_mystic, terms: [秘术师], profession: CASTER, sub_hint: mystic, position_hint: RANGED}
   # —— 近卫 ——
-  - {id: warrior_any, terms: [近卫, 打人近卫], profession: WARRIOR, sub_hint: any, position_hint: MELEE}
+  - {id: warrior_any, terms: [近卫, 打人近卫, 地面输出, 高伤害近卫, 守门近卫, 任意近卫防漏怪], profession: WARRIOR, sub_hint: any, position_hint: MELEE}
   - {id: warrior_lord, terms: [领主, 远卫, 近卫-领主], profession: WARRIOR, sub_hint: lord, position_hint: MELEE}
   - {id: warrior_centurion, terms: [强攻手, 群卫, 近卫-强攻手], profession: WARRIOR, sub_hint: centurion, position_hint: MELEE}
   - {id: warrior_fighter, terms: [斗士, 近卫-斗士], profession: WARRIOR, sub_hint: fighter, position_hint: MELEE}
   - {id: warrior_sword, terms: [剑豪], profession: WARRIOR, sub_hint: sword, position_hint: MELEE}
   - {id: warrior_fearless, terms: [无畏者, 剑圣], profession: WARRIOR, sub_hint: fearless, position_hint: MELEE}
-  - {id: warrior_musha, terms: [武者, 绝食], profession: WARRIOR, sub_hint: musha, position_hint: MELEE}
+  - {id: warrior_musha, terms: [武者, 绝食, 自回], profession: WARRIOR, sub_hint: musha, position_hint: MELEE}
   - {id: warrior_reaper, terms: [收割者], profession: WARRIOR, sub_hint: reaper, position_hint: MELEE}
   - {id: warrior_librator, terms: [解放者, 近卫-解放者], profession: WARRIOR, sub_hint: librator, position_hint: MELEE}
   - {id: warrior_crusher, terms: [重剑手], profession: WARRIOR, sub_hint: crusher, position_hint: MELEE}
-  - {id: warrior_artsfghter, terms: [术战者], profession: WARRIOR, sub_hint: artsfghter, position_hint: MELEE}
+  - {id: warrior_artsfghter, terms: [术战者, 法卫, 术战], profession: WARRIOR, sub_hint: artsfghter, position_hint: MELEE}
   - {id: warrior_instructor, terms: [教官], profession: WARRIOR, sub_hint: instructor, position_hint: MELEE}
   # —— 辅助 ——
   - {id: support_any, terms: [辅助, 辅助-常态], profession: SUPPORT, sub_hint: any, position_hint: RANGED}
-  - {id: support_slower, terms: [凝滞师, 减速辅助, 减速], profession: SUPPORT, sub_hint: slower, position_hint: RANGED}
+  - {id: support_slower, terms: [凝滞师, 减速辅助, 减速, 辅助-凝滞师], profession: SUPPORT, sub_hint: slower, position_hint: RANGED}
   - {id: support_ritualist, terms: [巫役, 辅助-巫役], profession: SUPPORT, sub_hint: ritualist, position_hint: RANGED}
   - {id: support_summoner, terms: [召唤师], profession: SUPPORT, sub_hint: summoner, position_hint: RANGED}
   - {id: support_bard, terms: [吟游者], profession: SUPPORT, sub_hint: bard, position_hint: RANGED}
@@ -169,14 +214,14 @@ categories:
   - {id: special_any, terms: [特种], profession: SPECIAL, sub_hint: any}
   - {id: special_executor, terms: [快活, 快速复活, 处决者, 特种-处决者, 突袭快活, 插拔干员], profession: SPECIAL, sub_hint: executor}
   - {id: special_pusher, terms: [推击手, 推, 推击, 推人特种], profession: SPECIAL, sub_hint: pusher, position_hint: MELEE}
-  - {id: special_hookmaster, terms: [钩索师, 钩子, 拉], profession: SPECIAL, sub_hint: hookmaster, position_hint: MELEE}
+  - {id: special_hookmaster, terms: [钩索师, 钩子, 拉, 特种-钩索师, 拉人特种, 拉人], profession: SPECIAL, sub_hint: hookmaster, position_hint: MELEE}
   - {id: special_stalker, terms: [地刺, 伏击客, 特种-伏击客], profession: SPECIAL, sub_hint: stalker, position_hint: MELEE}
   - {id: special_dollkeeper, terms: [傀儡师], profession: SPECIAL, sub_hint: dollkeeper, position_hint: MELEE}
   - {id: special_traper, terms: [陷阱师], profession: SPECIAL, sub_hint: traper, position_hint: RANGED}
   - {id: special_merchant, terms: [行商], profession: SPECIAL, sub_hint: merchant, position_hint: MELEE}
   # —— 跨职业功能性描述（profession 为 null）——
-  - {id: generic_dps, terms: [输出, 补输出, 补伤害], profession: null, sub_hint: dps}
-  - {id: generic_utility, terms: [工具人], profession: null, sub_hint: utility}
+  - {id: generic_dps, terms: [输出, 补输出, 补伤害, 群攻, 输出位], profession: null, sub_hint: dps}
+  - {id: generic_utility, terms: [工具人, 挡二工具人, 挡一下], profession: null, sub_hint: utility}
   - {id: generic_robot, terms: [小车], profession: null, sub_hint: robot}
-  - {id: pos_melee, terms: [地面, 阻挡, 守门], profession: null, sub_hint: any, position_hint: MELEE}
-  - {id: pos_ranged, terms: [高台, 高台核, 高台输出], profession: null, sub_hint: any, position_hint: RANGED}
+  - {id: pos_melee, terms: [地面, 阻挡, 守门, 近战, 地面干员, 挡路], profession: null, sub_hint: any, position_hint: MELEE}
+  - {id: pos_ranged, terms: [高台, 高台核, 高台输出, 远程, 手长高台, 高台输出位], profession: null, sub_hint: any, position_hint: RANGED}

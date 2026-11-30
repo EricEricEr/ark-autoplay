@@ -1,0 +1,698 @@
+"""PurePythonActionChannel 离线单测（零 MAA 依赖、高台校准与朝向菱形定位）。"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+from ark_core.perception import BattleCameraModel, TilePosLevel, TilePosProjector
+from client.input import ArknightsTouchController, CoordinateMapper
+
+from bridge.loop_runner import HEARTBEAT_ACTION, make_channel
+from bridge.pure_action_channel import PurePythonActionChannel, parse_resolution_value
+
+
+class _SpyTouchBackend:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, tuple[int, ...]]] = []
+
+    @property
+    def name(self) -> str:
+        return "spy_touch"
+
+    def is_available(self) -> bool:
+        return True
+
+    def touch_down(self, contact: int, x: int, y: int) -> None:
+        self.events.append(("down", (contact, x, y)))
+
+    def touch_move(self, contact: int, x: int, y: int) -> None:
+        self.events.append(("move", (contact, x, y)))
+
+    def touch_up(self, contact: int) -> None:
+        self.events.append(("up", (contact,)))
+
+    def tap(self, x: int, y: int, *, hold_ms: int = 40) -> None:
+        del hold_ms
+        self.events.append(("tap", (x, y)))
+
+    def swipe(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        *,
+        duration_ms: int = 240,
+        steps: int = 12,
+        hold_end_ms: int = 30,
+    ) -> None:
+        del duration_ms, steps, hold_end_ms
+        self.events.append(("swipe", (x1, y1, x2, y2)))
+
+    def key_press(self, android_keycode: int) -> None:
+        self.events.append(("key", (android_keycode,)))
+
+
+def _make_projector_1_12() -> TilePosProjector:
+    tiles = [
+        [
+            {"heightType": 0, "buildableType": 1, "tileKey": "tile_road"}
+            for _ in range(11)
+        ]
+        for _ in range(8)
+    ]
+    tiles[5][7] = {"heightType": 1, "buildableType": 2, "tileKey": "tile_wall"}
+    lvl = TilePosLevel.from_dict(
+        {
+            "stageId": "main_01-12",
+            "code": "1-12",
+            "levelId": "obt/main/level_main_01-12",
+            "name": "1-12",
+            "height": 8,
+            "width": 11,
+            "view": [
+                [0.0, -5.6, -8.92],
+                [0.7989417447890186, -6.1, -9.784485156868895],
+            ],
+            "tiles": tiles,
+        }
+    )
+    return TilePosProjector(lvl)
+
+
+def _make_shifted_wheel_frame(cx: int, cy: int) -> np.ndarray:
+    frame = np.full((1080, 1920, 3), 38, dtype=np.uint8)
+    yy, xx = np.mgrid[cy - 55 : cy + 55, cx - 55 : cx + 55]
+    ring = ((xx - cx) ** 2 + (yy - cy) ** 2) <= 45**2
+    frame[cy - 55 : cy + 55, cx - 55 : cx + 55][ring] = (20, 20, 25)
+    for ax, ay in ((cx, cy - 108), (cx, cy + 108), (cx - 108, cy), (cx + 108, cy)):
+        frame[ay - 16 : ay + 16, ax - 16 : ax + 16] = (245, 245, 245)
+    return frame
+
+
+def test_pure_channel_deploy_with_camera_shift_and_highland_and_fail_rollback() -> None:
+    # 1. 官方客户端包名必须被严格拒绝
+    with pytest.raises(ValueError, match="com.hypergryph.arknights"):
+        PurePythonActionChannel("0-1", package_name="com.hypergryph.arknights")
+
+    proj = _make_projector_1_12()
+    spy = _SpyTouchBackend()
+    mapper = CoordinateMapper(1280, 720, 1920, 1080)
+    ctrl = ArknightsTouchController(spy, mapper=mapper, sleep_fn=lambda _s: None)
+
+    exp_x, exp_y = proj.scale_to_resolution(1920, 1080).tile_to_pixel(
+        5, 7, side=True, calibrate_highland_drop=True
+    )
+    shifted_cx = int(round(exp_x + 210))
+    shifted_cy = int(round(exp_y))
+    good_frame = _make_shifted_wheel_frame(shifted_cx, shifted_cy)
+    dark_frame = np.full((1080, 1920, 3), 25, dtype=np.uint8)
+    frames = [good_frame, dark_frame]
+    cap_idx = {"i": 0}
+
+    def _capture() -> np.ndarray:
+        idx = min(cap_idx["i"], len(frames) - 1)
+        cap_idx["i"] += 1
+        return frames[idx]
+
+    ch = make_channel(
+        "pure_touch",
+        None,  # type: ignore[arg-type]
+        "1-12",
+        15.0,
+        10.0,
+        controller=ctrl,
+        projector=proj,
+        screencap_fn=_capture,
+        device_width=1920,
+        device_height=1080,
+    )
+    assert isinstance(ch, PurePythonActionChannel)
+    assert ch.open_stage() == 1
+    assert ch.push_actions([dict(HEARTBEAT_ACTION)]) is True
+
+    ch.update_context(
+        {
+            "hand": [
+                {"name": "克洛丝", "index": 0, "available": True},
+                {"name": "芬", "index": 1, "available": True},
+            ],
+            "deployed": [],
+            "in_speedup": False,
+        }
+    )
+
+    # 2. 面板平移后按视觉真中心发起二段滑动
+    ok = ch.push_actions(
+        [{"type": "Deploy", "name": "克洛丝", "location": [7, 5], "direction": "Left"}]
+    )
+    assert ok is True
+    assert [e[0] for e in spy.events] == ["tap", "swipe", "swipe", "tap"]
+    _, _, s1_end_x, s1_end_y = spy.events[1][1]
+    assert abs(s1_end_x - exp_x) < 2.0
+    assert abs(s1_end_y - exp_y) < 2.0
+    s2_start_x, s2_start_y, _, _ = spy.events[2][1]
+    assert abs(s2_start_x - shifted_cx) < 12
+    assert abs(s2_start_y - shifted_cy) < 12
+
+    # 3. 未检出朝向菱形时安全取消部署并返回 False（不写入台账）
+    spy.events.clear()
+    fail_ok = ch.push_actions(
+        [{"type": "Deploy", "name": "芬", "location": [7, 5], "direction": "Right"}]
+    )
+    assert fail_ok is False
+    # 暂停 -> 一段拖拽 -> cancel_deploy -> 恢复暂停（无二段朝向滑动）
+    assert [e[0] for e in spy.events] == ["tap", "swipe", "tap", "tap"]
+    cancel_dev = mapper.to_device(*ctrl.layout.cancel_point)
+    assert spy.events[2][1] == cancel_dev
+
+    # 4. 其他纯 Python 战术动作（含 Skill / Retreat 二段固定投影按钮精确命中）
+    spy.events.clear()
+    assert (
+        ch.push_actions([{"type": "Skill", "name": "克洛丝", "location": [7, 5]}])
+        is True
+    )
+    assert ch.push_actions([{"type": "SpeedUp"}]) is True
+    assert (
+        ch.push_actions([{"type": "Retreat", "name": "克洛丝", "location": [7, 5]}])
+        is True
+    )
+    assert len(spy.events) == 5
+    proj_1080 = proj.scale_to_resolution(1920, 1080)
+    exp_skill_xy = proj_1080.skill_button_pixel()
+    exp_retreat_xy = proj_1080.retreat_button_pixel()
+    assert abs(spy.events[1][1][0] - exp_skill_xy[0]) < 2.0
+    assert abs(spy.events[1][1][1] - exp_skill_xy[1]) < 2.0
+    assert abs(spy.events[4][1][0] - exp_retreat_xy[0]) < 2.0
+    assert abs(spy.events[4][1][1] - exp_retreat_xy[1]) < 2.0
+
+    # 5. 全程零 asst/MAA 导入
+    assert "asst" not in sys.modules
+    assert "MaaCore" not in sys.modules
+
+
+def test_pure_channel_package_suffix_block_and_cfg_fallback_and_adaptive_res(
+    tmp_path: Path,
+) -> None:
+    """验证组件后缀包名拦截、driver._cfg 自动回退与首次抓帧自适应分辨率。"""
+    # 1. 带 Activity 组件后缀、冒号进程后缀与子包名的官方包必须拦截；非官方包放行
+    for bad_pkg in (
+        "com.hypergryph.arknights/com.u8.sdk.U8UnityContext",
+        " COM.HYPERGRYPH.ARKNIGHTS/MainActivity ",
+        "com.hypergryph.arknights.sub",
+        "com.hypergryph.arknights:remote",
+        "com.hypergryph.arknights:remote/MainActivity",
+    ):
+        with pytest.raises(ValueError, match="com.hypergryph.arknights"):
+            PurePythonActionChannel("1-12", package_name=bad_pkg)
+    PurePythonActionChannel("1-12", package_name="com.hypergryph.arknights_local")
+    PurePythonActionChannel(
+        "1-12", package_name="com.hypergryph.arknights_local:remote"
+    )
+
+    # 2. 从 driver._cfg (maa_dir) 自动解析 TilePosProjector 与设备分辨率
+    maa_dir = tmp_path / "maa_res"
+    tile_dir = maa_dir / "resource" / "Arknights-Tile-Pos"
+    tile_dir.mkdir(parents=True)
+    lvl_dict = {
+        "stageId": "main_01-12",
+        "code": "1-12",
+        "levelId": "obt/main/level_main_01-12",
+        "name": "1-12",
+        "height": 8,
+        "width": 11,
+        "view": [
+            [0.0, -5.6, -8.92],
+            [0.7989417447890186, -6.1, -9.784485156868895],
+        ],
+        "tiles": [
+            [
+                {"heightType": 0, "buildableType": 1, "tileKey": "tile_road"}
+                for _ in range(11)
+            ]
+            for _ in range(8)
+        ],
+    }
+    (tile_dir / "main_01-12-obt-main-level_main_01-12.json").write_text(
+        json.dumps(lvl_dict), encoding="utf-8"
+    )
+
+    class _FakeCfgDriver:
+        def __init__(self, cfg: dict) -> None:
+            self._cfg = cfg
+            self.ops: list[tuple[str, tuple[int, ...]]] = []
+
+        def tap(self, x: int, y: int) -> None:
+            self.ops.append(("tap", (x, y)))
+
+        def swipe(
+            self, x1: int, y1: int, x2: int, y2: int, *, duration_ms: int = 240
+        ) -> None:
+            del duration_ms
+            self.ops.append(("swipe", (x1, y1, x2, y2)))
+
+    drv = _FakeCfgDriver(
+        {
+            "maa_dir": str(maa_dir),
+            "package_name": "com.example.local",
+            "device_width": 1920,
+            "device_height": 1080,
+        }
+    )
+    ch = make_channel("pure_touch", drv, "1-12", 10.0, 10.0)  # type: ignore[arg-type]
+    assert isinstance(ch, PurePythonActionChannel)
+    proj = ch._ensure_projector()
+    assert isinstance(proj, TilePosProjector)
+    assert proj.level.stage_id == "main_01-12"
+
+    # Skill / Retreat 在 1-12 1080p 精准命中侧视固定投影按钮
+    assert (
+        ch.push_actions([{"type": "Skill", "name": "Narantuya", "location": [2, 5]}])
+        is True
+    )
+    assert (
+        ch.push_actions([{"type": "Retreat", "name": "Narantuya", "location": [2, 5]}])
+        is True
+    )
+    proj_1080 = proj.scale_to_resolution(1920, 1080)
+    exp_skill = proj_1080.skill_button_pixel()
+    exp_retreat = proj_1080.retreat_button_pixel()
+    assert abs(drv.ops[1][1][0] - exp_skill[0]) < 2.0
+    assert abs(drv.ops[1][1][1] - exp_skill[1]) < 2.0
+    assert abs(drv.ops[3][1][0] - exp_retreat[0]) < 2.0
+    assert abs(drv.ops[3][1][1] - exp_retreat[1]) < 2.0
+
+    # 3. 未传分辨率时，首次抓帧自动自适应为 1280x720（而非死锁 1920x1080）
+    drv_720 = _FakeCfgDriver({"maa_dir": str(maa_dir)})
+    proj_720 = _make_projector_1_12().scale_to_resolution(1280, 720)
+    exp_720_x, exp_720_y = proj_720.tile_to_pixel(
+        5, 7, side=True, calibrate_highland_drop=True
+    )
+    wheel_720 = np.full((720, 1280, 3), 38, dtype=np.uint8)
+    cx, cy = int(round(exp_720_x)), int(round(exp_720_y))
+    yy, xx = np.mgrid[cy - 40 : cy + 40, cx - 40 : cx + 40]
+    wheel_720[cy - 40 : cy + 40, cx - 40 : cx + 40][
+        ((xx - cx) ** 2 + (yy - cy) ** 2) <= 32**2
+    ] = (20, 20, 25)
+    for ax, ay in ((cx, cy - 72), (cx, cy + 72), (cx - 72, cy), (cx + 72, cy)):
+        wheel_720[ay - 12 : ay + 12, ax - 12 : ax + 12] = (245, 245, 245)
+
+    ch_720 = PurePythonActionChannel(
+        "1-12",
+        driver=drv_720,
+        screencap_fn=lambda: wheel_720,
+        use_pause_for_deploy=False,
+    )
+    ch_720.update_context({"hand": [{"name": "克洛丝", "index": 0}], "deployed": []})
+    assert (
+        ch_720.push_actions(
+            [
+                {
+                    "type": "Deploy",
+                    "name": "克洛丝",
+                    "location": [7, 5],
+                    "direction": "Left",
+                }
+            ]
+        )
+        is True
+    )
+    assert ch_720._device_width == 1280 and ch_720._device_height == 720
+    # 抓帧后二段朝向滑动与后续 Skill 均在 1280x720 坐标内（未按 1.5x 放大）
+    _, _, dir_end_x, dir_end_y = drv_720.ops[1][1]
+    assert 0 <= dir_end_x < 1280 and 0 <= dir_end_y < 720
+    drv_720.ops.clear()
+    assert ch_720.push_actions([{"type": "Skill", "name": "克洛丝"}]) is True
+    exp_720_skill = proj_720.skill_button_pixel()
+    assert abs(drv_720.ops[1][1][0] - exp_720_skill[0]) < 2.0
+    assert abs(drv_720.ops[1][1][1] - exp_720_skill[1]) < 2.0
+
+    # 4. 仅有 BattleCameraModel（无 skill_button_pixel）时安全回退旧偏移点击
+    spy_cam = _SpyTouchBackend()
+    ctrl_cam = ArknightsTouchController(
+        spy_cam, mapper=CoordinateMapper(1280, 720, 1280, 720), sleep_fn=lambda _s: None
+    )
+    cam = BattleCameraModel.default_720p(rows=8, cols=11)
+    ch_cam = PurePythonActionChannel(
+        "1-12",
+        controller=ctrl_cam,
+        projector=cam,
+        device_width=1280,
+        device_height=720,
+    )
+    assert (
+        ch_cam.push_actions([{"type": "Skill", "name": "X", "location": [2, 5]}])
+        is True
+    )
+    tx, ty = cam.tile_to_pixel(5, 2)
+    assert spy_cam.events[1] == (
+        "tap",
+        (
+            int(round(tx + ctrl_cam.layout.skill_offset_xy[0])),
+            int(round(ty + ctrl_cam.layout.skill_offset_xy[1])),
+        ),
+    )
+
+
+def test_pure_channel_resolution_cfg_and_720p_first_tick_no_split() -> None:
+    """验证标准 resolution 配置解析、720p 首拍不分裂与 SpeedUp/Skill 自适应。"""
+    # 1. 标准 YAML resolution 字段（dict / 字符串 / 序列）与非法值校验
+    for res_val in (
+        {"width": 1280, "height": 720},
+        "1280x720",
+        "1280×720",
+        "1280*720",
+        [1280, 720],
+        (1280, 720),
+    ):
+        drv_cfg = type("D", (), {"_cfg": {"resolution": res_val}})()
+        ch_cfg = make_channel("pure_touch", drv_cfg, "1-12", 10.0, 10.0)  # type: ignore[arg-type]
+        assert isinstance(ch_cfg, PurePythonActionChannel)
+        assert (ch_cfg._device_width, ch_cfg._device_height) == (1280, 720)
+        assert ch_cfg._resolution_explicit is True
+
+    for bad_res in (
+        {"width": True, "height": 720},
+        {"width": 0, "height": 720},
+        "1280xabc",
+        "-1280x720",
+        [1280],
+        [True, 720],
+    ):
+        drv_bad = type("D", (), {"_cfg": {"resolution": bad_res}})()
+        ch_bad = make_channel("pure_touch", drv_bad, "1-12", 10.0, 10.0)  # type: ignore[arg-type]
+        assert isinstance(ch_bad, PurePythonActionChannel)
+        assert ch_bad._resolution_explicit is False
+        assert (ch_bad._device_width, ch_bad._device_height) == (1920, 1080)
+
+    # 2. adapt_resolution_from_frame 幂等性
+    f720_plain = np.zeros((720, 1280, 3), dtype=np.uint8)
+    f1080_plain = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    ch_idem = PurePythonActionChannel("1-12")
+    assert ch_idem.adapt_resolution_from_frame(f720_plain) is True
+    assert (ch_idem._device_width, ch_idem._device_height) == (1280, 720)
+    assert ch_idem._resolution_adapted is True
+    assert ch_idem._resolution_explicit is False
+    assert ch_idem.adapt_resolution_from_frame(f1080_plain) is False
+    assert (ch_idem._device_width, ch_idem._device_height) == (1280, 720)
+
+    # 3. 无显式分辨率的 720p 设备首拍 Deploy（含暂停）全 4 步统一 1280x720 对称不分裂
+    class _Drv720:
+        def __init__(self, frame: np.ndarray) -> None:
+            self._cfg: dict[str, object] = {}
+            self._frame = frame
+            self.ops: list[tuple[str, tuple[int, ...]]] = []
+            self.cap_calls = 0
+
+        def tap(self, x: int, y: int) -> None:
+            self.ops.append(("tap", (x, y)))
+
+        def swipe(
+            self, x1: int, y1: int, x2: int, y2: int, *, duration_ms: int = 240
+        ) -> None:
+            del duration_ms
+            self.ops.append(("swipe", (x1, y1, x2, y2)))
+
+        def screencap(self) -> np.ndarray:
+            self.cap_calls += 1
+            return self._frame
+
+    proj = _make_projector_1_12()
+    proj_720 = proj.scale_to_resolution(1280, 720)
+    exp_x, exp_y = proj_720.tile_to_pixel(
+        5, 7, side=True, calibrate_highland_drop=True
+    )
+    cx, cy = int(round(exp_x)), int(round(exp_y))
+    wheel_720 = np.full((720, 1280, 3), 38, dtype=np.uint8)
+    yy, xx = np.mgrid[cy - 40 : cy + 40, cx - 40 : cx + 40]
+    wheel_720[cy - 40 : cy + 40, cx - 40 : cx + 40][
+        ((xx - cx) ** 2 + (yy - cy) ** 2) <= 32**2
+    ] = (20, 20, 25)
+    for ax, ay in ((cx, cy - 72), (cx, cy + 72), (cx - 72, cy), (cx + 72, cy)):
+        wheel_720[ay - 12 : ay + 12, ax - 12 : ax + 12] = (245, 245, 245)
+
+    drv_deploy = _Drv720(wheel_720)
+    ch_deploy = make_channel(
+        "pure_touch",
+        drv_deploy,  # type: ignore[arg-type]
+        "1-12",
+        10.0,
+        10.0,
+        projector=proj,
+        use_pause_for_deploy=True,
+    )
+    assert isinstance(ch_deploy, PurePythonActionChannel)
+    ch_deploy.update_context({"hand": [{"name": "OpA", "index": 0}], "deployed": []})
+    assert (
+        ch_deploy.push_actions(
+            [
+                {
+                    "type": "Deploy",
+                    "name": "OpA",
+                    "location": [7, 5],
+                    "direction": "Right",
+                }
+            ]
+        )
+        is True
+    )
+    assert (ch_deploy._device_width, ch_deploy._device_height) == (1280, 720)
+    assert ch_deploy._resolution_adapted is True
+    assert [op[0] for op in drv_deploy.ops] == ["tap", "swipe", "swipe", "tap"]
+    # 起手与收尾暂停点击必须在 720p 下对称（(1205, 52)），绝不分裂为 1080p
+    assert drv_deploy.ops[0] == drv_deploy.ops[3] == ("tap", (1205, 52))
+    for kind, coords in drv_deploy.ops:
+        if kind == "tap":
+            assert 0 <= coords[0] < 1280 and 0 <= coords[1] < 720
+        else:
+            assert 0 <= coords[0] < 1280 and 0 <= coords[1] < 720
+            assert 0 <= coords[2] < 1280 and 0 <= coords[3] < 720
+
+    # 4. 无显式分辨率的 720p 设备首拍 SpeedUp / Skill / Retreat 先自适应再下发
+    drv_speed = _Drv720(f720_plain)
+    ch_speed = make_channel(
+        "pure_touch", drv_speed, "1-12", 10.0, 10.0, projector=proj  # type: ignore[arg-type]
+    )
+    assert isinstance(ch_speed, PurePythonActionChannel)
+    assert ch_speed.push_actions([{"type": "SpeedUp"}]) is True
+    assert drv_speed.cap_calls == 1
+    assert (ch_speed._device_width, ch_speed._device_height) == (1280, 720)
+    assert drv_speed.ops == [("tap", (1108, 52))]
+
+    drv_skill = _Drv720(f720_plain)
+    ch_skill = make_channel(
+        "pure_touch", drv_skill, "1-12", 10.0, 10.0, projector=proj  # type: ignore[arg-type]
+    )
+    assert isinstance(ch_skill, PurePythonActionChannel)
+    assert (
+        ch_skill.push_actions([{"type": "Skill", "name": "OpA", "location": [7, 5]}])
+        is True
+    )
+    assert drv_skill.cap_calls == 1
+    assert (ch_skill._device_width, ch_skill._device_height) == (1280, 720)
+    exp_720_skill = proj_720.skill_button_pixel()
+    assert abs(drv_skill.ops[1][1][0] - exp_720_skill[0]) < 2.0
+    assert abs(drv_skill.ops[1][1][1] - exp_720_skill[1]) < 2.0
+
+    drv_retreat = _Drv720(f720_plain)
+    ch_retreat = make_channel(
+        "pure_touch", drv_retreat, "1-12", 10.0, 10.0, projector=proj  # type: ignore[arg-type]
+    )
+    assert isinstance(ch_retreat, PurePythonActionChannel)
+    assert (
+        ch_retreat.push_actions(
+            [{"type": "Retreat", "name": "OpA", "location": [7, 5]}]
+        )
+        is True
+    )
+    assert drv_retreat.cap_calls == 1
+    exp_720_retreat = proj_720.retreat_button_pixel()
+    assert abs(drv_retreat.ops[1][1][0] - exp_720_retreat[0]) < 2.0
+    assert abs(drv_retreat.ops[1][1][1] - exp_720_retreat[1]) < 2.0
+
+
+def test_pure_channel_screencap_probe_failure_does_not_lock_adaptation() -> None:
+    """首拍 screencap 返回 None/退化帧/抛异常时不崩溃且不锁死 _resolution_adapted。"""
+    f720 = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    class _SeqDrv:
+        def __init__(self, seq: list[object]) -> None:
+            self._cfg: dict[str, object] = {}
+            self._seq = list(seq)
+            self.ops: list[tuple[str, tuple[int, ...]]] = []
+
+        def tap(self, x: int, y: int) -> None:
+            self.ops.append(("tap", (x, y)))
+
+        def swipe(
+            self, x1: int, y1: int, x2: int, y2: int, *, duration_ms: int = 240
+        ) -> None:
+            del duration_ms
+            self.ops.append(("swipe", (x1, y1, x2, y2)))
+
+        def screencap(self) -> object:
+            item = self._seq.pop(0) if self._seq else f720
+            if isinstance(item, BaseException):
+                raise item
+            return item
+
+    # 1. None / 0x0 / 1D 帧均不锁死，第 2 拍拿到 720p 帧立即自适应
+    for bad_first in (
+        None,
+        np.zeros((0, 0, 3), dtype=np.uint8),
+        np.zeros((10,), dtype=np.uint8),
+    ):
+        drv = _SeqDrv([bad_first, f720])
+        ch = PurePythonActionChannel("1-12", driver=drv)
+        assert ch.push_actions([{"type": "SpeedUp"}]) is True
+        assert ch._resolution_adapted is False
+        assert (ch._device_width, ch._device_height) == (1920, 1080)
+
+        assert ch.push_actions([{"type": "SpeedUp"}]) is True
+        assert ch._resolution_adapted is True
+        assert (ch._device_width, ch._device_height) == (1280, 720)
+        assert drv.ops[-1] == ("tap", (1108, 52))
+
+    # 2. 首拍 screencap 抛 RuntimeError 时安全降级不崩溃，下一拍恢复正常帧可完成自适应
+    drv_err = _SeqDrv([RuntimeError("adb screencap timeout"), f720])
+    ch_err = PurePythonActionChannel("1-12", driver=drv_err)
+    assert ch_err.push_actions([{"type": "SpeedUp"}]) is True
+    assert ch_err._resolution_adapted is False
+    assert ch_err.push_actions([{"type": "SpeedUp"}]) is True
+    assert ch_err._resolution_adapted is True
+    assert (ch_err._device_width, ch_err._device_height) == (1280, 720)
+    assert drv_err.ops[-1] == ("tap", (1108, 52))
+
+    # 3. Deploy 中首拍探针返回 None，二段抓帧获得 720p 轮盘帧后立即切换至 720p
+    proj = _make_projector_1_12()
+    proj_720 = proj.scale_to_resolution(1280, 720)
+    exp_x, exp_y = proj_720.tile_to_pixel(
+        5, 7, side=True, calibrate_highland_drop=True
+    )
+    cx, cy = int(round(exp_x)), int(round(exp_y))
+    wheel_720 = np.full((720, 1280, 3), 38, dtype=np.uint8)
+    yy, xx = np.mgrid[cy - 40 : cy + 40, cx - 40 : cx + 40]
+    wheel_720[cy - 40 : cy + 40, cx - 40 : cx + 40][
+        ((xx - cx) ** 2 + (yy - cy) ** 2) <= 32**2
+    ] = (20, 20, 25)
+    for ax, ay in ((cx, cy - 72), (cx, cy + 72), (cx - 72, cy), (cx + 72, cy)):
+        wheel_720[ay - 12 : ay + 12, ax - 12 : ax + 12] = (245, 245, 245)
+
+    drv_dep = _SeqDrv([None, wheel_720])
+    ch_dep = PurePythonActionChannel("1-12", driver=drv_dep, projector=proj)
+    ch_dep.update_context({"hand": [{"name": "OpA", "index": 0}], "deployed": []})
+    assert (
+        ch_dep.push_actions(
+            [
+                {
+                    "type": "Deploy",
+                    "name": "OpA",
+                    "location": [7, 5],
+                    "direction": "Right",
+                }
+            ]
+        )
+        is True
+    )
+    assert ch_dep._resolution_adapted is True
+    assert (ch_dep._device_width, ch_dep._device_height) == (1280, 720)
+    assert drv_dep.ops[-1] == ("tap", (1205, 52))
+
+
+def test_pure_channel_external_controller_inherits_mapper_and_parse_isascii() -> None:
+    """外部 controller 继承 mapper 分辨率且不耗多余帧；解析函数防上标数字。"""
+    # 1. parse_resolution_value 对非 ASCII 上标数字安全返回 None
+    assert parse_resolution_value("1280x720²") is None
+    assert parse_resolution_value("1280x²") is None
+    assert parse_resolution_value("1280×720") == (1280, 720)
+
+    # 2. 外部 controller 带 1920x1080 / 1280x720 mapper（不传 device_wh）直接继承
+    spy_1080 = _SpyTouchBackend()
+    ctrl_1080 = ArknightsTouchController(
+        spy_1080,
+        mapper=CoordinateMapper(1280, 720, 1920, 1080),
+        sleep_fn=lambda _s: None,
+    )
+    ch_1080 = PurePythonActionChannel("1-12", controller=ctrl_1080)
+    assert (ch_1080._device_width, ch_1080._device_height) == (1920, 1080)
+    assert ch_1080._resolution_explicit is True
+    assert (
+        ch_1080.adapt_resolution_from_frame(np.zeros((720, 1280, 3), dtype=np.uint8))
+        is False
+    )
+    assert (ch_1080._device_width, ch_1080._device_height) == (1920, 1080)
+    assert ch_1080.push_actions([{"type": "SpeedUp"}]) is True
+    assert spy_1080.events == [("tap", (1662, 78))]
+
+    # 3. 外部 controller 带 1280x720 mapper + 2 帧序列 Deploy：不额外消耗探针帧
+    proj = _make_projector_1_12()
+    exp_720_x, exp_720_y = proj.scale_to_resolution(1280, 720).tile_to_pixel(
+        5, 7, side=True, calibrate_highland_drop=True
+    )
+    cx, cy = int(round(exp_720_x)), int(round(exp_720_y))
+    wheel_720 = np.full((720, 1280, 3), 38, dtype=np.uint8)
+    yy, xx = np.mgrid[cy - 40 : cy + 40, cx - 40 : cx + 40]
+    wheel_720[cy - 40 : cy + 40, cx - 40 : cx + 40][
+        ((xx - cx) ** 2 + (yy - cy) ** 2) <= 32**2
+    ] = (20, 20, 25)
+    for ax, ay in ((cx, cy - 72), (cx, cy + 72), (cx - 72, cy), (cx + 72, cy)):
+        wheel_720[ay - 12 : ay + 12, ax - 12 : ax + 12] = (245, 245, 245)
+    dark_720 = np.full((720, 1280, 3), 20, dtype=np.uint8)
+
+    frame_queue = [wheel_720, dark_720]
+    cap_count = {"n": 0}
+
+    def _cap_seq() -> np.ndarray:
+        cap_count["n"] += 1
+        return frame_queue.pop(0)
+
+    spy_720 = _SpyTouchBackend()
+    ctrl_720 = ArknightsTouchController(
+        spy_720,
+        mapper=CoordinateMapper(1280, 720, 1280, 720),
+        sleep_fn=lambda _s: None,
+    )
+    ch_720 = PurePythonActionChannel(
+        "1-12",
+        controller=ctrl_720,
+        projector=proj,
+        screencap_fn=_cap_seq,
+    )
+    assert (ch_720._device_width, ch_720._device_height) == (1280, 720)
+    assert ch_720._resolution_explicit is True
+    assert (
+        ch_720.adapt_resolution_from_frame(np.zeros((1080, 1920, 3), dtype=np.uint8))
+        is False
+    )
+
+    ch_720.update_context(
+        {
+            "hand": [{"name": "OpA", "index": 0}, {"name": "OpB", "index": 1}],
+            "deployed": [],
+        }
+    )
+    assert (
+        ch_720.push_actions(
+            [{"type": "Deploy", "name": "OpA", "location": [7, 5], "direction": "Left"}]
+        )
+        is True
+    )
+    assert cap_count["n"] == 1
+    assert (
+        ch_720.push_actions(
+            [
+                {
+                    "type": "Deploy",
+                    "name": "OpB",
+                    "location": [7, 5],
+                    "direction": "Right",
+                }
+            ]
+        )
+        is False
+    )
+    assert cap_count["n"] == 2

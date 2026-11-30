@@ -33,6 +33,8 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import logging
+import math
 import os
 import queue
 import subprocess
@@ -53,6 +55,11 @@ from bridge.resource_policy import (
 
 if TYPE_CHECKING:
     from PIL import Image
+
+_LOG = logging.getLogger(__name__)
+
+DEFAULT_WAIT_CHAIN_TIMEOUT_S: float = 30.0
+"""`wait_chain` 遇到非正或非有限超时入参时的有限保底超时（秒），禁止无限死等。"""
 
 # asst 模块级缓存：同一进程只允许 Asst.load 一次
 _ASST_CTX: dict[str, Any] = {}
@@ -326,7 +333,17 @@ class MaaDriver:
         """
         cursor = self.mark() if mark is None else mark
         seen: list[MaaEvent] = []
-        deadline = time.monotonic() + timeout_s if timeout_s > 0 else float("inf")
+        finite_pos = math.isfinite(timeout_s) and float(timeout_s) > 0.0
+        effective_timeout_s = (
+            float(timeout_s) if finite_pos else float(DEFAULT_WAIT_CHAIN_TIMEOUT_S)
+        )
+        if not finite_pos:
+            _LOG.warning(
+                "wait_chain 收到非正或非有限超时 timeout_s=%r，启用有限保底超时 %.1fs",
+                timeout_s,
+                effective_timeout_s,
+            )
+        deadline = time.monotonic() + effective_timeout_s
         terminal: str | None = None
         while time.monotonic() < deadline:
             fresh, cursor = self.events_since(cursor)
@@ -341,6 +358,12 @@ class MaaDriver:
                 break
             time.sleep(0.03)
         ok = terminal == "TaskChainCompleted"
+        if terminal is None:
+            _LOG.warning(
+                "wait_chain 在 %.2fs 后超时未见终态（seen=%d）",
+                effective_timeout_s,
+                len(seen),
+            )
         if ok and not any(e.msg == "AllTasksCompleted" for e in seen):
             # AllTasksCompleted 紧随其后：短粒度轮询收敛即退，避免每拍固定硬睡 0.5s
             drain_deadline = time.monotonic() + 0.15

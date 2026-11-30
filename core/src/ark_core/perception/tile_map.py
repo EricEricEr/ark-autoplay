@@ -14,18 +14,23 @@
 
 from __future__ import annotations
 
+import json
 import math
-from collections.abc import Sequence
+from collections import deque
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
+from PIL import Image
 
 OriginConvention = Literal["top_left", "bottom_left"]
 
 BASELINE_720P_WIDTH = 1280
 BASELINE_720P_HEIGHT = 720
 DEFAULT_HIGHLAND_ELEVATION = 0.40
+DEFAULT_SIDE_HIGHLAND_Y_OFFSET_720P = 22.0
 
 
 def gamedata_row_to_core_row(gamedata_row: int | float, rows: int) -> float:
@@ -566,3 +571,721 @@ class HomographyTileMapper:
             in_bounds=in_b,
             elevation=0.0,
         )
+
+
+@dataclass(frozen=True)
+class TilePosLevel:
+    """`Arknights-Tile-Pos` 单关几何与相机视角配置（纯 Python 数据结构）。"""
+
+    stage_id: str
+    code: str
+    level_id: str
+    name: str
+    rows: int
+    cols: int
+    view_normal: tuple[float, float, float]
+    view_side: tuple[float, float, float]
+    height_types: tuple[tuple[int, ...], ...]
+    buildable_types: tuple[tuple[int, ...], ...]
+    tile_keys: tuple[tuple[str, ...], ...]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> TilePosLevel:
+        rows = int(data["height"])
+        cols = int(data["width"])
+        if rows <= 0 or cols <= 0:
+            raise ValueError(f"TilePosLevel 行列必须为正，收到 {rows}x{cols}")
+
+        views = data.get("view") or []
+        if not views:
+            raise ValueError("TilePosLevel 缺少 view 相机外参")
+        v0 = views[0]
+        v1 = views[1] if len(views) > 1 else views[0]
+        view_normal = (float(v0[0]), float(v0[1]), float(v0[2]))
+        view_side = (float(v1[0]), float(v1[1]), float(v1[2]))
+
+        raw_tiles = data.get("tiles") or []
+        h_rows: list[tuple[int, ...]] = []
+        b_rows: list[tuple[int, ...]] = []
+        k_rows: list[tuple[str, ...]] = []
+        for r in range(rows):
+            row_items = raw_tiles[r] if r < len(raw_tiles) else []
+            hr: list[int] = []
+            br: list[int] = []
+            kr: list[str] = []
+            for c in range(cols):
+                item = (
+                    row_items[c]
+                    if c < len(row_items) and isinstance(row_items[c], Mapping)
+                    else {}
+                )
+                hr.append(int(item.get("heightType", 0)))
+                br.append(int(item.get("buildableType", 0)))
+                kr.append(str(item.get("tileKey", "")))
+            h_rows.append(tuple(hr))
+            b_rows.append(tuple(br))
+            k_rows.append(tuple(kr))
+
+        return cls(
+            stage_id=str(data.get("stageId", "")),
+            code=str(data.get("code", "")),
+            level_id=str(data.get("levelId", "")),
+            name=str(data.get("name", "")),
+            rows=rows,
+            cols=cols,
+            view_normal=view_normal,
+            view_side=view_side,
+            height_types=tuple(h_rows),
+            buildable_types=tuple(b_rows),
+            tile_keys=tuple(k_rows),
+        )
+
+    @classmethod
+    def from_json_file(cls, path: str | Path) -> TilePosLevel:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, Mapping):
+            raise ValueError(f"TilePosLevel JSON 根对象必须是 mapping: {path}")
+        return cls.from_dict(data)
+
+    def is_highland(self, row: int, col: int) -> bool:
+        if 0 <= row < self.rows and 0 <= col < self.cols:
+            return self.height_types[row][col] > 0
+        return False
+
+
+_TILE_POS_DIR_INDEX_CACHE: dict[Path, dict[str, Path]] = {}
+
+
+def _build_tile_pos_dir_index(directory: Path) -> dict[str, Path]:
+    cached = _TILE_POS_DIR_INDEX_CACHE.get(directory)
+    if cached is not None:
+        return cached
+    index: dict[str, Path] = {}
+    for p in directory.glob("*.json"):
+        try:
+            with open(p, encoding="utf-8") as f:
+                head = json.load(f)
+        except Exception:
+            continue
+        if not isinstance(head, Mapping):
+            continue
+        for k in ("stageId", "code", "levelId"):
+            val = str(head.get(k) or "").strip()
+            if val:
+                index.setdefault(val, p)
+                index.setdefault(val.lower(), p)
+    _TILE_POS_DIR_INDEX_CACHE[directory] = index
+    return index
+
+
+def load_tile_pos_level(
+    stage_key: str,
+    search_dirs: Sequence[str | Path] | None = None,
+) -> TilePosLevel | None:
+    """从给定目录列表按 `stageId` / `code` / `levelId` 加载 `Arknights-Tile-Pos` JSON。
+
+    若 `search_dirs` 为空、目录不存在或未命中，安全返回 `None` 而不抛出异常。
+    """
+    key = str(stage_key or "").strip()
+    if not key or not search_dirs:
+        return None
+    key_lower = key.lower()
+
+    for raw_dir in search_dirs:
+        directory = Path(raw_dir)
+        if not directory.is_dir():
+            continue
+        # 1. 快速文件名匹配
+        for cand_name in (f"{key}.json",):
+            cand = directory / cand_name
+            if cand.is_file():
+                try:
+                    return TilePosLevel.from_json_file(cand)
+                except Exception:
+                    pass
+        # 2. 前缀匹配（如 main_01-12-obt-main-level_main_01-12.json）
+        for cand in sorted(directory.glob(f"{key}-*.json")):
+            if cand.is_file():
+                try:
+                    lvl = TilePosLevel.from_json_file(cand)
+                    if key_lower in (
+                        lvl.stage_id.lower(),
+                        lvl.code.lower(),
+                        lvl.level_id.lower(),
+                    ):
+                        return lvl
+                except Exception:
+                    continue
+        # 3. 索引扫描
+        idx = _build_tile_pos_dir_index(directory)
+        matched = idx.get(key) or idx.get(key_lower)
+        if matched is not None and matched.is_file():
+            try:
+                return TilePosLevel.from_json_file(matched)
+            except Exception:
+                continue
+    return None
+
+
+class TilePosProjector:
+    """基于 `Arknights-Tile-Pos` 的纯 Python `TileCalc2` 投影器 + 侧视高台校准。"""
+
+    def __init__(
+        self,
+        level: TilePosLevel,
+        *,
+        width: int = BASELINE_720P_WIDTH,
+        height: int = BASELINE_720P_HEIGHT,
+        highland_y_offset_720p: float = DEFAULT_SIDE_HIGHLAND_Y_OFFSET_720P,
+    ) -> None:
+        if width <= 0 or height <= 0:
+            raise ValueError(f"分辨率必须为正，收到 {width}x{height}")
+        self.level = level
+        self.width = int(width)
+        self.height = int(height)
+        self.highland_y_offset_720p = float(highland_y_offset_720p)
+
+    def scale_to_resolution(self, width: int, height: int) -> TilePosProjector:
+        """返回适配新分辨率的投影器实例。"""
+        return TilePosProjector(
+            self.level,
+            width=int(width),
+            height=int(height),
+            highland_y_offset_720p=self.highland_y_offset_720p,
+        )
+
+    def _camera_pos(self, side: bool) -> tuple[float, float, float]:
+        vx, vy, vz = self.level.view_side if side else self.level.view_normal
+        from_ratio = 9.0 / 16.0
+        to_ratio = 3.0 / 4.0
+        ratio = float(self.height) / float(self.width)
+        t = (from_ratio - ratio) / (from_ratio - to_ratio)
+        return (vx - 1.4 * t, vy - 2.8 * t, vz)
+
+    def _camera_matrix(
+        self,
+        pos: tuple[float, float, float],
+        *,
+        side: bool,
+        fov_2_y_deg: float = 20.0,
+        far_c: float = 1000.0,
+        near_c: float = 0.3,
+    ) -> np.ndarray:
+        deg = math.pi / 180.0
+        euler_0 = (10.0 * deg) if side else 0.0
+        euler_1 = 30.0 * deg
+
+        cos_y = math.cos(euler_0)
+        sin_y = math.sin(euler_0)
+        cos_x = math.cos(euler_1)
+        sin_x = math.sin(euler_1)
+        tan_f = math.tan(fov_2_y_deg * deg)
+        ratio = float(self.height) / float(self.width)
+
+        translate = np.array(
+            [
+                [1.0, 0.0, 0.0, -pos[0]],
+                [0.0, 1.0, 0.0, -pos[1]],
+                [0.0, 0.0, 1.0, -pos[2]],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+        matrix_y = np.array(
+            [
+                [cos_y, 0.0, sin_y, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [-sin_y, 0.0, cos_y, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+        matrix_x = np.array(
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, cos_x, -sin_x, 0.0],
+                [0.0, -sin_x, -cos_x, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+        proj = np.array(
+            [
+                [ratio / tan_f, 0.0, 0.0, 0.0],
+                [0.0, 1.0 / tan_f, 0.0, 0.0],
+                [
+                    0.0,
+                    0.0,
+                    -(far_c + near_c) / (far_c - near_c),
+                    -(2.0 * far_c * near_c) / (far_c - near_c),
+                ],
+                [0.0, 0.0, -1.0, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        return proj @ matrix_x @ matrix_y @ translate
+
+    def world_to_pixel(
+        self,
+        x_w: float,
+        y_w: float,
+        z_w: float,
+        *,
+        side: bool = False,
+        offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    ) -> tuple[float, float]:
+        """按 `TileCalc2::world_to_screen` 将世界坐标投影为屏幕像素。"""
+        base_pos = self._camera_pos(side)
+        pos_cam = (
+            base_pos[0] + float(offset[0]),
+            base_pos[1] + float(offset[1]),
+            base_pos[2] + float(offset[2]),
+        )
+        mat = self._camera_matrix(pos_cam, side=side)
+        clip = mat @ np.array([float(x_w), float(y_w), float(z_w), 1.0], dtype=np.float64)
+        w = float(clip[3]) if abs(float(clip[3])) > 1e-12 else 1e-12
+        ndc_x = float(clip[0]) / w
+        ndc_y = float(clip[1]) / w
+        u = (ndc_x + 1.0) * 0.5 * float(self.width)
+        v = (1.0 - ndc_y) * 0.5 * float(self.height)
+        return float(u), float(v)
+
+    def tile_to_pixel(
+        self,
+        row: int | float,
+        col: int | float,
+        *,
+        side: bool = False,
+        is_highland: bool | None = None,
+        calibrate_highland_drop: bool = True,
+    ) -> tuple[float, float]:
+        """将 `(row, col)` 投影为屏幕像素；`side=True` 且高台时自动施加顶面中心下偏校准。"""
+        if is_highland is None:
+            r_int = int(round(float(row)))
+            c_int = int(round(float(col)))
+            highland = self.level.is_highland(r_int, c_int)
+        else:
+            highland = bool(is_highland)
+
+        x_w = float(col) - (self.level.cols - 1) * 0.5
+        y_w = (self.level.rows - 1) * 0.5 - float(row)
+        z_w = -0.4 if highland else 0.0
+        u, v = self.world_to_pixel(x_w, y_w, z_w, side=side)
+        if side and calibrate_highland_drop and highland:
+            v += self.highland_y_offset_720p * (float(self.height) / float(BASELINE_720P_HEIGHT))
+        return float(u), float(v)
+
+    def skill_button_pixel(self, *, has_multi_stages: bool = False) -> tuple[float, float]:
+        """按 `TileCalc2::get_skill_screen_pos` 计算选中干员面板后技能按钮屏幕坐标。"""
+        rel_x = 1.3143386840820312 + (self.level.view_normal[0] if has_multi_stages else 0.0)
+        rel_y = -1.314337134361267
+        rel_z = -0.3967874050140381
+        return self.world_to_pixel(rel_x, rel_y, rel_z, side=True)
+
+    def retreat_button_pixel(self, *, has_multi_stages: bool = False) -> tuple[float, float]:
+        """按 `TileCalc2::get_retreat_screen_pos` 计算选中干员面板后撤退按钮屏幕坐标。"""
+        rel_x = -1.3143386840820312 + (self.level.view_normal[0] if has_multi_stages else 0.0)
+        rel_y = 1.314337134361267
+        rel_z = -0.3967874050140381
+        return self.world_to_pixel(rel_x, rel_y, rel_z, side=True)
+
+
+@dataclass(frozen=True)
+class DeployDiamondResult:
+    """面板弹出后干员朝向菱形/轮盘中心视觉检测结果。"""
+
+    center_xy: tuple[float, float]
+    bbox: tuple[int, int, int, int]
+    mode: Literal["direction_wheel", "orange_cluster"]
+    confidence: float
+    pixel_count: int
+
+
+def _to_rgb_array(frame: Image.Image | np.ndarray) -> np.ndarray:
+    if isinstance(frame, Image.Image):
+        img = frame if frame.mode == "RGB" else frame.convert("RGB")
+        return np.asarray(img, dtype=np.uint8)
+    arr = np.asarray(frame)
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        raise ValueError(f"期望 3 通道图像，收到 shape={arr.shape}")
+    if arr.shape[2] > 3:
+        arr = arr[..., :3]
+    if arr.dtype != np.uint8:
+        arr = np.clip(arr, 0, 255).astype(np.uint8)
+    return arr
+
+
+def _box_sum_integral(mask: np.ndarray, radius: int) -> np.ndarray:
+    """纯 numpy 积分图滑窗求 `[y-r, y+r] x [x-r, x+r]` 区域和。"""
+    h, w = mask.shape
+    r = max(1, int(radius))
+    ii = np.pad(mask.astype(np.int32), ((1, 0), (1, 0)), mode="constant").cumsum(axis=0).cumsum(
+        axis=1
+    )
+    ys = np.arange(h)
+    xs = np.arange(w)
+    y1 = np.clip(ys - r, 0, h)
+    y2 = np.clip(ys + r + 1, 0, h)
+    x1 = np.clip(xs - r, 0, w)
+    x2 = np.clip(xs + r + 1, 0, w)
+    return ii[y2[:, None], x2[None, :]] - ii[y1[:, None], x2[None, :]] - ii[
+        y2[:, None], x1[None, :]
+    ] + ii[y1[:, None], x1[None, :]]
+
+
+def _detect_direction_wheel_roi(
+    rgb: np.ndarray,
+    rx1: int,
+    ry1: int,
+    rx2: int,
+    ry2: int,
+    *,
+    sx: float,
+    sy: float,
+    expected_xy: tuple[float, float] | None,
+) -> DeployDiamondResult | None:
+    """Stage A：检测四向白箭头对称簇 + 暗圆环核心，不受偏心攻击范围拉偏。"""
+    patch = rgb[ry1:ry2, rx1:rx2]
+    ph, pw = patch.shape[:2]
+    if ph < int(round(64 * sy)) or pw < int(round(64 * sx)):
+        return None
+
+    p = patch.astype(np.int32)
+    r, g, b = p[..., 0], p[..., 1], p[..., 2]
+    white = (r > 215) & (g > 215) & (b > 215)
+    min_total_white = max(32, int(round(60 * sx * sy)))
+    if int(white.sum()) < min_total_white:
+        return None
+    dark = (r < 60) & (g < 60) & (b < 60)
+
+    s = 0.5 * (sx + sy)
+    step = max(2, int(round(4 * s)))
+    box_r = max(5, int(round(12 * s)))
+    w_sum = _box_sum_integral(white, box_r)[::step, ::step]
+    d_sum = _box_sum_integral(dark, max(6, int(round(16 * s))))[::step, ::step]
+    gh, gw = w_sum.shape
+
+    min_arm_px = max(8, int(round(20 * sx * sy)))
+    min_center_dark = max(25, int(round(60 * sx * sy)))
+    box_area = (2 * box_r + 1) ** 2
+
+    best_score = -1.0
+    best_cy_px = 0.0
+    best_cx_px = 0.0
+    best_d_px = 0
+    best_white_cnt = 0
+
+    for d_720 in (46.0, 62.0, 78.0, 96.0):
+        d_grid = max(3, int(round((d_720 * s) / step)))
+        diag_grid = max(2, int(round(d_grid * 0.7071)))
+        if 2 * d_grid + 2 >= gh or 2 * d_grid + 2 >= gw:
+            continue
+
+        ys_sl = slice(d_grid, gh - d_grid)
+        xs_sl = slice(d_grid, gw - d_grid)
+        up = w_sum[0 : gh - 2 * d_grid, xs_sl]
+        down = w_sum[2 * d_grid : gh, xs_sl]
+        left = w_sum[ys_sl, 0 : gw - 2 * d_grid]
+        right = w_sum[ys_sl, 2 * d_grid : gw]
+        center_dark = d_sum[ys_sl, xs_sl]
+        center_white = w_sum[ys_sl, xs_sl]
+
+        # 对角线同距处白色像素：用于排除整片大白块误检
+        d_y1 = slice(d_grid - diag_grid, gh - d_grid - diag_grid)
+        d_y2 = slice(d_grid + diag_grid, gh - d_grid + diag_grid)
+        d_x1 = slice(d_grid - diag_grid, gw - d_grid - diag_grid)
+        d_x2 = slice(d_grid + diag_grid, gw - d_grid + diag_grid)
+        d_tl = w_sum[d_y1, d_x1]
+        d_tr = w_sum[d_y1, d_x2]
+        d_bl = w_sum[d_y2, d_x1]
+        d_br = w_sum[d_y2, d_x2]
+
+        min_arm = np.minimum(np.minimum(up, down), np.minimum(left, right))
+        arm_sum = up + down + left + right
+        diag_sum = d_tl + d_tr + d_bl + d_br
+
+        valid = (
+            (min_arm >= min_arm_px)
+            & (center_dark >= min_center_dark)
+            & (center_white < 0.35 * box_area)
+            & (arm_sum > 1.8 * diag_sum + 2 * min_arm_px)
+        )
+        if not valid.any():
+            continue
+
+        score_map = (
+            min_arm.astype(np.float64)
+            + 0.30 * arm_sum.astype(np.float64)
+            - 0.70 * diag_sum.astype(np.float64)
+            + 0.10 * np.minimum(center_dark, 4 * min_center_dark).astype(np.float64)
+        )
+        if expected_xy is not None:
+            gy_idx, gx_idx = np.mgrid[d_grid : gh - d_grid, d_grid : gw - d_grid]
+            px_x = rx1 + gx_idx * step
+            px_y = ry1 + gy_idx * step
+            dist = np.hypot(px_x - expected_xy[0], px_y - expected_xy[1])
+            score_map = score_map / (1.0 + 0.0012 * dist)
+
+        score_map = np.where(valid, score_map, -1.0)
+        flat_idx = int(np.argmax(score_map))
+        iy, ix = np.unravel_index(flat_idx, score_map.shape)
+        cand_score = float(score_map[iy, ix])
+        if cand_score > best_score:
+            best_score = cand_score
+            best_cy_px = float(ry1 + (iy + d_grid) * step)
+            best_cx_px = float(rx1 + (ix + d_grid) * step)
+            best_d_px = int(round(d_720 * s))
+            best_white_cnt = int(arm_sum[iy, ix])
+
+    if best_score <= 0.0:
+        return None
+
+    # 在四向箭簇外框内做一次亚像素中心精修
+    pad = best_d_px + box_r
+    bx1 = max(rx1, int(round(best_cx_px - pad)))
+    by1 = max(ry1, int(round(best_cy_px - pad)))
+    bx2 = min(rx2, int(round(best_cx_px + pad)))
+    by2 = min(ry2, int(round(best_cy_px + pad)))
+    sub = rgb[by1:by2, bx1:bx2].astype(np.int32)
+    sub_white = (sub[..., 0] > 215) & (sub[..., 1] > 215) & (sub[..., 2] > 215)
+    wy, wx = np.nonzero(sub_white)
+    if len(wx) >= 4:
+        # 仅保留距离初估中心 [0.45*d, 1.35*d] 的四向箭头像素求对称中心
+        dx_arr = (bx1 + wx.astype(np.float64)) - best_cx_px
+        dy_arr = (by1 + wy.astype(np.float64)) - best_cy_px
+        rad = np.hypot(dx_arr, dy_arr)
+        ring_sel = (rad >= 0.40 * best_d_px) & (rad <= 1.45 * best_d_px)
+        if ring_sel.sum() >= 16:
+            cx_ref = float(bx1 + wx[ring_sel].mean())
+            cy_ref = float(by1 + wy[ring_sel].mean())
+            # 与初估中心融合防止单侧缺箭拉偏
+            best_cx_px = 0.5 * best_cx_px + 0.5 * cx_ref
+            best_cy_px = 0.5 * best_cy_px + 0.5 * cy_ref
+
+    conf = float(min(0.99, 0.72 + best_score / max(20.0 * min_arm_px, 1.0)))
+    return DeployDiamondResult(
+        center_xy=(float(best_cx_px), float(best_cy_px)),
+        bbox=(bx1, by1, bx2, by2),
+        mode="direction_wheel",
+        confidence=conf,
+        pixel_count=best_white_cnt,
+    )
+
+
+def _detect_orange_cluster_roi(
+    rgb: np.ndarray,
+    valid_mask: np.ndarray,
+    rx1: int,
+    ry1: int,
+    rx2: int,
+    ry2: int,
+    *,
+    sx: float,
+    sy: float,
+    expected_xy: tuple[float, float] | None,
+) -> DeployDiamondResult | None:
+    """Stage B：在屏蔽左面板/底牌栏后的区域内识别橙黑菱形高亮主簇中心。"""
+    sub_rgb = rgb[ry1:ry2, rx1:rx2]
+    sub_valid = valid_mask[ry1:ry2, rx1:rx2]
+    ph, pw = sub_rgb.shape[:2]
+    if ph <= 0 or pw <= 0:
+        return None
+
+    p = sub_rgb.astype(np.int32)
+    r, g, b = p[..., 0], p[..., 1], p[..., 2]
+    orange = (
+        sub_valid
+        & (r > 190)
+        & (g >= 75)
+        & (g <= 180)
+        & (b < 60)
+        & ((r - g) >= 40)
+    )
+    min_cluster_px = max(80, int(round(180 * sx * sy)))
+    total_orange = int(orange.sum())
+    if total_orange < min_cluster_px:
+        return None
+
+    cell = max(8, int(round(16 * 0.5 * (sx + sy))))
+    gh = (ph + cell - 1) // cell
+    gw = (pw + cell - 1) // cell
+    pad_h = gh * cell - ph
+    pad_w = gw * cell - pw
+    padded = np.pad(orange, ((0, pad_h), (0, pad_w)), mode="constant")
+    cell_counts = padded.reshape(gh, cell, gw, cell).sum(axis=(1, 3))
+    min_cell_px = max(6, int(round(0.04 * cell * cell)))
+    active = cell_counts >= min_cell_px
+    if not active.any():
+        return None
+
+    # 8-邻域粗网格连通分量聚类
+    visited = np.zeros((gh, gw), dtype=bool)
+    components: list[tuple[list[tuple[int, int]], int]] = []
+    for gy in range(gh):
+        for gx in range(gw):
+            if not active[gy, gx] or visited[gy, gx]:
+                continue
+            q: deque[tuple[int, int]] = deque([(gy, gx)])
+            visited[gy, gx] = True
+            cells: list[tuple[int, int]] = []
+            px_sum = 0
+            while q:
+                cy_g, cx_g = q.popleft()
+                cells.append((cy_g, cx_g))
+                px_sum += int(cell_counts[cy_g, cx_g])
+                for ny in range(max(0, cy_g - 1), min(gh, cy_g + 2)):
+                    for nx in range(max(0, cx_g - 1), min(gw, cx_g + 2)):
+                        if active[ny, nx] and not visited[ny, nx]:
+                            visited[ny, nx] = True
+                            q.append((ny, nx))
+            if px_sum >= min_cluster_px:
+                components.append((cells, px_sum))
+
+    if not components:
+        return None
+
+    best_comp: list[tuple[int, int]] | None = None
+    best_rank = -1.0
+    for cells, px_sum in components:
+        cy_mean = rx1 + float(sum(c[1] for c in cells)) / len(cells) * cell + 0.5 * cell
+        ry_mean = ry1 + float(sum(c[0] for c in cells)) / len(cells) * cell + 0.5 * cell
+        if expected_xy is not None:
+            dist = math.hypot(cy_mean - expected_xy[0], ry_mean - expected_xy[1])
+            rank = float(px_sum) / (1.0 + 0.002 * dist)
+        else:
+            rank = float(px_sum)
+        if rank > best_rank:
+            best_rank = rank
+            best_comp = cells
+
+    assert best_comp is not None
+    comp_grid_mask = np.zeros((gh, gw), dtype=bool)
+    for cy_g, cx_g in best_comp:
+        comp_grid_mask[cy_g, cx_g] = True
+    pixel_mask_padded = np.repeat(np.repeat(comp_grid_mask, cell, axis=0), cell, axis=1)
+    pixel_mask = pixel_mask_padded[:ph, :pw] & orange
+    ys, xs = np.nonzero(pixel_mask)
+    if len(xs) < min_cluster_px:
+        return None
+
+    gx_coords = rx1 + xs.astype(np.float64)
+    gy_coords = ry1 + ys.astype(np.float64)
+    cx = float(gx_coords.mean())
+    cy = float(gy_coords.mean())
+    x1 = int(gx_coords.min())
+    y1 = int(gy_coords.min())
+    x2 = int(gx_coords.max()) + 1
+    y2 = int(gy_coords.max()) + 1
+    bbox_w = x2 - x1
+    bbox_h = y2 - y1
+    # 若主簇跨度显著超过单格（如 3×4 远距攻击范围）且提供 expected_xy，
+    # 在主簇前景掩码内取靠近 expected_xy 一侧的单格级核心窗口，避免远端攻击范围拉偏质心
+    if expected_xy is not None and (bbox_w > 190.0 * sx or bbox_h > 190.0 * sy):
+        pad_x = min(45.0 * sx, 0.25 * float(bbox_w))
+        pad_y = min(45.0 * sy, 0.25 * float(bbox_h))
+        ax = min(max(float(expected_xy[0]), float(x1) + pad_x), float(x2) - pad_x)
+        ay = min(max(float(expected_xy[1]), float(y1) + pad_y), float(y2) - pad_y)
+        local_sel = (np.abs(gx_coords - ax) <= 80.0 * sx) & (
+            np.abs(gy_coords - ay) <= 80.0 * sy
+        )
+        if int(local_sel.sum()) >= max(60, min_cluster_px // 2):
+            cx = float(gx_coords[local_sel].mean())
+            cy = float(gy_coords[local_sel].mean())
+    px_count = int(len(xs))
+    conf = float(min(0.95, 0.45 + float(px_count) / max(1.0, 2200.0 * sx * sy)))
+    return DeployDiamondResult(
+        center_xy=(cx, cy),
+        bbox=(x1, y1, x2, y2),
+        mode="orange_cluster",
+        confidence=conf,
+        pixel_count=px_count,
+    )
+
+
+def detect_deploy_diamond_center(
+    frame: Image.Image | np.ndarray,
+    *,
+    expected_xy: tuple[float, float] | None = None,
+    coord_space: Literal["frame", "720p"] = "frame",
+    exclude_left_panel_ratio: float = 0.34,
+    exclude_bottom_cards_ratio: float = 0.835,
+) -> DeployDiamondResult | None:
+    """在部署面板弹出后的截图上视觉定位朝向菱形/轮盘真中心（纯 numpy，720p/1080p 自适应）。
+
+    两级定位：
+    1. Stage A（``"direction_wheel"``）：优先检出四向白箭头对称簇 + 暗圆盘中心
+       （不受远距攻击范围偏向）；
+    2. Stage B（``"orange_cluster"``）：若未检出完整白箭头轮盘，屏蔽左侧详情面板与
+       底部手牌区后定位橙黑高亮主簇中心。
+    """
+    rgb = _to_rgb_array(frame)
+    h_img, w_img = rgb.shape[:2]
+    if h_img < 32 or w_img < 32:
+        return None
+
+    sx = float(w_img) / float(BASELINE_720P_WIDTH)
+    sy = float(h_img) / float(BASELINE_720P_HEIGHT)
+
+    exp_frame_xy: tuple[float, float] | None = None
+    if expected_xy is not None:
+        if coord_space == "720p":
+            exp_frame_xy = (float(expected_xy[0]) * sx, float(expected_xy[1]) * sy)
+        else:
+            exp_frame_xy = (float(expected_xy[0]), float(expected_xy[1]))
+
+    left_cut = max(0, min(w_img, int(round(exclude_left_panel_ratio * w_img))))
+    bottom_cut = max(0, min(h_img, int(round(exclude_bottom_cards_ratio * h_img))))
+    if left_cut >= w_img or bottom_cut <= 0:
+        return None
+
+    valid_mask = np.zeros((h_img, w_img), dtype=bool)
+    valid_mask[:bottom_cut, left_cut:w_img] = True
+    # 屏蔽右上角 1X/2X 倍速与暂停 HUD 按钮干扰（防止橙色 2X 按钮被误认为高亮格）
+    hud_x = int(round(0.80 * w_img))
+    hud_y = int(round(0.13 * h_img))
+    valid_mask[:hud_y, hud_x:] = False
+
+    search_windows: list[tuple[int, int, int, int]] = []
+    if exp_frame_xy is not None:
+        ex, ey = exp_frame_xy
+        lx1 = max(left_cut, int(round(ex - 140.0 * sx)))
+        lx2 = min(w_img, int(round(ex + 380.0 * sx)))
+        ly1 = max(0, int(round(ey - 180.0 * sy)))
+        ly2 = min(bottom_cut, int(round(ey + 180.0 * sy)))
+        if lx2 > lx1 and ly2 > ly1:
+            search_windows.append((lx1, ly1, lx2, ly2))
+    search_windows.append((left_cut, 0, w_img, bottom_cut))
+
+    # Stage A: 优先全窗口排查四向白箭头轮盘
+    for wx1, wy1, wx2, wy2 in search_windows:
+        wheel = _detect_direction_wheel_roi(
+            rgb,
+            wx1,
+            wy1,
+            wx2,
+            wy2,
+            sx=sx,
+            sy=sy,
+            expected_xy=exp_frame_xy,
+        )
+        if wheel is not None:
+            return wheel
+
+    # Stage B: 回退至橙黑高亮主簇中心
+    for wx1, wy1, wx2, wy2 in search_windows:
+        cluster = _detect_orange_cluster_roi(
+            rgb,
+            valid_mask,
+            wx1,
+            wy1,
+            wx2,
+            wy2,
+            sx=sx,
+            sy=sy,
+            expected_xy=exp_frame_xy,
+        )
+        if cluster is not None:
+            return cluster
+
+    return None

@@ -250,3 +250,30 @@ def test_hud_strict_three_star_and_leak_latching_and_state_builder() -> None:
     # 6. DigitSegmentOCR 零均值全黑区域不报错
     ocr = DigitSegmentOCR()
     assert ocr.recognize_int(np.zeros((40, 80, 3), dtype=np.uint8)) == (None, 0.0)
+
+
+def test_perception_exports_and_backward_compatibility() -> None:
+    import ark_core.perception as perc
+
+    for sym in (
+        "BattleCameraModel",
+        "HudRecognizer",
+        "PerceptionStateBuilder",
+        "SkillReadyResult",
+        "SkillReadyTracker",
+        "SKILL_READY_RECT_MOVE_720P",
+        "detect_skill_ready_from_frame",
+        "TilePosLevel",
+        "TilePosProjector",
+        "load_tile_pos_level",
+        "DeployDiamondResult",
+        "detect_deploy_diamond_center",
+        "DEFAULT_SIDE_HIGHLAND_Y_OFFSET_720P",
+    ):
+        assert sym in perc.__all__
+        assert hasattr(perc, sym)
+
+    cam = BattleCameraModel.default_720p(rows=6, cols=9)
+    px, py = cam.tile_to_pixel(2, 4, is_highland=False)
+    hit = cam.pixel_to_tile(px, py, is_highland=False)
+    assert hit.in_bounds and hit.row == 2 and hit.col == 4

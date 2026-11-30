@@ -13,13 +13,14 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 HUD_WIDTH = 1280
 HUD_HEIGHT = 720
+SKILL_READY_RECT_MOVE_720P: tuple[int, int, int, int] = (-28, -140, 64, 64)
 
 
 @dataclass(frozen=True)
@@ -614,3 +615,224 @@ class HudRecognizer:
                 "hp_bar_red_pixels": hp_red_px,
             },
         )
+
+
+def _frame_to_rgb_native(frame: Image.Image | np.ndarray) -> np.ndarray:
+    """将 PIL Image 或 numpy 帧转为原生分辨率 `(H, W, 3)` uint8 RGB 数组（不做整图缩放）。"""
+    if isinstance(frame, Image.Image):
+        rgb_img = frame if frame.mode == "RGB" else frame.convert("RGB")
+        return np.asarray(rgb_img, dtype=np.uint8)
+    arr = np.asarray(frame)
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        raise ValueError(f"期望 3 通道图像，收到 shape={arr.shape}")
+    if arr.shape[2] > 3:
+        arr = arr[..., :3]
+    if arr.dtype != np.uint8:
+        arr = np.clip(arr, 0, 255).astype(np.uint8)
+    return arr
+
+
+@dataclass(frozen=True)
+class SkillReadyResult:
+    """干员头顶手动技能就绪（亮黄满 SP 标志）单帧检测结果。"""
+
+    ready: bool
+    eligible: bool
+    reason: str
+    yellow_pixels: int
+    yellow_ratio: float
+    roi: tuple[int, int, int, int]
+    confidence: float
+
+
+def detect_skill_ready_from_frame(
+    frame: Image.Image | np.ndarray,
+    tile_xy: tuple[float, float],
+    *,
+    skill_type: str | None = "MANUAL",
+    coord_space: Literal["frame", "720p"] = "frame",
+    rect_move_720p: tuple[int, int, int, int] = SKILL_READY_RECT_MOVE_720P,
+    min_yellow_ratio: float = 0.025,
+    min_yellow_pixels_720p: int = 90,
+    left_panel_occluded: bool | None = None,
+    in_battle: bool | None = None,
+) -> SkillReadyResult:
+    """在原生分辨率帧上检测在场手动技能干员头顶满 SP 黄标。
+
+    - 仅当 `skill_type == "MANUAL"`（大小写不敏感）时允许判定为就绪；
+    - `coord_space == "720p"` 时将 `tile_xy` 等比映射至当前帧尺寸，否则直接按原生像素坐标；
+    - 基于 `SKILL_READY_RECT_MOVE_720P = (-28, -140, 64, 64)` 按 `(W/1280, H/720)` 等比缩放裁剪。
+    """
+    if str(skill_type or "").strip().upper() != "MANUAL":
+        return SkillReadyResult(
+            ready=False,
+            eligible=False,
+            reason="non_manual_skill",
+            yellow_pixels=0,
+            yellow_ratio=0.0,
+            roi=(0, 0, 0, 0),
+            confidence=0.0,
+        )
+    if in_battle is False:
+        return SkillReadyResult(
+            ready=False,
+            eligible=False,
+            reason="non_battle_frame",
+            yellow_pixels=0,
+            yellow_ratio=0.0,
+            roi=(0, 0, 0, 0),
+            confidence=0.0,
+        )
+
+    rgb = _frame_to_rgb_native(frame)
+    h_img, w_img = rgb.shape[:2]
+    if h_img <= 0 or w_img <= 0:
+        return SkillReadyResult(
+            ready=False,
+            eligible=False,
+            reason="out_of_bounds",
+            yellow_pixels=0,
+            yellow_ratio=0.0,
+            roi=(0, 0, 0, 0),
+            confidence=0.0,
+        )
+
+    sx = float(w_img) / float(HUD_WIDTH)
+    sy = float(h_img) / float(HUD_HEIGHT)
+    ax = float(tile_xy[0]) * sx if coord_space == "720p" else float(tile_xy[0])
+    ay = float(tile_xy[1]) * sy if coord_space == "720p" else float(tile_xy[1])
+
+    if ax < 0.0 or ax >= float(w_img) or ay < 0.0 or ay >= float(h_img):
+        return SkillReadyResult(
+            ready=False,
+            eligible=False,
+            reason="out_of_bounds",
+            yellow_pixels=0,
+            yellow_ratio=0.0,
+            roi=(0, 0, 0, 0),
+            confidence=0.0,
+        )
+
+    if left_panel_occluded is True and ax < 0.36 * float(w_img):
+        return SkillReadyResult(
+            ready=False,
+            eligible=False,
+            reason="occluded_left_panel",
+            yellow_pixels=0,
+            yellow_ratio=0.0,
+            roi=(0, 0, 0, 0),
+            confidence=0.0,
+        )
+
+    rx, ry, w0, h0 = rect_move_720p
+    dx = int(round(rx * sx))
+    dy = int(round(ry * sy))
+    rw = max(8, int(round(w0 * sx)))
+    rh = max(8, int(round(h0 * sy)))
+
+    x1 = int(round(ax)) + dx
+    y1 = int(round(ay)) + dy
+    x2 = x1 + rw
+    y2 = y1 + rh
+
+    cx1 = max(0, x1)
+    cy1 = max(0, y1)
+    cx2 = min(w_img, x2)
+    cy2 = min(h_img, y2)
+    if cx2 <= cx1 or cy2 <= cy1:
+        return SkillReadyResult(
+            ready=False,
+            eligible=False,
+            reason="out_of_bounds",
+            yellow_pixels=0,
+            yellow_ratio=0.0,
+            roi=(0, 0, 0, 0),
+            confidence=0.0,
+        )
+
+    roi_box = (cx1, cy1, cx2 - cx1, cy2 - cy1)
+    patch = rgb[cy1:cy2, cx1:cx2].astype(np.int32)
+    r, g, b = patch[..., 0], patch[..., 1], patch[..., 2]
+    yellow = (r > 200) & (g > 175) & (b < 85) & ((r - b) > 125) & ((g - b) > 105)
+    yellow_pixels = int(yellow.sum())
+    area = max(1, roi_box[2] * roi_box[3])
+    yellow_ratio = float(yellow_pixels) / float(area)
+    min_px = max(20, int(round(min_yellow_pixels_720p * sx * sy)))
+    hit = bool(yellow_pixels >= min_px and yellow_ratio >= float(min_yellow_ratio))
+    confidence = float(min(1.0, yellow_ratio / 0.06))
+    return SkillReadyResult(
+        ready=hit,
+        eligible=True,
+        reason="ok" if hit else "not_ready",
+        yellow_pixels=yellow_pixels,
+        yellow_ratio=yellow_ratio,
+        roi=roi_box,
+        confidence=confidence,
+    )
+
+
+@dataclass
+class _TrackerState:
+    streak: int = 0
+    last_seen_s: float | None = None
+    last_triggered_s: float | None = None
+
+
+class SkillReadyTracker:
+    """手动技能跨帧去抖与触发冷却跟踪器（防止特效闪烁连点或假阳性）。"""
+
+    def __init__(
+        self,
+        *,
+        confirm_frames: int = 2,
+        post_trigger_cooldown_s: float = 1.2,
+        stale_reset_s: float = 3.0,
+    ) -> None:
+        self.confirm_frames = max(1, int(confirm_frames))
+        self.post_trigger_cooldown_s = max(0.0, float(post_trigger_cooldown_s))
+        self.stale_reset_s = max(0.0, float(stale_reset_s))
+        self._states: dict[str, _TrackerState] = {}
+
+    def update(
+        self,
+        operator_key: str,
+        res: SkillReadyResult,
+        *,
+        now_s: float | None = None,
+    ) -> bool:
+        """更新单名干员的检测结果，返回经去抖与冷却过滤后的就绪态。"""
+        t = time.monotonic() if now_s is None else float(now_s)
+        st = self._states.setdefault(operator_key, _TrackerState())
+
+        if st.last_seen_s is not None and (t - st.last_seen_s) > self.stale_reset_s:
+            st.streak = 0
+        st.last_seen_s = t
+
+        if (
+            st.last_triggered_s is not None
+            and (t - st.last_triggered_s) < self.post_trigger_cooldown_s
+        ):
+            st.streak = 0
+            return False
+
+        if not res.eligible or not res.ready:
+            st.streak = 0
+            return False
+
+        st.streak += 1
+        return st.streak >= self.confirm_frames
+
+    def mark_triggered(self, operator_key: str, *, now_s: float | None = None) -> None:
+        """标记该干员技能已被触发，进入触发后抑振冷却窗口。"""
+        t = time.monotonic() if now_s is None else float(now_s)
+        st = self._states.setdefault(operator_key, _TrackerState())
+        st.streak = 0
+        st.last_seen_s = t
+        st.last_triggered_s = t
+
+    def reset(self, operator_key: str | None = None) -> None:
+        """清空指定干员或全部干员的去抖/冷却状态。"""
+        if operator_key is None:
+            self._states.clear()
+        else:
+            self._states.pop(operator_key, None)

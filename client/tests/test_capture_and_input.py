@@ -331,3 +331,244 @@ def test_adb_touch_chain_and_arknights_tactical_gestures(tmp_path: Path) -> None
     assert sp_pt == mapper.to_device(*ctrl.layout.speed_button)
     assert pa_pt == mapper.to_device(*ctrl.layout.pause_button)
     assert ca_pt == mapper.to_device(*ctrl.layout.cancel_point)
+
+
+def test_deploy_operator_pure_with_pause_calibration_and_diamond_tracking(
+    tmp_path: Path,
+) -> None:
+    from ark_core.perception import TilePosLevel, TilePosProjector
+
+    from client.input import clamp_direction_swipe_720p
+
+    class _SpyTouchBackend:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, tuple[int, ...]]] = []
+
+        @property
+        def name(self) -> str:
+            return "spy_touch"
+
+        def is_available(self) -> bool:
+            return True
+
+        def touch_down(self, contact: int, x: int, y: int) -> None:
+            self.events.append(("down", (contact, x, y)))
+
+        def touch_move(self, contact: int, x: int, y: int) -> None:
+            self.events.append(("move", (contact, x, y)))
+
+        def touch_up(self, contact: int) -> None:
+            self.events.append(("up", (contact,)))
+
+        def tap(self, x: int, y: int, *, hold_ms: int = 40) -> None:
+            del hold_ms
+            self.events.append(("tap", (x, y)))
+
+        def swipe(
+            self,
+            x1: int,
+            y1: int,
+            x2: int,
+            y2: int,
+            *,
+            duration_ms: int = 240,
+            steps: int = 12,
+            hold_end_ms: int = 30,
+        ) -> None:
+            del duration_ms, steps, hold_end_ms
+            self.events.append(("swipe", (x1, y1, x2, y2)))
+
+        def key_press(self, android_keycode: int) -> None:
+            self.events.append(("key", (android_keycode,)))
+
+    tiles = [
+        [{"heightType": 0, "buildableType": 1, "tileKey": "tile_road"} for _ in range(11)]
+        for _ in range(8)
+    ]
+    tiles[5][7] = {"heightType": 1, "buildableType": 2, "tileKey": "tile_wall"}
+    lvl = TilePosLevel.from_dict(
+        {
+            "stageId": "main_01-12",
+            "code": "1-12",
+            "levelId": "obt/main/level_main_01-12",
+            "name": "1-12",
+            "height": 8,
+            "width": 11,
+            "view": [
+                [0.0, -5.6, -8.92],
+                [0.7989417447890186, -6.1, -9.784485156868895],
+            ],
+            "tiles": tiles,
+        }
+    )
+    proj = TilePosProjector(lvl)
+    mapper = CoordinateMapper(1280, 720, 1920, 1080)
+    spy = _SpyTouchBackend()
+    ctrl = ArknightsTouchController(spy, mapper=mapper, sleep_fn=lambda _s: None)
+
+    # 模拟 1080p 抓帧：面板弹出后朝向菱形向右平移 +220px@1080p
+    exp_x_1080, exp_y_1080 = proj.scale_to_resolution(1920, 1080).tile_to_pixel(
+        5, 7, side=True, calibrate_highland_drop=True
+    )
+    shifted_cx = int(round(exp_x_1080 + 220))
+    shifted_cy = int(round(exp_y_1080))
+    diamond_frame = np.full((1080, 1920, 3), 40, dtype=np.uint8)
+    # 中心暗圆盘 + 四向白箭头
+    yy, xx = np.mgrid[shifted_cy - 55 : shifted_cy + 55, shifted_cx - 55 : shifted_cx + 55]
+    ring = ((xx - shifted_cx) ** 2 + (yy - shifted_cy) ** 2) <= 45**2
+    diamond_frame[shifted_cy - 55 : shifted_cy + 55, shifted_cx - 55 : shifted_cx + 55][ring] = (
+        25,
+        25,
+        30,
+    )
+    for ax, ay in (
+        (shifted_cx, shifted_cy - 108),
+        (shifted_cx, shifted_cy + 108),
+        (shifted_cx - 108, shifted_cy),
+        (shifted_cx + 108, shifted_cy),
+    ):
+        diamond_frame[ay - 16 : ay + 16, ax - 16 : ax + 16] = (245, 245, 245)
+
+    res = ctrl.deploy_operator_pure(
+        slot_index=0,
+        row=5,
+        col=7,
+        direction="LEFT",
+        projector=proj,
+        capture_fn=lambda: diamond_frame,
+    )
+    assert res["diamond_detected"] is True
+    assert res["diamond_source"] == "direction_wheel"
+    assert res["paused_toggled"] is True
+
+    # 1. 严格事件序列：暂停 tap -> 一段高台校准 swipe -> 二段真菱形中心 swipe -> 恢复暂停 tap
+    assert [e[0] for e in spy.events] == ["tap", "swipe", "swipe", "tap"]
+    pause_dev = mapper.to_device(*ctrl.layout.pause_button)
+    assert spy.events[0][1] == pause_dev
+    assert spy.events[3][1] == pause_dev
+    # 一段终点为校准后高台像素
+    _, _, s1_end_x, s1_end_y = spy.events[1][1]
+    assert s1_end_x == pytest.approx(exp_x_1080, abs=2.0)
+    assert s1_end_y == pytest.approx(exp_y_1080, abs=2.0)
+    # 二段起点必须跟随视觉检测到的 +220px 真菱形中心，而非旧 tile_xy
+    s2_start_x, s2_start_y, _, _ = spy.events[2][1]
+    assert abs(s2_start_x - shifted_cx) < 12
+    assert abs(s2_start_y - shifted_cy) < 12
+    assert abs(s2_start_x - s1_end_x) > 150
+
+    # 2. 边界内推补偿（col=0 向左滑 / row=0 向上滑，终点绝不越界）
+    s_l, e_l = clamp_direction_swipe_720p((30.0, 360.0), "LEFT", distance_px=260.0)
+    assert s_l[0] > 30.0 and e_l[0] >= 12.0
+    s_u, e_u = clamp_direction_swipe_720p((640.0, 20.0), "UP", distance_px=260.0)
+    assert s_u[1] > 20.0 and e_u[1] >= 12.0
+
+    # 3. 异常时 finally 仍保障触控抬手与暂停恢复
+    fake_lib = _FakeNemuLib(width=1920, height=1080)
+    client = NemuIpcClient(tmp_path, ipc_lib=fake_lib)
+    client.connect()
+    nemu_touch = NemuTouchBackend(client, sleep_fn=lambda _s: None)
+    ctrl_err = ArknightsTouchController(nemu_touch, mapper=mapper, sleep_fn=lambda _s: None)
+
+    def _boom_capture():
+        raise RuntimeError("抓帧中断")
+
+    with pytest.raises(RuntimeError, match="抓帧中断"):
+        ctrl_err.deploy_operator_pure(
+            slot_index=0,
+            row=5,
+            col=7,
+            direction="RIGHT",
+            projector=proj,
+            capture_fn=_boom_capture,
+        )
+    # 末尾必须存在触控抬手与恢复暂停点击（最后一次 tap 的 down -> up）
+    assert fake_lib.touch_events[-1][0] == "up"
+    tap_downs = [e for e in fake_lib.touch_events if e[0] == "down" and (e[3], e[4]) == pause_dev]
+    assert len(tap_downs) == 2
+
+
+def test_deploy_operator_pure_handles_none_and_degenerate_frames() -> None:
+    """capture_fn 返回 None 或退化数组时不抛 ValueError，安全触发 cancel_deploy 并恢复暂停。"""
+
+    class _SpyTouchBackend:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, tuple[int, ...]]] = []
+
+        @property
+        def name(self) -> str:
+            return "spy_touch"
+
+        def is_available(self) -> bool:
+            return True
+
+        def touch_down(self, contact: int, x: int, y: int) -> None:
+            self.events.append(("down", (contact, x, y)))
+
+        def touch_move(self, contact: int, x: int, y: int) -> None:
+            self.events.append(("move", (contact, x, y)))
+
+        def touch_up(self, contact: int) -> None:
+            self.events.append(("up", (contact,)))
+
+        def tap(self, x: int, y: int, *, hold_ms: int = 40) -> None:
+            del hold_ms
+            self.events.append(("tap", (x, y)))
+
+        def swipe(
+            self,
+            x1: int,
+            y1: int,
+            x2: int,
+            y2: int,
+            *,
+            duration_ms: int = 240,
+            steps: int = 12,
+            hold_end_ms: int = 30,
+        ) -> None:
+            del duration_ms, steps, hold_end_ms
+            self.events.append(("swipe", (x1, y1, x2, y2)))
+
+        def key_press(self, android_keycode: int) -> None:
+            self.events.append(("key", (android_keycode,)))
+
+    cam = BattleCameraModel.default_720p(rows=8, cols=12)
+    mapper = CoordinateMapper(1280, 720, 1280, 720)
+    pause_dev = mapper.to_device(1205, 52)
+    cancel_dev = mapper.to_device(80, 120)
+
+    for bad_frame in (None, np.zeros((10,), dtype=np.uint8)):
+        spy = _SpyTouchBackend()
+        ctrl = ArknightsTouchController(spy, mapper=mapper, sleep_fn=lambda _s: None)
+        res = ctrl.deploy_operator_pure(
+            slot_index=0,
+            row=4,
+            col=6,
+            direction="RIGHT",
+            projector=cam,
+            capture_fn=lambda bf=bad_frame: bf,
+            abort_if_diamond_missing=True,
+        )
+        assert res["aborted"] is True
+        assert res["diamond_detected"] is False
+        assert res["diamond_source"] == "missing_aborted"
+        assert [e[0] for e in spy.events] == ["tap", "swipe", "tap", "tap"]
+        assert spy.events[0] == ("tap", pause_dev)
+        assert spy.events[2] == ("tap", cancel_dev)
+        assert spy.events[3] == ("tap", pause_dev)
+
+    # abort_if_diamond_missing=False 时退回先验二段朝向并正常恢复暂停
+    spy_fb = _SpyTouchBackend()
+    ctrl_fb = ArknightsTouchController(spy_fb, mapper=mapper, sleep_fn=lambda _s: None)
+    res_fb = ctrl_fb.deploy_operator_pure(
+        slot_index=0,
+        row=4,
+        col=6,
+        direction="RIGHT",
+        projector=cam,
+        capture_fn=lambda: None,
+        abort_if_diamond_missing=False,
+    )
+    assert res_fb.get("aborted") is None
+    assert res_fb["diamond_detected"] is False
+    assert res_fb["diamond_source"] == "fallback_prior"
+    assert [e[0] for e in spy_fb.events] == ["tap", "swipe", "swipe", "tap"]

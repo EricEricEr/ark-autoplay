@@ -490,3 +490,48 @@ def test_freeze_screen_blocker_takes_precedence() -> None:
     assert sentry.poll() == BLOCKER_SETTLE_LOST  # 画面型双确认消解
     assert [e["kind"] for e in sentry.events()] == [BLOCKER_SETTLE_LOST]
     assert drv.taps == [DISMISS_TAPS[BLOCKER_SETTLE_LOST]]
+
+
+def _mission_accomplished_banner_img(phase: str = "center") -> np.ndarray:
+    """程序化合成「任务完成 MISSION ACCOMPLISHED」横幅（1920x1080）。"""
+    a = _canvas((72, 54, 46))  # 模拟结算转场时略偏暖暗的场景底
+    # 左右侧误导白字块以触发标准 settle_lost 底色条件，验证横幅过滤器必须兜住
+    a[455:545, 190:660] = (230, 230, 230)
+    a[400:560, 1150:1620] = (230, 230, 230)
+    # 中央黑底横幅带（y=365..665，band_dark >= 0.50）
+    a[365:665, :] = (16, 16, 18)
+    if phase == "center":
+        a[430:590, 740:1060] = (242, 242, 242)
+    elif phase == "right":
+        a[420:600, 1120:1580] = (242, 242, 242)
+    else:  # enter
+        a[420:590, 730:920] = (242, 242, 242)
+        a[430:590, 1120:1550] = (242, 242, 242)
+    return a
+
+
+def test_detect_blocker_ignores_mission_accomplished_banner() -> None:
+    """过关横幅在滑入/居中/滑出三种形态下均不得误判为 BLOCKER_SETTLE_LOST。"""
+    from bridge.blocker_watchdog import (
+        _is_mission_accomplished_banner,
+        is_mission_accomplished_banner,
+    )
+
+    assert _is_mission_accomplished_banner is is_mission_accomplished_banner
+    for phase in ("enter", "center", "right"):
+        banner = _mission_accomplished_banner_img(phase)
+        assert is_mission_accomplished_banner(banner) is True
+        assert detect_blocker(banner) is None
+        assert is_mission_accomplished_banner(Image.fromarray(banner)) is True
+        assert detect_blocker(Image.fromarray(banner)) is None
+
+    # 720p 下横幅判定仍有效（PIL 等比缩放），但 detect_blocker 保持仅认 1080p 基线
+    banner_720 = Image.fromarray(_mission_accomplished_banner_img("center")).resize(
+        (1280, 720), Image.Resampling.BILINEAR
+    )
+    assert is_mission_accomplished_banner(banner_720) is True
+    assert detect_blocker(banner_720) is None
+
+    # 负样本不误判为横幅
+    assert is_mission_accomplished_banner(lost_img()) is False
+    assert is_mission_accomplished_banner(win_img()) is False

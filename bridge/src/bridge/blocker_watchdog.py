@@ -209,6 +209,52 @@ def _frame_signature(img: Any) -> np.ndarray:
     return a[::_FREEZE_SIG_STEP, ::_FREEZE_SIG_STEP].astype(np.float32)
 
 
+def is_mission_accomplished_banner(img: Any) -> bool:
+    """判断截屏是否处于过关「任务完成 MISSION ACCOMPLISHED」横幅叠层阶段。
+
+    纯 numpy（非 1080p 时惰性用 PIL）实现，不依赖 cv2。用于防止结算横幅刚滑入、
+    背景尚偏暗时被 `detect_blocker` 误判为 `BLOCKER_SETTLE_LOST`。
+    """
+    if isinstance(img, np.ndarray):
+        a = img
+        if a.ndim != 3 or a.shape[2] < 3 or a.shape[0] <= 0 or a.shape[1] <= 0:
+            return False
+        if (a.shape[1], a.shape[0]) != BASELINE:
+            from PIL import Image  # noqa: PLC0415
+
+            rgb_u8 = np.clip(a[..., :3], 0, 255).astype(np.uint8)
+            resized = Image.fromarray(rgb_u8, mode="RGB").resize(
+                BASELINE, Image.Resampling.BILINEAR
+            )
+            a = np.asarray(resized, dtype=np.int32)
+    else:
+        from PIL import Image  # noqa: PLC0415
+
+        if isinstance(img, Image.Image):
+            pil_img = img
+            if pil_img.size != BASELINE or pil_img.mode != "RGB":
+                pil_img = pil_img.convert("RGB").resize(
+                    BASELINE, Image.Resampling.BILINEAR
+                )
+            a = np.asarray(pil_img, dtype=np.int32)
+        else:
+            a = np.asarray(img, dtype=np.int32)
+            if a.ndim != 3 or a.shape[2] < 3 or (a.shape[1], a.shape[0]) != BASELINE:
+                return False
+
+    rr, gg, bb = a[..., 0], a[..., 1], a[..., 2]
+    white = (rr > 200) & (gg > 200) & (bb > 200)
+    band_dark = float(
+        ((rr[365:665] < 60) & (gg[365:665] < 60) & (bb[365:665] < 60)).mean()
+    )
+    cw_center = float(white[340:670, 720:1080].mean())
+    cw_right = float(white[340:670, 1080:1650].mean())
+    return bool(band_dark >= 0.50 and (cw_center >= 0.12 or cw_right >= 0.18))
+
+
+_is_mission_accomplished_banner = is_mission_accomplished_banner
+
+
 def detect_blocker(img: Any) -> str | None:
     """检测一帧截图命中的阻断器 id，无命中返回 None。
 
@@ -275,7 +321,9 @@ def detect_blocker(img: Any) -> str | None:
                     and left_ok
                     and right_white >= _LOST_AP0_RIGHT_WHITE_MIN
                 )
-                if standard_lost or ap0_lost:
+                if (
+                    standard_lost or ap0_lost
+                ) and not is_mission_accomplished_banner(a):
                     return BLOCKER_SETTLE_LOST
 
     # --- sync_updated：✓ 圆形按钮签名 + 中央灰底白字框（规格驱动）---

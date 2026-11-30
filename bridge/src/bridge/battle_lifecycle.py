@@ -10,7 +10,11 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from bridge.blocker_watchdog import BLOCKER_SETTLE_LOST, detect_blocker
+from bridge.blocker_watchdog import (
+    BLOCKER_SETTLE_LOST,
+    detect_blocker,
+    is_mission_accomplished_banner,
+)
 
 _STATIC_TWO_STAR_SCORE_MIN = 0.965
 """静态定格 2 星结算页模板分下限（实测定格 2 星 0.988~0.998，3 星动画残帧 ~0.922）。"""
@@ -190,7 +194,10 @@ class BattleLifecycleObserver:
         cyan_ratio = third_star_cyan_ratio(normalized, cyan_cfg["roi"])
         scores["third_star_cyan_ratio"] = cyan_ratio
 
-        lost_blocker = detect_blocker(frame) == BLOCKER_SETTLE_LOST
+        lost_blocker = (
+            detect_blocker(frame) == BLOCKER_SETTLE_LOST
+            and not is_mission_accomplished_banner(frame)
+        )
         normal_three_star = (
             matches["result_marker"]
             and matches["stars_3"]

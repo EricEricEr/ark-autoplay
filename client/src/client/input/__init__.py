@@ -14,7 +14,9 @@ from client.input.controller import (
     LOGICAL_720P_SIZE,
     ArknightsTouchController,
     CoordinateMapper,
+    FrameCaptureFn,
     TacticalHudLayout720p,
+    clamp_direction_swipe_720p,
 )
 from client.input.nemu_touch import NemuTouchBackend
 
@@ -27,9 +29,11 @@ __all__ = [
     "CoordinateMapper",
     "Direction",
     "FallbackTouchChain",
+    "FrameCaptureFn",
     "InputError",
     "NemuTouchBackend",
     "TacticalHudLayout720p",
     "TouchBackend",
+    "clamp_direction_swipe_720p",
     "normalize_direction",
 ]

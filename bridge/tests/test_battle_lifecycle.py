@@ -153,3 +153,16 @@ def test_observer_records_in_battle_leak_and_blocks_subsequent_win(tmp_path: Pat
     obs.reset()
     badge_obs = obs.observe(_battle_frame(tpls, hp_leak=False, red_badge=True))
     assert badge_obs.leak_detected is True
+
+
+def test_observer_does_not_mark_mission_accomplished_banner_as_defeat(tmp_path: Path):
+    """「任务完成 MISSION ACCOMPLISHED」横幅叠层帧绝不能被误判为 lost / defeat。"""
+    obs, _ = _build_synthetic_observer(tmp_path)
+    canvas = np.full((1080, 1920, 3), (72, 54, 46), dtype=np.uint8)
+    canvas[455:545, 190:660] = (230, 230, 230)
+    canvas[400:560, 1150:1620] = (230, 230, 230)
+    canvas[365:665, :] = (16, 16, 18)
+    canvas[430:590, 740:1060] = (242, 242, 242)
+    res = obs.observe(Image.fromarray(canvas, mode="RGB"), single_frame=True)
+    assert res.result is None
+    assert res.leak_status != "defeat"

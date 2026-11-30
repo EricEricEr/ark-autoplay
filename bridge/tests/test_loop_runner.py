@@ -950,3 +950,738 @@ def test_opening_speedup_chains_after_first_deploy_without_stealing_tick() -> No
         {"type": "SpeedUp"},
         {"type": "Skill", "name": "芬", "location": [3, 2]},
     ]
+
+
+def test_synthesize_battle_state_passes_dynamic_fields_and_keeps_compat() -> None:
+    """扩展动态字段透传与 emit 继承，同时不传新参数时保持严格向后兼容。"""
+    base = lr_synth(
+        {"costs": 20},
+        ["芬", "阿米娅"],
+        [{"type": "Deploy", "name": "芬", "location": [3, 2], "direction": "Right"}],
+    )
+    assert base["deployed"] == [
+        {"name": "芬", "row": 2, "col": 3, "direction": "Right"}
+    ]
+    assert base["hand"] == [{"name": "阿米娅", "available": True, "cooling": False}]
+    for missing_key in (
+        "unit_limit",
+        "remaining_slots",
+        "max_dp",
+        "battle_seconds",
+        "life",
+    ):
+        assert missing_key not in base
+
+    # keyword-only 透传（含 skill_ready=None 不伪造键）
+    rich = lr_synth(
+        {"costs": 25},
+        ["芬", "阿米娅"],
+        [{"type": "Deploy", "name": "芬", "location": [3, 2], "direction": "Right"}],
+        cost_by_name={"阿米娅": 18},
+        skill_ready_by_name={"芬": None},
+        skill_type_by_name={"芬": "AUTO"},
+        unit_limit=8,
+        max_dp=99,
+        battle_seconds=12.5,
+        life=3,
+    )
+    assert rich["deployed"] == [
+        {
+            "name": "芬",
+            "row": 2,
+            "col": 3,
+            "direction": "Right",
+            "skill_type": "AUTO",
+        }
+    ]
+    assert "skill_ready" not in rich["deployed"][0]
+    assert rich["hand"] == [
+        {"name": "阿米娅", "available": True, "cooling": False, "cost": 18}
+    ]
+    assert rich["unit_limit"] == 8
+    assert rich["remaining_slots"] == 7
+    assert rich["max_dp"] == 99
+    assert rich["battle_seconds"] == 12.5
+    assert rich["life"] == 3
+
+    # 无参重建（模拟 run_ladder_live 二次调 3 参签名）支持从 emit 自动继承
+    rebuilt = lr_synth(
+        rich,
+        ["芬", "阿米娅"],
+        [{"type": "Deploy", "name": "芬", "location": [3, 2], "direction": "Right"}],
+    )
+    assert rebuilt["unit_limit"] == 8
+    assert rebuilt["remaining_slots"] == 7
+    assert rebuilt["max_dp"] == 99
+    assert rebuilt["battle_seconds"] == 12.5
+    assert rebuilt["life"] == 3
+    assert rebuilt["hand"][0]["cost"] == 18
+    assert rebuilt["deployed"][0]["skill_type"] == "AUTO"
+
+
+def test_loop_attaches_visual_skill_ready_only_for_manual_and_advances_battle_seconds() -> (  # noqa: E501
+    None
+):
+    """battle_decision_loop 仅对 MANUAL 检测 skill_ready 并按倍速推进秒数。"""
+    import numpy as np
+
+    dummy_frame = np.zeros((32, 32, 3), dtype=np.uint8)
+    detector_calls: list[list[str]] = []
+
+    def fake_detector(
+        _frame: Any, deployed: list[dict[str, Any]]
+    ) -> dict[str, bool | None]:
+        detector_calls.append([str(d["name"]) for d in deployed])
+        return {str(d["name"]): True for d in deployed}
+
+    ch = _FakeChannel()
+    policy = _FakePolicy(
+        [
+            {
+                "type": "Deploy",
+                "name": "桃金娘",
+                "location": [1, 2],
+                "direction": "Right",
+            },
+            {
+                "type": "Deploy",
+                "name": "风笛",
+                "location": [2, 4],
+                "direction": "Right",
+            },
+            {"type": "SpeedUp"},
+            None,
+        ]
+    )
+    samples = [
+        TickSample(
+            _state(in_battle=True, costs=15, t_ms=1000),
+            frame=dummy_frame,
+            hud_life=3,
+        ),
+        TickSample(_state(costs=9, t_ms=2000), frame=dummy_frame, hud_life=3),
+        TickSample(_state(costs=5, t_ms=3000), frame=dummy_frame, hud_life=3),
+        TickSample(_state(costs=9, t_ms=4000), frame=dummy_frame, hud_life=2),
+    ]
+    stage_meta = {
+        "cost_by_name": {"桃金娘": 8, "风笛": 11},
+        "skill_type_by_name": {"桃金娘": "MANUAL", "风笛": "AUTO"},
+        "unit_limit": 8,
+        "max_dp": 99,
+        "initial_life": 3,
+    }
+    stats = battle_decision_loop(
+        channel=ch,
+        policy=policy,
+        tick_samples=samples,
+        cfg=_cfg(freeze_ticks=0),
+        squad_names=["桃金娘", "风笛"],
+        stage_meta=stage_meta,
+        skill_ready_detector=fake_detector,
+    )
+    assert stats.actions_sent == 3
+    # 拍 2（仅桃金娘在场）和拍 3/4（桃金娘+风笛在场），风笛为 AUTO 绝不入视觉检测
+    assert detector_calls == [["桃金娘"], ["桃金娘"], ["桃金娘"]]
+    last_state = policy.states[-1]
+    by_name = {d["name"]: d for d in last_state["deployed"]}
+    assert by_name["桃金娘"]["skill_ready"] is True
+    assert "skill_ready" not in by_name["风笛"]
+    assert last_state["unit_limit"] == 8
+    assert last_state["remaining_slots"] == 6
+    assert last_state["life"] == 2
+    # 1000->2000 (1X=+1s), 2000->3000 (1X=+1s, 拍3开2X), 3000->4000 (2X=+2s) => 4.0s
+    assert last_state["battle_seconds"] == pytest.approx(4.0, abs=1e-6)
+
+
+def test_ghost_deploy_allows_on_field_vanguard_dp_gain_and_potential_discount() -> None:
+    """部署前已在场先锋自动回费 + 潜能减费不误回滚；真未落位与首拍芬仍精确回滚。"""
+    from bridge.loop_runner import _is_unspent_ghost_deploy
+
+    # 1. 场上已有芬 (S1 +6 DP)，部署新干员含潜能减费容差时不误回滚
+    ch = _FakeChannel()
+    deploy_fang = {
+        "type": "Deploy",
+        "name": "芬",
+        "location": [1, 1],
+        "direction": "Right",
+    }
+    deploy_second = {
+        "type": "Deploy",
+        "name": "阿米娅",
+        "location": [3, 2],
+        "direction": "Right",
+    }
+    policy = _FakePolicy([deploy_fang, deploy_second, None])
+    samples = [
+        TickSample(_state(in_battle=True, costs=15, t_ms=1000)),
+        # 芬真实落位：15 + 1.0 - 10 = 6
+        TickSample(_state(costs=6, t_ms=2000)),
+        # 部署阿米娅(10费, 潜能容差2 -> 最少8费)，期间芬回费+6 -> 实测 7
+        TickSample(_state(costs=7, t_ms=3500)),
+    ]
+    stats = battle_decision_loop(
+        channel=ch,
+        policy=policy,
+        tick_samples=samples,
+        cfg=_cfg(freeze_ticks=0),
+        squad_names=["芬", "阿米娅"],
+        stage_meta={
+            "cost_by_name": {"芬": 10, "阿米娅": 10},
+            "vanguard_dp_gain_by_name": {"芬": 6.0},
+        },
+    )
+    assert stats.unverified_deploys_reverted == 0
+    assert stats.actions_sent == 2
+
+    # 2. 即使有芬 +6 DP，若 costs 从 6 涨到 14，仍确认是真幽灵部署并回滚
+    assert (
+        _is_unspent_ghost_deploy(
+            {
+                "action": deploy_second,
+                "prev_costs": 6,
+                "prev_t_ms": 2000,
+                "in_2x": False,
+                "expected_cost": 10,
+                "vanguard_dp_gain": 6.0,
+            },
+            {"synthesized": True, "costs": 14, "t_ms": 3500},
+            1.5,
+        )
+        is True
+    )
+
+    # 3. 3 费干员（min_actual=1 <= margin=1.5）：未扣费回滚，实扣不误回滚
+    assert (
+        _is_unspent_ghost_deploy(
+            {
+                "action": {"type": "Deploy", "name": "Lancet-2", "location": [2, 2]},
+                "prev_costs": 10.0,
+                "prev_t_ms": 1000,
+                "in_2x": False,
+                "expected_cost": 3.0,
+                "potential_cost_tolerance": 2.0,
+            },
+            {"synthesized": True, "costs": 11.0, "t_ms": 2000},
+            1.5,
+        )
+        is True
+    )
+    assert (
+        _is_unspent_ghost_deploy(
+            {
+                "action": {"type": "Deploy", "name": "Lancet-2", "location": [2, 2]},
+                "prev_costs": 10.0,
+                "prev_t_ms": 1000,
+                "in_2x": False,
+                "expected_cost": 3.0,
+                "potential_cost_tolerance": 2.0,
+            },
+            {"synthesized": True, "costs": 10.0, "t_ms": 2000},
+            1.5,
+        )
+        is False
+    )
+    # min_actual_cost == 0.0 时安全跳过 DP 幽灵核验
+    assert (
+        _is_unspent_ghost_deploy(
+            {
+                "action": {"type": "Deploy", "name": "THRM-EX", "location": [2, 2]},
+                "prev_costs": 10.0,
+                "prev_t_ms": 1000,
+                "in_2x": False,
+                "expected_cost": 2.0,
+                "potential_cost_tolerance": 2.0,
+            },
+            {"synthesized": True, "costs": 11.0, "t_ms": 2000},
+            1.5,
+        )
+        is False
+    )
+
+    # 4. max_dp=99 满费区先扣费再回满至 99 不误回滚；低 DP 同条件真幽灵仍精确回滚
+    assert (
+        _is_unspent_ghost_deploy(
+            {
+                "action": {"type": "Deploy", "name": "Melantha", "location": [2, 2]},
+                "prev_costs": 95.0,
+                "prev_t_ms": 1000,
+                "in_2x": False,
+                "expected_cost": 6.0,
+                "vanguard_dp_gain": 6.0,
+                "potential_cost_tolerance": 2.0,
+                "max_dp": 99.0,
+            },
+            {"synthesized": True, "costs": 99.0, "t_ms": 5000, "max_dp": 99.0},
+            1.5,
+        )
+        is False
+    )
+    assert (
+        _is_unspent_ghost_deploy(
+            {
+                "action": {"type": "Deploy", "name": "Melantha", "location": [2, 2]},
+                "prev_costs": 10.0,
+                "prev_t_ms": 1000,
+                "in_2x": False,
+                "expected_cost": 6.0,
+                "vanguard_dp_gain": 6.0,
+                "potential_cost_tolerance": 2.0,
+                "max_dp": 99.0,
+            },
+            {"synthesized": True, "costs": 17.0, "t_ms": 2000, "max_dp": 99.0},
+            1.5,
+        )
+        is True
+    )
+
+
+def test_skill_ready_detector_mark_triggered_closes_cooldown_loop() -> None:
+    """Skill 发送成功后必须触发 skill_ready_detector.mark_triggered 进入冷却抑振。"""
+    import numpy as np
+
+    from bridge.loop_runner import MilestoneStage, _build_stage_visual_detectors
+
+    # 1. _build_stage_visual_detectors 暴露 mark_triggered 且显式传 in_battle=True
+    stage = MilestoneStage(
+        stage_id="main_04-03",
+        stage_code="4-3",
+        ref_job_id=1,
+        ref_episode_dir="",
+        total_proxy=1,
+        opers=[{"name": "桃金娘", "skill_type": "MANUAL"}],
+    )
+    _, real_detector = _build_stage_visual_detectors(stage, None)
+    assert real_detector is not None
+    assert callable(getattr(real_detector, "mark_triggered", None))
+
+    # 2. 发送 Skill 后立即调用 mark_triggered，下一拍屏蔽 skill_ready
+    class _SpyCooldownDetector:
+        def __init__(self) -> None:
+            self.triggered_names: list[str] = []
+            self.cooling = False
+
+        def __call__(
+            self, _frame: Any, deployed: list[dict[str, Any]]
+        ) -> dict[str, bool | None]:
+            return {str(d["name"]): (not self.cooling) for d in deployed}
+
+        def mark_triggered(self, operator_name: str) -> None:
+            self.triggered_names.append(operator_name)
+            self.cooling = True
+
+    det = _SpyCooldownDetector()
+    dummy_frame = np.zeros((32, 32, 3), dtype=np.uint8)
+    ch = _FakeChannel()
+    policy = _FakePolicy(
+        [
+            {"type": "Deploy", "name": "芬", "location": [3, 2], "direction": "Right"},
+            {"type": "Skill", "name": "芬"},
+            None,
+        ]
+    )
+    samples = [
+        TickSample(_state(in_battle=True, costs=15, t_ms=1000), frame=dummy_frame),
+        TickSample(_state(costs=5, t_ms=2000), frame=dummy_frame),
+        TickSample(_state(costs=7, t_ms=3000), frame=dummy_frame),
+    ]
+    stats = battle_decision_loop(
+        channel=ch,
+        policy=policy,
+        tick_samples=samples,
+        cfg=_cfg(freeze_ticks=0),
+        squad_names=["芬"],
+        stage_meta={"cost_by_name": {"芬": 10}, "skill_type_by_name": {"芬": "MANUAL"}},
+        skill_ready_detector=det,
+    )
+    assert stats.actions_sent == 2
+    assert det.triggered_names == ["芬"]
+    # 第 2 拍（发 Skill 前）就绪为 True；第 3 拍（mark_triggered 之后）被抑振为 False
+    assert policy.states[1]["deployed"][0]["skill_ready"] is True
+    assert policy.states[2]["deployed"][0]["skill_ready"] is False
+
+
+def test_make_channel_bogus_contract_and_pure_touch_cfg_forwarding(
+    tmp_path: Path,
+) -> None:
+    """make_channel 未知模式抛 ValueError；pure_touch 自动加载 driver._cfg。"""
+    drv = _FakeDriver()
+    with pytest.raises(ValueError, match="channel_mode"):
+        make_channel("bogus", drv, "0-1", 15.0, 10.0)  # type: ignore[arg-type]
+
+    tile_dir = tmp_path / "resource" / "Arknights-Tile-Pos"
+    tile_dir.mkdir(parents=True)
+    (tile_dir / "main_00-01-obt-main-level_main_00-01.json").write_text(
+        json.dumps(
+            {
+                "stageId": "main_00-01",
+                "code": "0-1",
+                "levelId": "obt/main/level_main_00-01",
+                "name": "0-1",
+                "height": 6,
+                "width": 9,
+                "view": [[0.0, -4.0, -7.5], [0.5, -4.5, -8.2]],
+                "tiles": [
+                    [{"heightType": 0, "buildableType": 1}] * 9 for _ in range(6)
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    drv._cfg = {  # type: ignore[attr-defined]
+        "maa_dir": str(tmp_path),
+        "package_name": "com.example.local",
+        "device_width": 1600,
+        "device_height": 900,
+    }
+    ch = make_channel("pure_touch", drv, "0-1", 15.0, 10.0)  # type: ignore[arg-type]
+    assert ch._device_width == 1600 and ch._device_height == 900  # type: ignore[attr-defined]
+    proj = ch._ensure_projector()  # type: ignore[attr-defined]
+    assert proj.level.stage_id == "main_00-01"
+
+
+def test_action_timeout_defaults_finite_and_stops_stalled_channel() -> None:
+    """LoopRunConfig/LoopRunner 默认有限超时；传 0.0 钳位并超时后 stop()。"""
+    from bridge.loop_runner import DEFAULT_ACTION_TIMEOUT_S, LoopRunner
+
+    cfg = _cfg()
+    assert cfg.action_timeout_s == DEFAULT_ACTION_TIMEOUT_S and cfg.action_timeout_s > 0
+    assert (
+        LoopRunner.act_timeout_s == DEFAULT_ACTION_TIMEOUT_S
+        and LoopRunner.act_timeout_s > 0
+    )
+
+    class _StallDriver(_FakeDriver):
+        def __init__(self) -> None:
+            super().__init__()
+            self.wait_timeouts: list[float] = []
+            self.stop_calls = 0
+
+        def wait_chain(self, timeout_s: float, mark: int | None = None) -> ChainResult:
+            self.wait_timeouts.append(timeout_s)
+            self.wait_chain_calls.append(mark)
+            return ChainResult(False, None)
+
+        def stop(self) -> bool:
+            self.stop_calls += 1
+            return True
+
+    drv = _StallDriver()
+    ch = MaaAppendPerActionChannel(drv, "0-1", 0.0, 0.0)  # type: ignore[arg-type]
+    assert ch.push_actions([_DEPLOY]) is False
+    assert drv.wait_timeouts == [DEFAULT_ACTION_TIMEOUT_S]
+    assert drv.stop_calls == 1
+
+
+def test_loop_runner_run_stage_passes_pure_touch_cfg_to_make_channel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LoopRunner._run_stage 在 pure_touch 下同源透传配置参数。"""
+    import bridge.loop_runner as lr
+    from bridge.episode_writer import EpisodeWriter
+    from bridge.loop_runner import LoopConfig, LoopRunner, LoopStats, MilestoneStage
+
+    tile_dir = tmp_path / "maa" / "resource" / "Arknights-Tile-Pos"
+    tile_dir.mkdir(parents=True)
+    (tile_dir / "main_00-01-obt-main-level_main_00-01.json").write_text(
+        json.dumps(
+            {
+                "stageId": "main_00-01",
+                "code": "0-1",
+                "levelId": "obt/main/level_main_00-01",
+                "name": "0-1",
+                "height": 6,
+                "width": 9,
+                "view": [[0.0, -4.0, -7.5], [0.5, -4.5, -8.2]],
+                "tiles": [
+                    [{"heightType": 0, "buildableType": 1}] * 9 for _ in range(6)
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _RunStageDriver(_FakeDriver):
+        def __init__(self) -> None:
+            super().__init__()
+            self._cfg = {
+                "maa_dir": str(tmp_path / "maa"),
+                "package_name": "com.example.local",
+                "device_width": 1600,
+                "device_height": 900,
+            }
+
+        def append_copilot(self, *_a: Any, **_kw: Any) -> int:
+            return 1
+
+        def start(self) -> bool:
+            super().start()
+            self.post("TaskChainCompleted", {"taskid": 1})
+            self._running = False
+            return True
+
+        def stop(self) -> bool:
+            return True
+
+    class _StubSentry:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def count(self) -> int:
+            return 0
+
+        def set_battle_active(self, _active: bool) -> None:
+            pass
+
+        def poll(self) -> None:
+            return None
+
+        def hits_since(self, *_a: Any) -> list[Any]:
+            return []
+
+        def events(self) -> list[Any]:
+            return []
+
+    class _StubLogger:
+        shots_dropped_black = 0
+
+        def __init__(self, _drv: Any, run_dir: Path, **_kw: Any) -> None:
+            self._shots = Path(run_dir) / "shots"
+            self._shots.mkdir(parents=True, exist_ok=True)
+
+        def start(self) -> None:
+            pass
+
+        def set_active(self, _active: bool) -> None:
+            pass
+
+        def snap(self, tag: str) -> str:
+            (self._shots / f"000_{tag}.png").write_bytes(b"stub")
+            return "dropped"
+
+        def stop(self) -> None:
+            pass
+
+    class _StubObserver:
+        leak_detected = False
+
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+    captured_make_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    orig_make_channel = lr.make_channel
+
+    def _spy_make_channel(*args: Any, **kwargs: Any) -> Any:
+        captured_make_calls.append((args, kwargs))
+        return orig_make_channel(*args, **kwargs)
+
+    monkeypatch.setattr(lr, "ensure_home", lambda *_a, **_kw: True)
+    monkeypatch.setattr(lr, "navigate_only", lambda *_a, **_kw: True)
+    monkeypatch.setattr(lr, "wait_idle", lambda *_a, **_kw: True)
+    monkeypatch.setattr(lr, "wait_settle", lambda *_a, **_kw: True)
+    monkeypatch.setattr(lr, "BlockerSentry", _StubSentry)
+    monkeypatch.setattr(lr, "StateLogger", _StubLogger)
+    monkeypatch.setattr(lr, "BattleLifecycleObserver", _StubObserver)
+    monkeypatch.setattr(lr, "make_channel", _spy_make_channel)
+    monkeypatch.setattr(lr, "maa_tick_stream", lambda **_kw: iter(()))
+    monkeypatch.setattr(
+        lr,
+        "battle_decision_loop",
+        lambda **_kw: LoopStats(terminal_cause="stream_end"),
+    )
+
+    work = tmp_path / "work"
+    (work / "tmp" / "maa_jobs").mkdir(parents=True)
+    runner = LoopRunner.__new__(LoopRunner)
+    runner._work = work
+    runner._driver = _RunStageDriver()  # type: ignore[assignment]
+    runner._brief_check = None
+    runner._writer = EpisodeWriter(work)
+    stage = MilestoneStage(
+        stage_id="main_00-01",
+        stage_code="0-1",
+        ref_job_id=1,
+        ref_episode_dir="",
+        total_proxy=1,
+        opers=[{"name": "芬", "skill": 1, "cost": 10, "skill_type": "AUTO"}],
+    )
+    runner._cfg = LoopConfig(
+        run=_cfg(channel_mode="pure_touch"),
+        stages=[stage],
+    )
+
+    summary = runner._run_stage(stage, _FakePolicy([]))
+    assert summary["ok"] is True
+    assert len(captured_make_calls) == 1
+    args, kwargs = captured_make_calls[0]
+    assert args[0] == "pure_touch"
+    assert Path(kwargs["tile_pos_dirs"][0]) == tile_dir
+    assert kwargs["package_name"] == "com.example.local"
+    assert kwargs["device_width"] == 1600
+    assert kwargs["device_height"] == 900
+
+
+def test_loop_runner_resolution_cfg_and_frame_sync_no_extra_screencap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LoopRunner 解析 resolution 配置且 decision_loop 零额外抓帧同步分辨率。"""
+    import numpy as np
+
+    import bridge.loop_runner as lr
+    from bridge.episode_writer import EpisodeWriter
+    from bridge.loop_runner import LoopConfig, LoopRunner, LoopStats, MilestoneStage
+    from bridge.pure_action_channel import PurePythonActionChannel
+
+    class _CfgDriver(_FakeDriver):
+        def __init__(self, cfg_dict: dict[str, Any]) -> None:
+            super().__init__()
+            self._cfg = cfg_dict
+
+        def append_copilot(self, *_a: Any, **_kw: Any) -> int:
+            return 1
+
+        def start(self) -> bool:
+            super().start()
+            self.post("TaskChainCompleted", {"taskid": 1})
+            self._running = False
+            return True
+
+        def stop(self) -> bool:
+            return True
+
+    class _StubSentry:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def count(self) -> int:
+            return 0
+
+        def set_battle_active(self, _active: bool) -> None:
+            pass
+
+        def poll(self) -> None:
+            return None
+
+        def hits_since(self, *_a: Any) -> list[Any]:
+            return []
+
+        def events(self) -> list[Any]:
+            return []
+
+    class _StubLogger:
+        shots_dropped_black = 0
+
+        def __init__(self, _drv: Any, run_dir: Path, **_kw: Any) -> None:
+            self._shots = Path(run_dir) / "shots"
+            self._shots.mkdir(parents=True, exist_ok=True)
+
+        def start(self) -> None:
+            pass
+
+        def set_active(self, _active: bool) -> None:
+            pass
+
+        def snap(self, tag: str) -> str:
+            (self._shots / f"000_{tag}.png").write_bytes(b"stub")
+            return "dropped"
+
+        def stop(self) -> None:
+            pass
+
+    class _StubObserver:
+        leak_detected = False
+
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+    monkeypatch.setattr(lr, "ensure_home", lambda *_a, **_kw: True)
+    monkeypatch.setattr(lr, "navigate_only", lambda *_a, **_kw: True)
+    monkeypatch.setattr(lr, "wait_idle", lambda *_a, **_kw: True)
+    monkeypatch.setattr(lr, "wait_settle", lambda *_a, **_kw: True)
+    monkeypatch.setattr(lr, "BlockerSentry", _StubSentry)
+    monkeypatch.setattr(lr, "StateLogger", _StubLogger)
+    monkeypatch.setattr(lr, "BattleLifecycleObserver", _StubObserver)
+    monkeypatch.setattr(lr, "maa_tick_stream", lambda **_kw: iter(()))
+    monkeypatch.setattr(
+        lr,
+        "battle_decision_loop",
+        lambda **_kw: LoopStats(terminal_cause="stream_end"),
+    )
+
+    captured_make_calls: list[dict[str, Any]] = []
+    orig_make_channel = lr.make_channel
+
+    def _spy_make_channel(*args: Any, **kwargs: Any) -> Any:
+        captured_make_calls.append(dict(kwargs))
+        return orig_make_channel(*args, **kwargs)
+
+    monkeypatch.setattr(lr, "make_channel", _spy_make_channel)
+
+    for idx, res_cfg in enumerate(({"width": 1280, "height": 720}, "1280x720")):
+        captured_make_calls.clear()
+        work = tmp_path / f"work_{idx}"
+        (work / "tmp" / "maa_jobs").mkdir(parents=True, exist_ok=True)
+        runner = LoopRunner.__new__(LoopRunner)
+        runner._work = work
+        runner._driver = _CfgDriver(  # type: ignore[assignment]
+            {"maa_dir": str(tmp_path / "maa"), "resolution": res_cfg}
+        )
+        runner._brief_check = None
+        runner._writer = EpisodeWriter(work)
+        stage = MilestoneStage(
+            stage_id="main_00-01",
+            stage_code="0-1",
+            ref_job_id=1,
+            ref_episode_dir="",
+            total_proxy=1,
+            opers=[{"name": "芬", "skill": 1}],
+        )
+        runner._cfg = LoopConfig(
+            run=_cfg(channel_mode="pure_touch"),
+            stages=[stage],
+        )
+        summary = runner._run_stage(stage, _FakePolicy([]))
+        assert summary["ok"] is True
+        assert captured_make_calls[0]["device_width"] == 1280
+        assert captured_make_calls[0]["device_height"] == 720
+
+    # 2. battle_decision_loop 喂入 sample.frame 同步通道，零额外 screencap
+    ops: list[tuple[str, tuple[int, ...]]] = []
+    cap_calls = {"n": 0}
+    frame_720 = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    class _TouchDrv:
+        _cfg: dict[str, Any] = {}
+
+        def tap(self, x: int, y: int) -> None:
+            ops.append(("tap", (x, y)))
+
+        def swipe(
+            self, x1: int, y1: int, x2: int, y2: int, *, duration_ms: int = 240
+        ) -> None:
+            del duration_ms
+            ops.append(("swipe", (x1, y1, x2, y2)))
+
+        def screencap(self) -> np.ndarray:
+            cap_calls["n"] += 1
+            return frame_720
+
+    ch = PurePythonActionChannel("0-1", driver=_TouchDrv())
+    assert ch._resolution_explicit is False
+    assert (ch._device_width, ch._device_height) == (1920, 1080)
+
+    policy = _FakePolicy([{"type": "SpeedUp"}, None])
+    samples = [TickSample(_state(in_battle=True, costs=10), frame=frame_720)]
+    stats = battle_decision_loop(
+        channel=ch,
+        policy=policy,
+        tick_samples=samples,
+        cfg=_cfg(freeze_ticks=0),
+        squad_names=["芬"],
+    )
+    assert stats.actions_sent == 1
+    assert cap_calls["n"] == 0  # 零额外截屏开销
+    assert (ch._device_width, ch._device_height) == (1280, 720)
+    assert ch._resolution_adapted is True
+    assert ops == [("tap", (1108, 52))]

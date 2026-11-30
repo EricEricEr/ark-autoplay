@@ -65,7 +65,16 @@ _HAND_FIELDS = (
     "rect",
     "is_usual_location",
 )
-_DEPLOYED_FIELDS = ("name", "role", "role_id", "row", "col")
+_DEPLOYED_FIELDS = (
+    "name",
+    "role",
+    "role_id",
+    "row",
+    "col",
+    "direction",
+    "skill_ready",
+    "skill_type",
+)
 
 
 def _pick(src: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:

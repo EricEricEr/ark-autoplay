@@ -157,3 +157,38 @@ def test_summarize_nonzero_in_any_single_record_sets_has_flag() -> None:
     assert s["has_kills"] is True
     assert s["costs_range"] == [0, 5]
     assert s["kills_range"] == [0, 2]
+
+
+def test_record_preserves_skill_ready_and_skill_type_when_present() -> None:
+    """deployed 含 direction/skill_ready/skill_type 时按白名单透传；缺失绝不补 None。"""
+    details = {
+        "deployed": [
+            {
+                "name": "桃金娘",
+                "role": "Pioneer_Bear",
+                "role_id": 5,
+                "row": 2,
+                "col": 1,
+                "direction": "Right",
+                "skill_ready": True,
+                "skill_type": "MANUAL",
+                "extra_secret": "drop_me",
+            },
+            {"name": "芬", "row": 3, "col": 4},
+        ]
+    }
+    rec = battle_state_to_record(details, t_ms=500)
+    d0, d1 = rec["deployed"]
+    assert d0 == {
+        "name": "桃金娘",
+        "role": "Pioneer_Bear",
+        "role_id": 5,
+        "row": 2,
+        "col": 1,
+        "direction": "Right",
+        "skill_ready": True,
+        "skill_type": "MANUAL",
+    }
+    assert d1 == {"name": "芬", "row": 3, "col": 4}
+    assert "skill_ready" not in d1
+    assert "skill_type" not in d1

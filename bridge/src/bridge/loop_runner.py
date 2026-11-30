@@ -76,6 +76,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import numbers
 import os
 import shutil
@@ -118,6 +119,9 @@ _EVENT_DRAIN_S = 0.03
 _IDLE_RESTART_WAIT_S = 30.0
 """空闲恢复时 start() 失败后等待 idle 再重试的上限（秒），与 navigate_only 同款。"""
 
+DEFAULT_ACTION_TIMEOUT_S: float = 10.0
+"""单步动作链默认有限超时（秒），严禁回落为 0 或无限死等。"""
+
 
 # ---------------------------------------------------------------------------
 # 配置
@@ -146,6 +150,8 @@ class LoopRunConfig:
     """是否启用待核验部署机制（下一帧核验 DP 真实扣减，回滚未落位幽灵部署）。"""
     deploy_dp_margin: float = 1.5
     """DP 核验容差：new_costs >= min(99, prev_costs + regen) - margin 判未扣费。"""
+    action_timeout_s: float = DEFAULT_ACTION_TIMEOUT_S
+    """SingleStep 动作链默认回收上限（秒，非正数时将由运行时收敛至默认有限值）。"""
 
 
 @dataclass
@@ -199,6 +205,7 @@ def load_loop_config(path: str | Path) -> LoopConfig:
         freeze_ticks=int(r.get("freeze_ticks", 0)),
         verify_deploy_dp=bool(r.get("verify_deploy_dp", True)),
         deploy_dp_margin=float(r.get("deploy_dp_margin", 1.5)),
+        action_timeout_s=float(r.get("action_timeout_s", DEFAULT_ACTION_TIMEOUT_S)),
     )
     stages = []
     for s in raw.get("stages") or []:
@@ -311,6 +318,9 @@ class TickSample:
     leak_status: str = "unknown"
     leak_detected: bool = False
     three_star_confirmed: bool = False
+    frame: Any | None = None
+    hud_life: int | None = None
+    hud_cost: int | None = None
 
 
 @dataclass
@@ -385,26 +395,36 @@ def synthesize_battle_state(
     emit: dict[str, Any],
     squad_names: list[str],
     history: list[dict[str, Any]],
+    *,
+    cost_by_name: dict[str, int | float] | None = None,
+    skill_ready_by_name: dict[str, bool | None] | None = None,
+    skill_type_by_name: dict[str, str | None] | None = None,
+    unit_limit: int | None = None,
+    max_dp: int | float | None = None,
+    battle_seconds: float | None = None,
+    life: int | None = None,
 ) -> dict[str, Any]:
     """原始心跳快照 + 编队名册 + 已下发动作台账 → 喂给模型的完整状态。
 
-    为什么需要它（诚实口径）：Output 心跳链上的 hand/deployed 恒为空列表
-    （上游不刷新，见 ``_vitals_sig`` 说明），直接喂模型会让 deploy/skill
-    全部被合法性层判死。桥侧按**自己下发的动作台账**推导：
-
-    - ``hand`` = 编队中尚未部署的干员（available=True、cost 缺失——core 的
-      口径是缺 cost 按可负担处理；真正在 CD / 阵亡离场无法感知，由 MAA 侧
-      Deploy 动作自等待兜底，见 :class:`MaaAppendPerActionChannel` 动作链
-      自等待语义）；
-    - ``deployed`` = 台账里 Deploy 且未 Retreat 的在场干员条目，记录最近一次
-      ``Deploy`` 转换后的 ``row``/``col``（MAA ``location=[col, row]``）及非空
-      字符串 ``direction``；未带合法 ``location`` 时退回 ``{"name": n}``；
-    - Retreat 后的干员从在场台账移除，并按 ``cooling=True`` 放回 hand
-      （保守：不再怂恿重部署）。
-
-    此外把 ``in_battle`` 强制置 True：**开闸判断已由 battle_decision_loop
-    的数值鲜活度完成**，喂给模型时战斗必然在进行中。
+    保持前 3 个位置参数完全向后兼容，并支持通过 keyword-only 参数或从 ``emit``
+    透传 ``skill_ready``/``skill_type``/``hand[].cost``/``unit_limit``/
+    ``remaining_slots``/``max_dp``/``battle_seconds``/``life``（缺失或 ``None`` 时
+    绝不伪造写入键）。
     """
+    emit_dep_meta: dict[str, dict[str, Any]] = {}
+    for item in emit.get("deployed") or ():
+        if isinstance(item, dict) and item.get("name"):
+            emit_dep_meta[str(item["name"])] = item
+
+    emit_hand_cost: dict[str, int | float] = {}
+    for item in emit.get("hand") or ():
+        if isinstance(item, dict) and item.get("name"):
+            raw_c = item.get("cost")
+            if isinstance(raw_c, numbers.Real) and not isinstance(raw_c, bool):
+                emit_hand_cost[str(item["name"])] = (
+                    int(raw_c) if isinstance(raw_c, numbers.Integral) else float(raw_c)
+                )
+
     deployed_by_name: dict[str, dict[str, Any]] = {}
     speedup_toggles = 0
     for act in history:
@@ -425,18 +445,47 @@ def synthesize_battle_state(
             direction = act.get("direction")
             if isinstance(direction, str) and direction:
                 entry["direction"] = str(direction)
+
+            sk_type: Any = (
+                skill_type_by_name[name]
+                if skill_type_by_name is not None and name in skill_type_by_name
+                else emit_dep_meta.get(name, {}).get("skill_type")
+            )
+            if isinstance(sk_type, str) and sk_type.strip():
+                entry["skill_type"] = sk_type.strip()
+
+            sk_ready: Any = (
+                skill_ready_by_name[name]
+                if skill_ready_by_name is not None and name in skill_ready_by_name
+                else emit_dep_meta.get(name, {}).get("skill_ready")
+            )
+            if isinstance(sk_ready, bool):
+                entry["skill_ready"] = sk_ready
+
             deployed_by_name[name] = entry
         elif atype == "Retreat":
             deployed_by_name.pop(name, None)
-    hand = [
-        {
+
+    hand: list[dict[str, Any]] = []
+    for n in squad_names:
+        if n in deployed_by_name:
+            continue
+        card: dict[str, Any] = {
             "name": n,
             "available": True,
             "cooling": _was_retreated(n, history),
         }
-        for n in squad_names
-        if n not in deployed_by_name
-    ]
+        c_val: Any = (
+            cost_by_name[n]
+            if cost_by_name is not None and n in cost_by_name
+            else emit_hand_cost.get(n)
+        )
+        if isinstance(c_val, numbers.Real) and not isinstance(c_val, bool):
+            card["cost"] = (
+                int(c_val) if isinstance(c_val, numbers.Integral) else float(c_val)
+            )
+        hand.append(card)
+
     deployed = list(deployed_by_name.values())
     out: dict[str, Any] = {
         **emit,
@@ -449,6 +498,54 @@ def synthesize_battle_state(
         out["in_speedup"] = bool(emit.get("in_speedup", False)) ^ (
             speedup_toggles % 2 == 1
         )
+
+    ul_val = unit_limit if unit_limit is not None else emit.get("unit_limit")
+    if (
+        isinstance(ul_val, numbers.Integral)
+        and not isinstance(ul_val, bool)
+        and int(ul_val) > 0
+    ):
+        out["unit_limit"] = int(ul_val)
+        out["remaining_slots"] = max(0, int(ul_val) - len(deployed))
+    else:
+        raw_rem = emit.get("remaining_slots")
+        if (
+            isinstance(raw_rem, numbers.Integral)
+            and not isinstance(raw_rem, bool)
+            and int(raw_rem) >= 0
+        ):
+            out["remaining_slots"] = int(raw_rem)
+
+    mdp_val = max_dp if max_dp is not None else emit.get("max_dp")
+    if (
+        isinstance(mdp_val, numbers.Real)
+        and not isinstance(mdp_val, bool)
+        and math.isfinite(float(mdp_val))
+        and float(mdp_val) > 0.0
+    ):
+        out["max_dp"] = (
+            int(mdp_val) if isinstance(mdp_val, numbers.Integral) else float(mdp_val)
+        )
+
+    bsec_val = (
+        battle_seconds if battle_seconds is not None else emit.get("battle_seconds")
+    )
+    if (
+        isinstance(bsec_val, numbers.Real)
+        and not isinstance(bsec_val, bool)
+        and math.isfinite(float(bsec_val))
+        and float(bsec_val) >= 0.0
+    ):
+        out["battle_seconds"] = float(bsec_val)
+
+    life_val = life if life is not None else emit.get("life")
+    if (
+        isinstance(life_val, numbers.Integral)
+        and not isinstance(life_val, bool)
+        and int(life_val) >= 0
+    ):
+        out["life"] = int(life_val)
+
     return out
 
 
@@ -502,9 +599,21 @@ def attach_deployed_location(
 
 
 def _is_unspent_ghost_deploy(
-    pending: dict[str, Any], state: dict[str, Any], margin: float
+    pending: dict[str, Any],
+    state: dict[str, Any],
+    margin: float,
+    *,
+    cost_overrides: dict[str, int | float] | None = None,
+    vanguard_dp_gain: float = 0.0,
+    potential_cost_tolerance: float = 2.0,
+    max_dp: float = 99.0,
 ) -> bool:
-    """核验上一拍已下发的 ``Deploy`` 在紧接下一帧是否完全未扣部署费（幽灵部署）。"""
+    """核验上一拍已下发的 ``Deploy`` 在紧接下一帧是否完全未扣部署费（幽灵部署）。
+
+    已考虑：
+    1. 部署前已在场先锋自动回费脉冲（``vanguard_dp_gain``）；
+    2. 潜能减费容差（``potential_cost_tolerance``）与低费机器人容差。
+    """
     # 若上游提供了非合成的鲜活在场列表，优先以真实在场名册为准
     if not state.get("synthesized"):
         raw_deployed = state.get("deployed")
@@ -531,10 +640,74 @@ def _is_unspent_ghost_deploy(
         return False
     if int(new_t_ms) < int(prev_t_ms):
         return False
+
+    op_name = str((pending.get("action") or {}).get("name") or "")
+    exp_cost_raw: Any = (
+        cost_overrides.get(op_name)
+        if cost_overrides is not None and op_name in cost_overrides
+        else pending.get("expected_cost")
+    )
+    exp_cost: float | None = (
+        float(exp_cost_raw)
+        if isinstance(exp_cost_raw, numbers.Real) and not isinstance(exp_cost_raw, bool)
+        else None
+    )
+
+    extra_dp = max(
+        0.0,
+        float(vanguard_dp_gain),
+        float(pending.get("vanguard_dp_gain") or 0.0),
+        float(state.get("vanguard_dp_gain") or 0.0),
+    )
+
+    cap_raw = (
+        state.get("max_dp")
+        if state.get("max_dp") is not None
+        else pending.get("max_dp")
+    )
+    cap_dp = (
+        float(cap_raw)
+        if (
+            isinstance(cap_raw, numbers.Real)
+            and not isinstance(cap_raw, bool)
+            and float(cap_raw) > 0.0
+        )
+        else float(max_dp)
+    )
+
     dt_s = (int(new_t_ms) - int(prev_t_ms)) / 1000.0
     dp_rate = 2.0 if pending.get("in_2x") else 1.0
-    expected_unspent = min(99.0, float(prev_costs) + dt_s * dp_rate)
-    return float(new_costs) >= expected_unspent - float(margin)
+    expected_unspent = min(cap_dp, float(prev_costs) + dt_s * dp_rate)
+
+    if float(new_costs) < expected_unspent - float(margin):
+        return False
+
+    if exp_cost is not None:
+        pot_tol = float(
+            pending.get("potential_cost_tolerance", potential_cost_tolerance)
+        )
+        min_actual_cost = max(0.0, exp_cost - max(0.0, pot_tol))
+        if min_actual_cost <= 0.0:
+            return False
+        eff_margin = (
+            min(float(margin), 0.5 * min_actual_cost)
+            if min_actual_cost <= float(margin)
+            else float(margin)
+        )
+        max_possible_landed = (
+            min(cap_dp, float(prev_costs) + dt_s * dp_rate + extra_dp - min_actual_cost)
+            + eff_margin
+        )
+        return float(new_costs) > max_possible_landed
+
+    if extra_dp > 0.0:
+        max_possible_landed = (
+            min(cap_dp, float(prev_costs) + dt_s * dp_rate + extra_dp - 4.0)
+            + float(margin)
+        )
+        return float(new_costs) > max_possible_landed
+
+    return True
 
 
 def _remove_last_identity(
@@ -570,6 +743,9 @@ def battle_decision_loop(
     squad_names: list[str],
     clock: Callable[[], float] = time.monotonic,
     on_tick: Callable[[], None] | None = None,
+    stage_meta: dict[str, Any] | None = None,
+    skill_ready_detector: Callable[[Any, list[dict[str, Any]]], dict[str, bool | None]]
+    | None = None,
 ) -> LoopStats:
     """战斗段决策循环状态机（**纯逻辑**，假 policy + 假状态流可全程驱动）。
 
@@ -592,6 +768,57 @@ def battle_decision_loop(
     判终分支为正交枚举，便于下游按原因记账；``states`` 不由本函数持有，
     调用方在生成 ``tick_samples`` 时就地落盘。
     """
+    meta = stage_meta or {}
+    cost_by_name: dict[str, int | float] | None = (
+        dict(meta["cost_by_name"])
+        if isinstance(meta.get("cost_by_name"), dict)
+        else None
+    )
+    skill_type_by_name: dict[str, str | None] | None = (
+        dict(meta["skill_type_by_name"])
+        if isinstance(meta.get("skill_type_by_name"), dict)
+        else None
+    )
+    vanguard_dp_gain_by_name: dict[str, float] = (
+        {
+            str(k): float(v)
+            for k, v in meta["vanguard_dp_gain_by_name"].items()
+            if isinstance(v, numbers.Real) and not isinstance(v, bool)
+        }
+        if isinstance(meta.get("vanguard_dp_gain_by_name"), dict)
+        else {}
+    )
+    raw_ul = meta.get("unit_limit")
+    meta_unit_limit = (
+        int(raw_ul)
+        if isinstance(raw_ul, numbers.Integral)
+        and not isinstance(raw_ul, bool)
+        and int(raw_ul) > 0
+        else None
+    )
+    raw_mdp = meta.get("max_dp")
+    meta_max_dp: int | float | None = (
+        (int(raw_mdp) if isinstance(raw_mdp, numbers.Integral) else float(raw_mdp))
+        if isinstance(raw_mdp, numbers.Real)
+        and not isinstance(raw_mdp, bool)
+        and float(raw_mdp) > 0.0
+        else None
+    )
+    raw_life = meta.get("initial_life")
+    meta_initial_life = (
+        int(raw_life)
+        if isinstance(raw_life, numbers.Integral)
+        and not isinstance(raw_life, bool)
+        and int(raw_life) >= 0
+        else None
+    )
+    raw_pot_tol = meta.get("potential_cost_tolerance", 2.0)
+    pot_tol = (
+        float(raw_pot_tol)
+        if isinstance(raw_pot_tol, numbers.Real) and not isinstance(raw_pot_tol, bool)
+        else 2.0
+    )
+
     stats = LoopStats()
     t0 = clock()
     history: list[dict[str, Any]] = []
@@ -600,6 +827,75 @@ def battle_decision_loop(
     change_streak = 0
     frozen_streak = 0
     pending_deploy: dict[str, Any] | None = None
+
+    battle_elapsed_s = 0.0
+    prev_battle_t_ms: int | None = None
+    prev_clock_s: float | None = None
+    prev_in_2x = False
+
+    def _compute_life(st: dict[str, Any], smp: TickSample) -> int | None:
+        if (
+            smp.hud_life is not None
+            and not isinstance(smp.hud_life, bool)
+            and isinstance(smp.hud_life, numbers.Integral)
+            and int(smp.hud_life) >= 0
+        ):
+            return int(smp.hud_life)
+        st_life = st.get("life")
+        if (
+            st_life is not None
+            and not isinstance(st_life, bool)
+            and isinstance(st_life, numbers.Integral)
+            and int(st_life) >= 0
+        ):
+            return int(st_life)
+        if meta_initial_life is not None and not stats.leak_detected:
+            return meta_initial_life
+        return None
+
+    def _advance_battle_clock(st: dict[str, Any]) -> float | None:
+        nonlocal battle_elapsed_s, prev_battle_t_ms, prev_clock_s
+        has_t_ms = (
+            isinstance(st.get("t_ms"), numbers.Integral)
+            and not isinstance(st.get("t_ms"), bool)
+        )
+        if has_t_ms:
+            cur_t_ms = int(st["t_ms"])
+            if prev_battle_t_ms is not None and cur_t_ms >= prev_battle_t_ms:
+                dt_wall_s = (cur_t_ms - prev_battle_t_ms) / 1000.0
+                battle_elapsed_s += dt_wall_s * (2.0 if prev_in_2x else 1.0)
+            prev_battle_t_ms = cur_t_ms
+            return round(battle_elapsed_s, 3)
+        if stage_meta is not None:
+            now_clk = clock()
+            if prev_clock_s is not None and now_clk >= prev_clock_s:
+                dt_wall_s = now_clk - prev_clock_s
+                battle_elapsed_s += dt_wall_s * (2.0 if prev_in_2x else 1.0)
+            prev_clock_s = now_clk
+            return round(battle_elapsed_s, 3)
+        return None
+
+    def _build_synth(
+        st: dict[str, Any],
+        hist: list[dict[str, Any]],
+        *,
+        bsec: float | None,
+        life_v: int | None,
+        sk_ready: dict[str, bool | None] | None,
+    ) -> dict[str, Any]:
+        return synthesize_battle_state(
+            st,
+            squad_names,
+            hist,
+            cost_by_name=cost_by_name,
+            skill_ready_by_name=sk_ready,
+            skill_type_by_name=skill_type_by_name,
+            unit_limit=meta_unit_limit,
+            max_dp=meta_max_dp,
+            battle_seconds=bsec,
+            life=life_v,
+        )
+
     for sample in tick_samples:
         if on_tick is not None:
             on_tick()
@@ -637,6 +933,10 @@ def battle_decision_loop(
         if not sample.heartbeat_ok:
             continue
         stats.heartbeats += 1
+        if sample.frame is not None:
+            adapt_fn = getattr(channel, "adapt_resolution_from_frame", None)
+            if callable(adapt_fn):
+                adapt_fn(sample.frame)
         state = sample.state
         if state is None:
             no_state += 1
@@ -680,11 +980,18 @@ def battle_decision_loop(
                 frozen_streak = 0
             prev_sig = sig
 
+        cur_bsec = _advance_battle_clock(state)
+        cur_life = _compute_life(state, sample)
+
         # 待核验部署机制（Pending Deploy Verification）：若上一拍 Deploy 未扣费落位，
         # 从 history 与 model_actions 撤销幽灵记录，释放格子并允许后续重部署。
         if pending_deploy is not None:
             if cfg.verify_deploy_dp and _is_unspent_ghost_deploy(
-                pending_deploy, state, cfg.deploy_dp_margin
+                pending_deploy,
+                state,
+                cfg.deploy_dp_margin,
+                cost_overrides=cost_by_name,
+                max_dp=float(meta_max_dp) if meta_max_dp is not None else 99.0,
             ):
                 ghost_act = pending_deploy["action"]
                 _remove_last_identity(history, ghost_act)
@@ -700,7 +1007,39 @@ def battle_decision_loop(
         ):
             stats.terminal_cause = "action_cap"
             break
-        synth_state = synthesize_battle_state(state, squad_names, history)
+
+        base_synth = _build_synth(
+            state, history, bsec=cur_bsec, life_v=cur_life, sk_ready=None
+        )
+        skill_ready_map: dict[str, bool | None] | None = None
+        if (
+            sample.frame is not None
+            and skill_ready_detector is not None
+            and base_synth["deployed"]
+        ):
+            target_deployed = [
+                d
+                for d in base_synth["deployed"]
+                if str(d.get("skill_type") or "MANUAL").strip().upper() == "MANUAL"
+                and "row" in d
+                and "col" in d
+            ]
+            if target_deployed:
+                skill_ready_map = skill_ready_detector(sample.frame, target_deployed)
+
+        synth_state = (
+            _build_synth(
+                state,
+                history,
+                bsec=cur_bsec,
+                life_v=cur_life,
+                sk_ready=skill_ready_map,
+            )
+            if skill_ready_map is not None
+            else base_synth
+        )
+        prev_in_2x = bool(synth_state.get("in_speedup", False))
+
         raw_action = policy.decide(
             synth_state,
             list(history),
@@ -719,7 +1058,13 @@ def battle_decision_loop(
             )
             if can_chain_follow:
                 temp_history = [*history, speed_act]
-                next_synth = synthesize_battle_state(state, squad_names, temp_history)
+                next_synth = _build_synth(
+                    state,
+                    temp_history,
+                    bsec=cur_bsec,
+                    life_v=cur_life,
+                    sk_ready=skill_ready_map,
+                )
                 follow_raw = policy.decide(
                     next_synth,
                     list(temp_history),
@@ -745,23 +1090,60 @@ def battle_decision_loop(
                 continue
             batch = [prepared]
 
+        update_ctx = getattr(channel, "update_context", None)
+        if callable(update_ctx):
+            update_ctx(synth_state, list(history))
+
         if not channel.push_actions(batch):
             # 动作链被拒/回收超时（如 Deploy 等费自等待超窗口）：
             # 计入丢失、不入台账，循环继续等下一拍
             stats.actions_lost += len(batch)
             continue
+
+        # 仅统计本次 Deploy 前已在场的先锋自动回费窗口，禁止计入新下场干员自身首拍
+        pre_deployed_names = [
+            str(d.get("name") or "")
+            for d in synth_state["deployed"]
+            if isinstance(d, dict) and d.get("name")
+        ]
+        pre_vanguard_gain = sum(
+            vanguard_dp_gain_by_name.get(n, 0.0) for n in pre_deployed_names
+        )
+
         for act in batch:
             stats.actions_sent += 1
             stats.model_actions.append(act)
             history.append(act)
-            if str(act.get("type") or "") == "Deploy":
-                post_synth = synthesize_battle_state(state, squad_names, history)
-                pending_deploy = {
+            atype = str(act.get("type") or "")
+            if atype == "SpeedUp":
+                prev_in_2x = not prev_in_2x
+            elif atype == "Skill" and skill_ready_detector is not None:
+                mark_fn = getattr(skill_ready_detector, "mark_triggered", None)
+                if callable(mark_fn):
+                    mark_fn(str(act.get("name") or ""))
+            elif atype == "Deploy":
+                post_synth = _build_synth(
+                    state,
+                    history,
+                    bsec=cur_bsec,
+                    life_v=cur_life,
+                    sk_ready=skill_ready_map,
+                )
+                prev_in_2x = bool(post_synth.get("in_speedup", False))
+                dep_name = str(act.get("name") or "")
+                pend: dict[str, Any] = {
                     "action": act,
                     "prev_costs": state.get("costs"),
                     "prev_t_ms": state.get("t_ms"),
                     "in_2x": bool(post_synth.get("in_speedup", False)),
+                    "vanguard_dp_gain": pre_vanguard_gain,
+                    "potential_cost_tolerance": pot_tol,
                 }
+                if cost_by_name is not None and dep_name in cost_by_name:
+                    pend["expected_cost"] = cost_by_name[dep_name]
+                if meta_max_dp is not None:
+                    pend["max_dp"] = meta_max_dp
+                pending_deploy = pend
     else:
         stats.terminal_cause = "stream_end"
     stats.idle_restarts = max(0, channel.opens - 1)
@@ -842,11 +1224,19 @@ class MaaAppendPerActionChannel:
         heartbeat_timeout_s: float,
         action_timeout_s: float,
     ) -> None:
-        """两条回收上限：心跳链秒级，动作链允许 Deploy 自等待数十秒。"""
+        """两条回收上限：心跳链秒级，动作链允许 Deploy 自等待有限超时。"""
         self._drv = driver
         self._stage = stage_code
-        self._hb_timeout = heartbeat_timeout_s
-        self._act_timeout = action_timeout_s
+        self._hb_timeout = (
+            float(heartbeat_timeout_s)
+            if (math.isfinite(heartbeat_timeout_s) and float(heartbeat_timeout_s) > 0.0)
+            else 15.0
+        )
+        self._act_timeout = (
+            float(action_timeout_s)
+            if (math.isfinite(action_timeout_s) and float(action_timeout_s) > 0.0)
+            else DEFAULT_ACTION_TIMEOUT_S
+        )
         self._tid = 0
         self.opens = 0
 
@@ -875,6 +1265,11 @@ class MaaAppendPerActionChannel:
             if not self._drv.start():
                 return False
         res = self._drv.wait_chain(timeout, mark=mark)
+        if res.terminal_msg is None:
+            stop_fn = getattr(self._drv, "stop", None)
+            if callable(stop_fn):
+                with contextlib.suppress(Exception):
+                    stop_fn()
         return res.terminal_msg == "TaskChainCompleted"
 
 
@@ -956,6 +1351,7 @@ def make_channel(
     stage_code: str,
     heartbeat_timeout_s: float,
     action_timeout_s: float,
+    **kwargs: Any,
 ) -> SingleStepChannel:
     """按 ``channel_mode`` 造下发通道（默认 append_per_action）；未知模式 fail fast。"""
     if mode == "append_per_action":
@@ -964,6 +1360,10 @@ def make_channel(
         )
     if mode == "single_step_inplace":
         return MaaSingleStepChannel(driver, stage_code)
+    if mode == "pure_touch":
+        from bridge.pure_action_channel import PurePythonActionChannel  # noqa: PLC0415
+
+        return PurePythonActionChannel(stage_code, driver=driver, **kwargs)
     raise ValueError(f"未知 channel_mode: {mode!r}")
 
 
@@ -986,6 +1386,9 @@ def maa_tick_stream(
     observer: BattleLifecycleObserver | None = None,
     on_lifecycle: Callable[[LifecycleObservation], None] | None = None,
     loss_event_mark: int = 0,
+    capture_frames: bool = False,
+    hud_recognizer: Any | None = None,
+    hud_min_conf: float = 0.45,
 ) -> Iterator[TickSample]:
     """真机节拍流生成器：每拍 = 一次 Output 心跳 + 该拍窗口内最新 BattleState。
 
@@ -1065,9 +1468,52 @@ def maa_tick_stream(
         stars = None
         leak_status = "leaked" if leak_detected_any else "unknown"
         three_star_confirmed = False
-        if observer is not None:
+        frame: Any | None = None
+        hud_life: int | None = None
+        hud_cost: int | None = None
+
+        need_frame = (
+            observer is not None or capture_frames or hud_recognizer is not None
+        )
+        if need_frame:
             try:
-                observation = observer.observe(driver.screencap())
+                frame = driver.screencap()
+            except Exception as error:
+                if observer is not None:
+                    on_event(
+                        MaaEvent(
+                            int(time.time() * 1000),
+                            0,
+                            "LifecycleCaptureUnavailable",
+                            {"error": f"{type(error).__name__}: {error}"},
+                        )
+                    )
+                    yield TickSample(
+                        state=latest,
+                        heartbeat_ok=hb_ok,
+                        leak_status=leak_status,
+                        leak_detected=leak_detected_any,
+                    )
+                    continue
+                frame = None
+
+        if frame is not None and hud_recognizer is not None:
+            with contextlib.suppress(Exception):
+                hud_obs = hud_recognizer.recognize(frame)
+                if hud_obs.life is not None and float(hud_obs.life_confidence) >= float(
+                    hud_min_conf
+                ):
+                    hud_life = int(hud_obs.life)
+                if hud_obs.cost is not None and float(hud_obs.cost_confidence) >= float(
+                    hud_min_conf
+                ):
+                    hud_cost = int(hud_obs.cost)
+                    if latest is not None and latest.get("costs") is None:
+                        latest["costs"] = hud_cost
+
+        if observer is not None and frame is not None:
+            try:
+                observation = observer.observe(frame)
             except Exception as error:
                 on_event(
                     MaaEvent(
@@ -1082,6 +1528,9 @@ def maa_tick_stream(
                     heartbeat_ok=hb_ok,
                     leak_status=leak_status,
                     leak_detected=leak_detected_any,
+                    frame=frame,
+                    hud_life=hud_life,
+                    hud_cost=hud_cost,
                 )
                 continue
             active = observation.active
@@ -1131,6 +1580,9 @@ def maa_tick_stream(
             leak_status=leak_status,
             leak_detected=leak_detected_any,
             three_star_confirmed=three_star_confirmed,
+            frame=frame,
+            hud_life=hud_life,
+            hud_cost=hud_cost,
         )
 
 
@@ -1267,8 +1719,118 @@ def load_core_policy(
 # ---------------------------------------------------------------------------
 
 
+def _extract_tile_pos_dirs(driver_cfg: dict[str, Any] | None) -> list[str | Path]:
+    """从驱动配置中同源提取 `Arknights-Tile-Pos` 搜索目录列表。"""
+    search_dirs: list[str | Path] = []
+    if not isinstance(driver_cfg, dict):
+        return search_dirs
+    raw_dirs = driver_cfg.get("tile_pos_dirs")
+    if isinstance(raw_dirs, (list, tuple)):
+        search_dirs.extend(d for d in raw_dirs if d)
+    elif isinstance(raw_dirs, (str, Path)) and str(raw_dirs):
+        search_dirs.append(raw_dirs)
+    maa_dir = driver_cfg.get("maa_dir")
+    if maa_dir:
+        cand = Path(str(maa_dir)) / "resource" / "Arknights-Tile-Pos"
+        if cand.is_dir():
+            search_dirs.append(cand)
+    return search_dirs
+
+
+def _build_stage_visual_detectors(
+    stage: MilestoneStage,
+    driver_cfg: dict[str, Any] | None = None,
+) -> tuple[
+    Any | None,
+    Callable[[Any, list[dict[str, Any]]], dict[str, bool | None]] | None,
+]:
+    """惰性构造阶段视觉识别器（`HudRecognizer` + `skill_ready_detector`）。
+
+    若 `ark_core.perception` 不可用，安全降级为 `(None, None)` 而不影响纯逻辑路径。
+    """
+    try:
+        from ark_core.perception.hud import (  # noqa: PLC0415
+            HudRecognizer,
+            SkillReadyTracker,
+            detect_skill_ready_from_frame,
+        )
+        from ark_core.perception.tile_map import (  # noqa: PLC0415
+            BattleCameraModel,
+            TilePosProjector,
+            load_tile_pos_level,
+        )
+    except Exception:  # noqa: BLE001
+        return None, None
+
+    hud_recognizer = HudRecognizer()
+    search_dirs = _extract_tile_pos_dirs(driver_cfg)
+
+    lvl = (
+        load_tile_pos_level(stage.stage_id, search_dirs)
+        or load_tile_pos_level(stage.stage_code, search_dirs)
+        if search_dirs
+        else None
+    )
+    projector: Any = (
+        TilePosProjector(lvl)
+        if lvl is not None
+        else BattleCameraModel.default_720p(rows=8, cols=12)
+    )
+    tracker = SkillReadyTracker(confirm_frames=2, post_trigger_cooldown_s=1.2)
+
+    class _StageSkillReadyDetector:
+        def __call__(
+            self, frame: Any, deployed_entries: list[dict[str, Any]]
+        ) -> dict[str, bool | None]:
+            out: dict[str, bool | None] = {}
+            if hasattr(frame, "shape"):
+                fh, fw = int(frame.shape[0]), int(frame.shape[1])
+            else:
+                fw, fh = int(frame.size[0]), int(frame.size[1])
+            if fw <= 0 or fh <= 0:
+                return out
+            proj = projector.scale_to_resolution(fw, fh)
+            for dep in deployed_entries:
+                name = str(dep.get("name") or "")
+                row = dep.get("row")
+                col = dep.get("col")
+                if (
+                    not name
+                    or isinstance(row, bool)
+                    or isinstance(col, bool)
+                    or not isinstance(row, numbers.Integral)
+                    or not isinstance(col, numbers.Integral)
+                ):
+                    continue
+                sk_type = str(dep.get("skill_type") or "MANUAL").strip().upper()
+                if sk_type != "MANUAL":
+                    out[name] = False
+                    continue
+                if isinstance(proj, TilePosProjector):
+                    tx, ty = proj.tile_to_pixel(int(row), int(col), side=False)
+                else:
+                    tx, ty = proj.tile_to_pixel(int(row), int(col))
+                res = detect_skill_ready_from_frame(
+                    frame,
+                    (tx, ty),
+                    skill_type=sk_type,
+                    in_battle=True,
+                    coord_space="frame",
+                )
+                out[name] = tracker.update(name, res)
+            return out
+
+        def mark_triggered(self, operator_name: str) -> None:
+            if operator_name:
+                tracker.mark_triggered(str(operator_name))
+
+    return hud_recognizer, _StageSkillReadyDetector()
+
+
 class LoopRunner:
     """模型闭环打关运行器：进图编队 → 心跳取状态 → 贪心推理 → SingleStep 下发。"""
+
+    act_timeout_s: float = DEFAULT_ACTION_TIMEOUT_S
 
     def __init__(
         self,
@@ -1494,13 +2056,38 @@ class LoopRunner:
         # 心跳链回收上限秒级（两拍冗余）；动作链放宽到 Deploy 自等待窗口
         # （等费/等 CD 由上游 wait_condition 处理，上限内仍算链未回收）
         hb_timeout_s = max(2.0 * cfg.heartbeat_s, 15.0)
-        act_timeout_s = 0.0
+        raw_act_timeout = float(getattr(cfg, "action_timeout_s", self.act_timeout_s))
+        act_timeout_s = (
+            raw_act_timeout
+            if (math.isfinite(raw_act_timeout) and raw_act_timeout > 0.0)
+            else self.act_timeout_s
+        )
+        channel_kwargs: dict[str, Any] = {}
+        if cfg.channel_mode == "pure_touch":
+            drv_cfg = getattr(self._driver, "_cfg", None)
+            cfg_dict = drv_cfg if isinstance(drv_cfg, dict) else None
+            tile_pos_dirs = _extract_tile_pos_dirs(cfg_dict)
+            if tile_pos_dirs:
+                channel_kwargs["tile_pos_dirs"] = tile_pos_dirs
+            if cfg_dict is not None:
+                from bridge.pure_action_channel import (  # noqa: PLC0415
+                    extract_cfg_resolution,
+                )
+
+                pkg = cfg_dict.get("package_name") or cfg_dict.get("package")
+                if pkg is not None:
+                    channel_kwargs["package_name"] = str(pkg)
+                res_wh = extract_cfg_resolution(cfg_dict)
+                if res_wh is not None:
+                    channel_kwargs["device_width"] = res_wh[0]
+                    channel_kwargs["device_height"] = res_wh[1]
         channel = make_channel(
             cfg.channel_mode,
             self._driver,
             stage.stage_code,
             hb_timeout_s,
             act_timeout_s,
+            **channel_kwargs,
         )
         if cfg.channel_mode == "single_step_inplace" and not channel.open_stage():
             sentry.set_battle_active(False)
@@ -1552,6 +2139,32 @@ class LoopRunner:
                 file=file,
             )
 
+        hud_recognizer, skill_ready_detector = _build_stage_visual_detectors(
+            stage, getattr(self._driver, "_cfg", None)
+        )
+        stage_skill_types: dict[str, str | None] = {}
+        stage_costs: dict[str, int | float] = {}
+        for oper in stage.opers:
+            op_n = str(oper.get("name") or "")
+            if not op_n:
+                continue
+            if oper.get("skill_type"):
+                stage_skill_types[op_n] = str(oper["skill_type"])
+            raw_c = (
+                oper.get("cost")
+                if oper.get("cost") is not None
+                else oper.get("base_cost")
+            )
+            if isinstance(raw_c, numbers.Real) and not isinstance(raw_c, bool):
+                stage_costs[op_n] = (
+                    int(raw_c) if isinstance(raw_c, numbers.Integral) else float(raw_c)
+                )
+        stage_meta: dict[str, Any] = {}
+        if stage_skill_types:
+            stage_meta["skill_type_by_name"] = stage_skill_types
+        if stage_costs:
+            stage_meta["cost_by_name"] = stage_costs
+
         samples = maa_tick_stream(
             channel=channel,
             driver=self._driver,
@@ -1565,6 +2178,8 @@ class LoopRunner:
             observer=lifecycle_observer,
             on_lifecycle=on_lifecycle,
             loss_event_mark=battle_mark,
+            capture_frames=True,
+            hud_recognizer=hud_recognizer,
         )
         recorded = RecordingPolicy(
             policy, lambda act, tick: rec("LoopAction", action=act, tick=tick)
@@ -1576,6 +2191,8 @@ class LoopRunner:
             cfg=cfg,
             squad_names=[str(o["name"]) for o in stage.opers],
             on_tick=sentry.poll,
+            stage_meta=stage_meta or None,
+            skill_ready_detector=skill_ready_detector,
         )
         print(
             f"{tag} 闭环收尾 cause={stats.terminal_cause} 采状态拍={stats.ticks} "

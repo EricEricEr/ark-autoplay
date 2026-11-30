@@ -186,3 +186,17 @@ def test_existing_temp_alias_survives_unwritable_temp_fallback(
 
     monkeypatch.setattr(subprocess, "run", no_new_link)
     assert resolve_narrow_path(target) == str(alias)
+
+
+def test_wait_chain_nonpositive_timeout_uses_finite_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """timeout_s <= 0 或非有限数时使用有限保底超时，严禁无限死等。"""
+    import bridge.maa_driver as md
+
+    monkeypatch.setattr(md, "DEFAULT_WAIT_CHAIN_TIMEOUT_S", 0.05)
+    drv = _bare_driver()
+    for bad_timeout in (0.0, -5.0, float("nan"), float("inf")):
+        res = drv.wait_chain(timeout_s=bad_timeout, mark=0)
+        assert not res.finished_ok
+        assert res.terminal_msg is None

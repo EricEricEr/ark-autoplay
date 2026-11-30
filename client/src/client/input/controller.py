@@ -11,10 +11,17 @@
 
 from __future__ import annotations
 
+import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
-from ark_core.perception.tile_map import BattleCameraModel
+from ark_core.perception.tile_map import (
+    BattleCameraModel,
+    TilePosProjector,
+    detect_deploy_diamond_center,
+)
 
 from client.input.base import (
     DIRECTION_VECTORS,
@@ -23,7 +30,59 @@ from client.input.base import (
     normalize_direction,
 )
 
+if TYPE_CHECKING:
+    import numpy as np
+    from PIL import Image
+
+_LOG = logging.getLogger(__name__)
+
+FrameCaptureFn = Callable[[], "Image.Image | np.ndarray | None"]
+
 LOGICAL_720P_SIZE: tuple[int, int] = (1280, 720)
+
+
+def clamp_direction_swipe_720p(
+    start_xy: tuple[float, float],
+    direction: str | int,
+    *,
+    distance_px: float = 260.0,
+    max_compensate_px: float = 100.0,
+    logical_width: int = 1280,
+    logical_height: int = 720,
+    margin_px: float = 12.0,
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """计算 720p 边界安全的二段朝向起止点（越界时向内安全平移起点再钳位终点）。"""
+    norm_dir = normalize_direction(direction)
+    vx, vy = DIRECTION_VECTORS[norm_dir]
+    w_lim = float(logical_width)
+    h_lim = float(logical_height)
+    m = max(0.0, float(margin_px))
+    max_comp = max(0.0, float(max_compensate_px))
+
+    sx = max(m, min(w_lim - m, float(start_xy[0])))
+    sy = max(m, min(h_lim - m, float(start_xy[1])))
+    ex = sx + float(vx) * float(distance_px)
+    ey = sy + float(vy) * float(distance_px)
+
+    if ex < m:
+        comp = min(m - ex, max_comp, max(0.0, (w_lim - m) - sx))
+        sx += comp
+        ex = max(m, ex + comp)
+    elif ex > w_lim - m:
+        comp = min(ex - (w_lim - m), max_comp, max(0.0, sx - m))
+        sx -= comp
+        ex = min(w_lim - m, ex - comp)
+
+    if ey < m:
+        comp = min(m - ey, max_comp, max(0.0, (h_lim - m) - sy))
+        sy += comp
+        ey = max(m, ey + comp)
+    elif ey > h_lim - m:
+        comp = min(ey - (h_lim - m), max_comp, max(0.0, sy - m))
+        sy -= comp
+        ey = min(h_lim - m, ey - comp)
+
+    return (float(sx), float(sy)), (float(ex), float(ey))
 
 
 @dataclass(frozen=True)
@@ -196,6 +255,154 @@ class ArknightsTouchController:
         card_xy = self.layout.card_center(slot_index, total_hand_cards=total_hand_cards)
         tile_xy = camera.tile_to_pixel(row, col, is_highland=is_highland)
         return self.deploy_operator_at_pixel(card_xy, tile_xy, direction)
+
+    def deploy_operator_pure(
+        self,
+        slot_index: int,
+        row: int,
+        col: int,
+        direction: str | int,
+        projector: TilePosProjector | BattleCameraModel,
+        *,
+        capture_fn: FrameCaptureFn | None = None,
+        is_highland: bool | None = None,
+        total_hand_cards: int | None = None,
+        card_xy_720p: tuple[float, float] | None = None,
+        use_pause: bool = True,
+        already_paused: bool = False,
+        resume_after_deploy: bool = True,
+        pause_settle_ms: int = 120,
+        drag_duration_ms: int = 320,
+        settle_delay_ms: int = 240,
+        dir_duration_ms: int = 180,
+        direction_distance_px: float = 260.0,
+        panel_avoid_min_x_720p: float = 475.0,
+        abort_if_diamond_missing: bool = False,
+    ) -> dict[str, Any]:
+        """纯 Python 路径 A 部署原语（无 MAA 依赖）。
+
+        顺序：暂停稳态 → 高台校准落格拖拽 → 松手等待并视觉定位朝向菱形真中心
+        → 边界安全二段朝向滑动 → `finally` 恢复暂停。
+        """
+        norm_dir = normalize_direction(direction)
+        card_xy = (
+            (float(card_xy_720p[0]), float(card_xy_720p[1]))
+            if card_xy_720p is not None
+            else self.layout.card_center(slot_index, total_hand_cards=total_hand_cards)
+        )
+
+        if isinstance(projector, TilePosProjector):
+            tile_x_720, tile_y_720 = projector.scale_to_resolution(1280, 720).tile_to_pixel(
+                row,
+                col,
+                side=True,
+                is_highland=is_highland,
+                calibrate_highland_drop=True,
+            )
+        else:
+            cam_720 = projector.scale_to_resolution(1280, 720)
+            highland_flag = bool(is_highland)
+            tile_x_720, tile_y_720 = cam_720.tile_to_pixel(row, col, is_highland=highland_flag)
+            if highland_flag:
+                tile_y_720 += 12.0
+
+        paused_toggled = False
+        try:
+            if use_pause and not already_paused:
+                self.toggle_pause()
+                paused_toggled = True
+                if pause_settle_ms > 0:
+                    self._sleep(pause_settle_ms / 1000.0)
+
+            p_card, p_tile = self.swipe_logical(
+                card_xy[0],
+                card_xy[1],
+                tile_x_720,
+                tile_y_720,
+                duration_ms=drag_duration_ms,
+                steps=16,
+                hold_end_ms=50,
+            )
+            if settle_delay_ms > 0:
+                self._sleep(settle_delay_ms / 1000.0)
+
+            diamond_detected = False
+            diamond_source = "fallback_prior"
+            dir_start_720 = (
+                max(float(tile_x_720), float(panel_avoid_min_x_720p)),
+                float(tile_y_720),
+            )
+            if capture_fn is not None:
+                frame = capture_fn()
+                det = None
+                if frame is not None:
+                    try:
+                        det = detect_deploy_diamond_center(
+                            frame,
+                            expected_xy=(tile_x_720, tile_y_720),
+                            coord_space="720p",
+                        )
+                    except (ValueError, TypeError) as exc:
+                        _LOG.warning(
+                            "deploy_operator_pure: 朝向菱形视觉检测输入无效，降级处理 (%s)",
+                            exc,
+                        )
+                        det = None
+                if det is not None and frame is not None:
+                    if hasattr(frame, "shape"):
+                        fh, fw = int(frame.shape[0]), int(frame.shape[1])  # type: ignore[union-attr]
+                    else:
+                        fw, fh = int(frame.size[0]), int(frame.size[1])  # type: ignore[misc]
+                    dir_start_720 = (
+                        float(det.center_xy[0]) * 1280.0 / max(1, int(fw)),
+                        float(det.center_xy[1]) * 720.0 / max(1, int(fh)),
+                    )
+                    diamond_detected = True
+                    diamond_source = det.mode
+                elif abort_if_diamond_missing:
+                    self.cancel_deploy()
+                    return {
+                        "direction": norm_dir,
+                        "card_device": p_card,
+                        "tile_logical_720p": (float(tile_x_720), float(tile_y_720)),
+                        "tile_device": p_tile,
+                        "diamond_detected": False,
+                        "diamond_source": "missing_aborted",
+                        "dir_start_device": p_tile,
+                        "dir_end_device": p_tile,
+                        "paused_toggled": paused_toggled,
+                        "aborted": True,
+                    }
+
+            safe_start_720, safe_end_720 = clamp_direction_swipe_720p(
+                dir_start_720,
+                norm_dir,
+                distance_px=direction_distance_px,
+            )
+            p_dir_start, p_dir_end = self.swipe_logical(
+                safe_start_720[0],
+                safe_start_720[1],
+                safe_end_720[0],
+                safe_end_720[1],
+                duration_ms=dir_duration_ms,
+                steps=10,
+                hold_end_ms=40,
+            )
+            self._sleep(0.18)
+            return {
+                "direction": norm_dir,
+                "card_device": p_card,
+                "tile_logical_720p": (float(tile_x_720), float(tile_y_720)),
+                "tile_device": p_tile,
+                "diamond_detected": diamond_detected,
+                "diamond_source": diamond_source,
+                "dir_start_device": p_dir_start,
+                "dir_end_device": p_dir_end,
+                "paused_toggled": paused_toggled,
+            }
+        finally:
+            if paused_toggled and resume_after_deploy:
+                self.toggle_pause()
 
     def select_deployed_tile(
         self,

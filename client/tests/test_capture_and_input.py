@@ -136,7 +136,7 @@ class _FakeWin32Provider:
         self.frame_bgra = np.zeros((height, width, 4), dtype=np.uint8)
         self.frame_bgra[..., 0] = 210  # B
         self.frame_bgra[..., 1] = 120  # G
-        self.frame_bgra[..., 2] = 30   # R
+        self.frame_bgra[..., 2] = 30  # R
         self.frame_bgra[..., 3] = 255
 
     @property
@@ -572,3 +572,83 @@ def test_deploy_operator_pure_handles_none_and_degenerate_frames() -> None:
     assert res_fb["diamond_detected"] is False
     assert res_fb["diamond_source"] == "fallback_prior"
     assert [e[0] for e in spy_fb.events] == ["tap", "swipe", "swipe", "tap"]
+
+
+def test_deploy_operator_pure_choose_facing_false_and_overflow_hand_layout() -> None:
+    """无朝向道具 choose_facing=False 直投免二段滑且不触发取消；>12 卡槽自适应不重叠。"""
+
+    class _SpyTouch:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, tuple[int, ...]]] = []
+
+        @property
+        def name(self) -> str:
+            return "spy"
+
+        def is_available(self) -> bool:
+            return True
+
+        def touch_down(self, contact: int, x: int, y: int) -> None:
+            self.events.append(("down", (contact, x, y)))
+
+        def touch_move(self, contact: int, x: int, y: int) -> None:
+            self.events.append(("move", (contact, x, y)))
+
+        def touch_up(self, contact: int) -> None:
+            self.events.append(("up", (contact,)))
+
+        def tap(self, x: int, y: int, *, hold_ms: int = 40) -> None:
+            del hold_ms
+            self.events.append(("tap", (x, y)))
+
+        def swipe(
+            self,
+            x1: int,
+            y1: int,
+            x2: int,
+            y2: int,
+            *,
+            duration_ms: int = 240,
+            steps: int = 12,
+            hold_end_ms: int = 30,
+        ) -> None:
+            del duration_ms, steps, hold_end_ms
+            self.events.append(("swipe", (x1, y1, x2, y2)))
+
+        def key_press(self, android_keycode: int) -> None:
+            self.events.append(("key", (android_keycode,)))
+
+    cam = BattleCameraModel.default_720p(rows=8, cols=12)
+    mapper = CoordinateMapper(1280, 720, 1280, 720)
+    spy = _SpyTouch()
+    ctrl = ArknightsTouchController(spy, mapper=mapper, sleep_fn=lambda _s: None)
+
+    cap_called = {"n": 0}
+
+    def _cap() -> np.ndarray:
+        cap_called["n"] += 1
+        return np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    res = ctrl.deploy_operator_pure(
+        slot_index=0,
+        row=3,
+        col=5,
+        direction=None,
+        projector=cam,
+        choose_facing=False,
+        capture_fn=_cap,
+        abort_if_diamond_missing=True,
+    )
+    assert res.get("aborted") is None
+    assert res["choose_facing"] is False
+    assert res["diamond_source"] == "skipped_no_facing"
+    assert cap_called["n"] == 0
+    assert [e[0] for e in spy.events] == ["tap", "swipe", "tap"]
+    pause_dev = mapper.to_device(*ctrl.layout.pause_button)
+    assert spy.events[0][1] == pause_dev
+    assert spy.events[2][1] == pause_dev
+
+    # 14 张混排手牌槽位中心严格从右向左单调递减，左端不重叠挤在 x=56
+    xs_14 = [ctrl.layout.card_center(i, total_hand_cards=14)[0] for i in range(14)]
+    assert all(xs_14[i] > xs_14[i + 1] for i in range(13))
+    assert xs_14[-1] >= 56

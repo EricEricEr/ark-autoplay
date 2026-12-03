@@ -75,6 +75,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib
+import inspect
 import json
 import math
 import numbers
@@ -88,7 +90,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from bridge.battle_lifecycle import BattleLifecycleObserver, LifecycleObservation
-from bridge.battle_state import battle_state_to_record, summarize_states
+from bridge.battle_state import (
+    FREE_SLOT_BEHAVIORS,
+    FREE_SLOT_TOKEN_IDS,
+    battle_state_to_record,
+    infer_default_slot_cost,
+    summarize_states,
+)
 from bridge.blocker_watchdog import (
     BLOCKER_SETTLE_LOST,
     BlockerSentry,
@@ -169,7 +177,7 @@ class MilestoneStage:
 
 @dataclass
 class LoopConfig:
-    """里程碑配置整体：运行参数 + 路径 + 关卡列表。"""
+    """里程碑配置整体：运行参数 + 路径 + 关卡列表 + 可插拔策略配置。"""
 
     run: LoopRunConfig
     stages: list[MilestoneStage]
@@ -179,6 +187,12 @@ class LoopConfig:
     infer_overrides: dict[str, Any] | None = None
     """core ``InferConfig`` 字段覆盖（``dataclasses.replace`` 粒度）——里程碑
     关卡专属调参留在 bridge 侧，不污染 core 的 infer_v1.yaml（连带其单测）。"""
+    policy_spec: str | None = None
+    """策略规格标识（如 ``"track_a_v1"``、``"unified_v8"``、``"unified_v9"``）。"""
+    policy_factory: str | None = None
+    """外部策略执行器导入工厂（如 ``"pkg.mod:Cls"``，严禁硬编码私有路径）。"""
+    policy_kwargs: dict[str, Any] | None = None
+    """传给外部策略执行器构造函数的附加关键字参数。"""
 
 
 def load_loop_config(path: str | Path) -> LoopConfig:
@@ -239,6 +253,17 @@ def load_loop_config(path: str | Path) -> LoopConfig:
         raise ValueError("infer_overrides 必须是 mapping")
     if overrides:
         overrides = {k: v for k, v in overrides.items() if not k.startswith("_")}
+
+    raw_pspec = raw.get("policy_spec")
+    policy_spec = os.path.expandvars(str(raw_pspec)).strip() if raw_pspec else None
+    raw_pfac = raw.get("policy_factory")
+    policy_factory = os.path.expandvars(str(raw_pfac)).strip() if raw_pfac else None
+    p_kwargs = raw.get("policy_kwargs")
+    if p_kwargs is not None and not isinstance(p_kwargs, dict):
+        raise ValueError("policy_kwargs 必须是 mapping")
+    if p_kwargs:
+        p_kwargs = {k: v for k, v in p_kwargs.items() if not k.startswith("_")}
+
     return LoopConfig(
         run=run,
         stages=stages,
@@ -246,6 +271,9 @@ def load_loop_config(path: str | Path) -> LoopConfig:
         npz_path=config_path("npz"),
         infer_cfg_path=config_path("infer_cfg"),
         infer_overrides=overrides,
+        policy_spec=policy_spec,
+        policy_factory=policy_factory,
+        policy_kwargs=p_kwargs,
     )
 
 
@@ -255,7 +283,7 @@ def load_loop_config(path: str | Path) -> LoopConfig:
 
 
 class LoopPolicy(Protocol):
-    """模型侧决策接口（core track_a_v1 的适配签名；单测用假 policy）。"""
+    """模型侧决策接口（track_a_v1 与 unified_v8/v9 共用签名）。"""
 
     def decide(
         self,
@@ -277,6 +305,16 @@ class RecordingPolicy:
         """``on_action(action, tick)`` 在每次 inner 决策出动作时同步调用。"""
         self._inner = inner
         self._on_action = on_action
+
+    def reset_episode(self) -> None:
+        reset_fn = getattr(self._inner, "reset_episode", None)
+        if callable(reset_fn):
+            reset_fn()
+
+    def set_stage(self, stage_id: str, roster: list[dict[str, Any]]) -> None:
+        bind_fn = getattr(self._inner, "set_stage", None)
+        if callable(bind_fn):
+            bind_fn(stage_id, roster)
 
     def decide(
         self,
@@ -391,6 +429,88 @@ def _parse_deploy_location(location: Any) -> tuple[int, int] | None:
     return int(row), int(col)
 
 
+def _valid_int_val(val: Any) -> int | None:
+    if isinstance(val, numbers.Integral) and not isinstance(val, bool):
+        return int(val)
+    return None
+
+
+def _parse_action_grid_rc(act: dict[str, Any]) -> tuple[int, int] | None:
+    """从动作字典的 `location=[col, row]` 或显式整数 `row`/`col` 提取 `(row, col)`。"""
+    loc = _parse_deploy_location(act.get("location"))
+    if loc is not None:
+        return loc
+    r = _valid_int_val(act.get("row"))
+    c = _valid_int_val(act.get("col"))
+    if r is not None and c is not None:
+        return r, c
+    return None
+
+
+def _entity_match_keys(entry: dict[str, Any]) -> set[str]:
+    keys: set[str] = set()
+    for k in (
+        "runtime_id",
+        "supply_id",
+        "manual_id",
+        "card_key",
+        "key",
+        "token_id",
+        "id",
+        "name",
+    ):
+        v = entry.get(k)
+        if v is not None and str(v).strip():
+            keys.add(str(v).strip())
+    return keys
+
+
+def _find_matching_card(
+    cards: list[dict[str, Any]], act: dict[str, Any]
+) -> dict[str, Any] | None:
+    act_keys = _entity_match_keys(act)
+    if not act_keys:
+        return None
+    for card in cards:
+        if act_keys & _entity_match_keys(card):
+            return card
+    return None
+
+
+def _remove_matching_deployed_virtual(
+    pool: list[dict[str, Any]],
+    act: dict[str, Any],
+    coords: tuple[int, int] | None,
+) -> bool:
+    """在虚拟在场列表中按坐标优先、其次唯一 ID / 名称精确移除单个实体。"""
+    if coords is not None:
+        tr, tc = coords
+        for idx, item in enumerate(pool):
+            ir = _valid_int_val(item.get("row"))
+            ic = _valid_int_val(item.get("col"))
+            if ir == tr and ic == tc:
+                pool.pop(idx)
+                return True
+        return False
+
+    for uniq_k in ("runtime_id", "supply_id"):
+        uval = act.get(uniq_k)
+        if uval is not None and str(uval).strip():
+            for idx, item in enumerate(pool):
+                if str(item.get(uniq_k) or "") == str(uval).strip():
+                    pool.pop(idx)
+                    return True
+
+    act_keys = _entity_match_keys(act)
+    if not act_keys:
+        return False
+    for idx in range(len(pool) - 1, -1, -1):
+        if act_keys & _entity_match_keys(pool[idx]):
+            pool.pop(idx)
+            return True
+    return False
+
+
 def synthesize_battle_state(
     emit: dict[str, Any],
     squad_names: list[str],
@@ -403,68 +523,389 @@ def synthesize_battle_state(
     max_dp: int | float | None = None,
     battle_seconds: float | None = None,
     life: int | None = None,
+    stage_tokens: list[dict[str, Any]] | None = None,
+    summon_cards: list[dict[str, Any]] | None = None,
+    stage_devices: list[dict[str, Any]] | None = None,
+    map_obstacles: list[dict[str, Any]] | None = None,
+    entity_skill_ready_by_key: dict[str, bool | None] | None = None,
 ) -> dict[str, Any]:
     """原始心跳快照 + 编队名册 + 已下发动作台账 → 喂给模型的完整状态。
 
-    保持前 3 个位置参数完全向后兼容，并支持通过 keyword-only 参数或从 ``emit``
-    透传 ``skill_ready``/``skill_type``/``hand[].cost``/``unit_limit``/
-    ``remaining_slots``/``max_dp``/``battle_seconds``/``life``（缺失或 ``None`` 时
-    绝不伪造写入键）。
+    保持前 3 个位置参数完全向后兼容，同时支持 ``v9`` 虚拟实体台账：
+    - 维护 ``deployed_tokens`` 与 ``deployed_summons`` 在场坐标台账；
+    - 收到 ``Deploy*`` 与 ``Retreat*`` 时增删在场记录并扣减虚拟手牌库存；
+    - ``remaining_slots`` 仅扣减编队干员与 ``slot_cost >= 1`` 的召唤物，
+      免占部署位道具（``slot_cost == 0``）绝不扣减 ``remaining_slots``。
     """
     emit_dep_meta: dict[str, dict[str, Any]] = {}
     for item in emit.get("deployed") or ():
         if isinstance(item, dict) and item.get("name"):
             emit_dep_meta[str(item["name"])] = item
 
+    emit_hand_meta: dict[str, dict[str, Any]] = {}
     emit_hand_cost: dict[str, int | float] = {}
     for item in emit.get("hand") or ():
         if isinstance(item, dict) and item.get("name"):
+            h_name = str(item["name"])
+            emit_hand_meta[h_name] = item
             raw_c = item.get("cost")
             if isinstance(raw_c, numbers.Real) and not isinstance(raw_c, bool):
-                emit_hand_cost[str(item["name"])] = (
+                emit_hand_cost[h_name] = (
                     int(raw_c) if isinstance(raw_c, numbers.Integral) else float(raw_c)
                 )
 
+    already_synth = bool(emit.get("synthesized"))
+    raw_stage_tokens = (
+        stage_tokens if stage_tokens is not None else emit.get("stage_tokens")
+    )
+    raw_summon_cards = (
+        summon_cards if summon_cards is not None else emit.get("summon_cards")
+    )
+    raw_stage_devices = (
+        stage_devices if stage_devices is not None else emit.get("stage_devices")
+    )
+    raw_map_obstacles = (
+        map_obstacles if map_obstacles is not None else emit.get("map_obstacles")
+    )
+
+    tok_cards: list[dict[str, Any]] = [
+        dict(t) for t in (raw_stage_tokens or ()) if isinstance(t, dict)
+    ]
+    sum_cards: list[dict[str, Any]] = [
+        dict(s) for s in (raw_summon_cards or ()) if isinstance(s, dict)
+    ]
+    dep_tokens: list[dict[str, Any]] = [
+        dict(dt) for dt in (emit.get("deployed_tokens") or ()) if isinstance(dt, dict)
+    ]
+    dep_summons: list[dict[str, Any]] = [
+        dict(ds) for ds in (emit.get("deployed_summons") or ()) if isinstance(ds, dict)
+    ]
+
+    known_tok_keys: set[str] = set()
+    for tc in tok_cards:
+        known_tok_keys.update(_entity_match_keys(tc))
+    known_sum_keys: set[str] = set()
+    for sc in sum_cards:
+        known_sum_keys.update(_entity_match_keys(sc))
+
+    has_virtual_activity = False
     deployed_by_name: dict[str, dict[str, Any]] = {}
     speedup_toggles = 0
+
     for act in history:
         atype = str(act.get("type") or "")
         if atype == "SpeedUp":
             speedup_toggles += 1
             continue
+
         name = str(act.get("name") or "")
-        if not name or name not in squad_names:
+        v9_kind = str(act.get("v9_kind") or "").strip().lower()
+        act_id = str(act.get("token_id") or act.get("id") or "").strip()
+        act_keys = _entity_match_keys(act)
+
+        # 1. 常规编队干员动作（排除显式标记为虚拟实体的同名冲突）
+        if (
+            name
+            and name in squad_names
+            and atype in ("Deploy", "Retreat")
+            and v9_kind not in ("token", "stage_token", "summon", "stage_device")
+        ):
+            if atype == "Deploy":
+                entry: dict[str, Any] = {"name": name}
+                parsed_loc = _parse_deploy_location(act.get("location"))
+                if parsed_loc is not None:
+                    row, col = parsed_loc
+                    entry["row"] = row
+                    entry["col"] = col
+                direction = act.get("direction")
+                if isinstance(direction, str) and direction:
+                    entry["direction"] = str(direction)
+
+                sk_type: Any = (
+                    skill_type_by_name[name]
+                    if skill_type_by_name is not None and name in skill_type_by_name
+                    else emit_dep_meta.get(name, {}).get("skill_type")
+                )
+                if isinstance(sk_type, str) and sk_type.strip():
+                    entry["skill_type"] = sk_type.strip()
+
+                sk_ready: Any = (
+                    skill_ready_by_name[name]
+                    if skill_ready_by_name is not None and name in skill_ready_by_name
+                    else emit_dep_meta.get(name, {}).get("skill_ready")
+                )
+                if isinstance(sk_ready, bool):
+                    entry["skill_ready"] = sk_ready
+
+                raw_sc = act.get(
+                    "slot_cost", emit_dep_meta.get(name, {}).get("slot_cost")
+                )
+                sc_int = _valid_int_val(raw_sc)
+                if sc_int is not None and sc_int >= 0:
+                    entry["slot_cost"] = sc_int
+
+                deployed_by_name[name] = entry
+            elif atype == "Retreat":
+                deployed_by_name.pop(name, None)
             continue
-        if atype == "Deploy":
-            entry: dict[str, Any] = {"name": name}
-            parsed_loc = _parse_deploy_location(act.get("location"))
-            if parsed_loc is not None:
-                row, col = parsed_loc
-                entry["row"] = row
-                entry["col"] = col
-            direction = act.get("direction")
-            if isinstance(direction, str) and direction:
-                entry["direction"] = str(direction)
 
-            sk_type: Any = (
-                skill_type_by_name[name]
-                if skill_type_by_name is not None and name in skill_type_by_name
-                else emit_dep_meta.get(name, {}).get("skill_type")
+        # 2. 虚拟关卡道具（Token）部署与撤回
+        is_tok_deploy = atype == "DeployToken" or (
+            atype == "Deploy"
+            and (
+                v9_kind in ("token", "stage_token")
+                or bool(act_keys & known_tok_keys)
+                or act_id in FREE_SLOT_TOKEN_IDS
+                or act_id.startswith("trap_")
+                or str(act.get("behavior") or "").strip().lower() in FREE_SLOT_BEHAVIORS
+                or name.strip().lower() in ("roadblock", "障碍物")
             )
-            if isinstance(sk_type, str) and sk_type.strip():
-                entry["skill_type"] = sk_type.strip()
-
-            sk_ready: Any = (
-                skill_ready_by_name[name]
-                if skill_ready_by_name is not None and name in skill_ready_by_name
-                else emit_dep_meta.get(name, {}).get("skill_ready")
+        )
+        if is_tok_deploy:
+            has_virtual_activity = True
+            coords = _parse_action_grid_rc(act)
+            matched_tc = _find_matching_card(tok_cards, act)
+            tok_id = str(
+                act.get("token_id")
+                or act.get("id")
+                or (matched_tc or {}).get("id")
+                or name
+                or "trap_001_crate"
             )
-            if isinstance(sk_ready, bool):
-                entry["skill_ready"] = sk_ready
+            tok_name = str(name or (matched_tc or {}).get("name") or tok_id)
+            if (
+                already_synth
+                and stage_tokens is None
+                and coords is not None
+                and any(
+                    _valid_int_val(dt.get("row")) == coords[0]
+                    and _valid_int_val(dt.get("col")) == coords[1]
+                    and str(dt.get("id") or "") == tok_id
+                    for dt in dep_tokens
+                )
+            ):
+                continue
 
-            deployed_by_name[name] = entry
-        elif atype == "Retreat":
-            deployed_by_name.pop(name, None)
+            if matched_tc is not None:
+                for sk_k in ("count", "stock"):
+                    cur_c = _valid_int_val(matched_tc.get(sk_k))
+                    if cur_c is not None:
+                        matched_tc[sk_k] = max(0, cur_c - 1)
+
+            beh = str(
+                act.get("behavior") or (matched_tc or {}).get("behavior") or ""
+            ).strip()
+            is_obs = bool(
+                act.get("obstacle")
+                or (matched_tc or {}).get("obstacle")
+                or tok_id == "trap_001_crate"
+                or beh.lower() == "roadblock"
+                or tok_name.lower() in ("roadblock", "障碍物")
+            )
+            tok_sc = infer_default_slot_cost(
+                matched_tc if matched_tc is not None else act,
+                default_for_operator=0,
+            )
+            if _valid_int_val(act.get("slot_cost")) is not None:
+                tok_sc = max(0, int(act["slot_cost"]))
+            dt_rec: dict[str, Any] = {
+                "id": tok_id,
+                "name": tok_name,
+                "obstacle": is_obs,
+                "retreatable": (matched_tc or {}).get("retreatable", True) is not False,
+                "slot_cost": tok_sc,
+            }
+            if coords is not None:
+                dt_rec["row"], dt_rec["col"] = coords
+            if beh:
+                dt_rec["behavior"] = beh
+            if act.get("supply_id"):
+                dt_rec["supply_id"] = act["supply_id"]
+            if act.get("runtime_id") is not None:
+                dt_rec["runtime_id"] = act["runtime_id"]
+            if isinstance(act.get("direction"), str) and act["direction"]:
+                dt_rec["direction"] = str(act["direction"])
+
+            if coords is not None and tok_id != "trap_040_canoe":
+                dep_tokens = [
+                    x
+                    for x in dep_tokens
+                    if not (
+                        _valid_int_val(x.get("row")) == coords[0]
+                        and _valid_int_val(x.get("col")) == coords[1]
+                        and str(x.get("id") or "") == tok_id
+                    )
+                ]
+            dep_tokens.append(dt_rec)
+            continue
+
+        is_tok_retreat = atype == "RetreatToken" or (
+            atype == "Retreat"
+            and (
+                v9_kind in ("token", "stage_token")
+                or bool(act_keys & known_tok_keys)
+                or any(bool(act_keys & _entity_match_keys(dt)) for dt in dep_tokens)
+                or act_id.startswith(("trap_", "stage-supply:"))
+                or name.strip().lower() in ("roadblock", "障碍物")
+            )
+        )
+        if is_tok_retreat:
+            has_virtual_activity = True
+            coords = _parse_action_grid_rc(act)
+            _remove_matching_deployed_virtual(dep_tokens, act, coords)
+            continue
+
+        # 3. 虚拟召唤物（Summon）部署与撤回
+        is_sum_deploy = atype == "DeploySummon" or (
+            atype == "Deploy"
+            and (
+                v9_kind == "summon"
+                or bool(act_keys & known_sum_keys)
+                or act_id.startswith(("summon:", "token_"))
+            )
+        )
+        if is_sum_deploy:
+            has_virtual_activity = True
+            coords = _parse_action_grid_rc(act)
+            matched_sc = _find_matching_card(sum_cards, act)
+            sum_id = str(
+                act.get("id")
+                or act.get("token_id")
+                or (matched_sc or {}).get("token_id")
+                or (matched_sc or {}).get("id")
+                or name
+            )
+            sum_name = str(name or (matched_sc or {}).get("name") or sum_id)
+            if (
+                already_synth
+                and summon_cards is None
+                and coords is not None
+                and any(
+                    _valid_int_val(ds.get("row")) == coords[0]
+                    and _valid_int_val(ds.get("col")) == coords[1]
+                    and str(ds.get("id") or "") == sum_id
+                    for ds in dep_summons
+                )
+            ):
+                continue
+
+            if matched_sc is not None:
+                for sk_k in ("stock", "count"):
+                    cur_s = _valid_int_val(matched_sc.get(sk_k))
+                    if cur_s is not None:
+                        matched_sc[sk_k] = max(0, cur_s - 1)
+
+            sum_slot_cost = infer_default_slot_cost(
+                matched_sc if matched_sc is not None else act,
+                default_for_operator=0,
+            )
+            if _valid_int_val(act.get("slot_cost")) is not None:
+                sum_slot_cost = max(0, int(act["slot_cost"]))
+            elif _valid_int_val(act.get("deployment_slot_cost")) is not None:
+                sum_slot_cost = max(0, int(act["deployment_slot_cost"]))
+
+            ds_rec: dict[str, Any] = {
+                "id": sum_id,
+                "name": sum_name,
+                "slot_cost": sum_slot_cost,
+                "retreatable": True,
+            }
+            if coords is not None:
+                ds_rec["row"], ds_rec["col"] = coords
+            ckey = (
+                act.get("card_key")
+                or (matched_sc or {}).get("key")
+                or (matched_sc or {}).get("card_key")
+            )
+            if ckey:
+                ds_rec["card_key"] = str(ckey)
+            tok_id_s = act.get("token_id") or (matched_sc or {}).get("token_id")
+            if tok_id_s:
+                ds_rec["token_id"] = str(tok_id_s)
+            if act.get("runtime_id") is not None:
+                ds_rec["runtime_id"] = act["runtime_id"]
+            if isinstance(act.get("direction"), str) and act["direction"]:
+                ds_rec["direction"] = str(act["direction"])
+            dep_summons.append(ds_rec)
+            continue
+
+        is_sum_retreat = atype == "RetreatSummon" or (
+            atype == "Retreat"
+            and (
+                v9_kind == "summon"
+                or bool(act_keys & known_sum_keys)
+                or any(bool(act_keys & _entity_match_keys(ds)) for ds in dep_summons)
+                or act_id.startswith(("summon:", "token:", "token_"))
+            )
+        )
+        if is_sum_retreat:
+            has_virtual_activity = True
+            coords = _parse_action_grid_rc(act)
+            _remove_matching_deployed_virtual(dep_summons, act, coords)
+            continue
+
+    # 同步刷新虚拟手牌库存与在场激活上限标记
+    for tc in tok_cards:
+        tc_keys = _entity_match_keys(tc)
+        act_cnt = sum(1 for dt in dep_tokens if bool(tc_keys & _entity_match_keys(dt)))
+        if "active_count" in tc or act_cnt > 0:
+            tc["active_count"] = act_cnt
+        tc["slot_cost"] = infer_default_slot_cost(tc, default_for_operator=0)
+        rem_cnt = _valid_int_val(tc.get("count"))
+        if rem_cnt is None:
+            rem_cnt = _valid_int_val(tc.get("stock"))
+        max_act = _valid_int_val(tc.get("max_active"))
+        is_cool = bool(tc.get("cooling", False))
+        if (
+            (rem_cnt is not None and rem_cnt <= 0)
+            or is_cool
+            or (max_act is not None and max_act > 0 and act_cnt >= max_act)
+        ):
+            tc["available"] = False
+        elif "available" not in tc:
+            tc["available"] = True
+
+    for sc in sum_cards:
+        sc_keys = _entity_match_keys(sc)
+        dep_cnt = sum(1 for ds in dep_summons if bool(sc_keys & _entity_match_keys(ds)))
+        if "deployed" in sc or dep_cnt > 0:
+            sc["deployed"] = dep_cnt
+        sc["slot_cost"] = infer_default_slot_cost(sc, default_for_operator=0)
+        rem_stk = _valid_int_val(sc.get("stock"))
+        if rem_stk is None:
+            rem_stk = _valid_int_val(sc.get("count"))
+        max_dep = _valid_int_val(sc.get("max_deploy_count"))
+        is_cool = bool(sc.get("cooling", False))
+        if (
+            (rem_stk is not None and rem_stk <= 0)
+            or is_cool
+            or (max_dep is not None and max_dep > 0 and dep_cnt >= max_dep)
+        ):
+            sc["available"] = False
+        elif "available" not in sc:
+            sc["available"] = True
+
+    # 同步场地机关与在场召唤物的视觉 skill_ready 覆盖
+    dev_list: list[dict[str, Any]] = [
+        dict(sd) for sd in (raw_stage_devices or ()) if isinstance(sd, dict)
+    ]
+    if entity_skill_ready_by_key:
+        for pool_e in (dev_list, dep_summons):
+            for ent in pool_e:
+                er, ec = _valid_int_val(ent.get("row")), _valid_int_val(ent.get("col"))
+                coord_tag = f"@{er},{ec}" if (er is not None and ec is not None) else ""
+                hit_val: bool | None = None
+                if coord_tag and coord_tag in entity_skill_ready_by_key:
+                    hit_val = entity_skill_ready_by_key[coord_tag]
+                else:
+                    for ek in _entity_match_keys(ent):
+                        if ek in entity_skill_ready_by_key:
+                            hit_val = entity_skill_ready_by_key[ek]
+                            break
+                if isinstance(hit_val, bool):
+                    ent["skill_ready"] = hit_val
+                    if "charging" in ent:
+                        ent["charging"] = not hit_val
 
     hand: list[dict[str, Any]] = []
     for n in squad_names:
@@ -484,6 +925,19 @@ def synthesize_battle_state(
             card["cost"] = (
                 int(c_val) if isinstance(c_val, numbers.Integral) else float(c_val)
             )
+        src_h = emit_hand_meta.get(n)
+        if src_h is not None:
+            for opt_k in (
+                "id",
+                "rect",
+                "index",
+                "slot_index",
+                "slot_cost",
+                "choose_facing",
+                "cooldown_rem",
+            ):
+                if opt_k in src_h:
+                    card[opt_k] = src_h[opt_k]
         hand.append(card)
 
     deployed = list(deployed_by_name.values())
@@ -494,10 +948,45 @@ def synthesize_battle_state(
         "deployed": deployed,
         "synthesized": True,
     }
+    if raw_stage_tokens is not None or tok_cards:
+        out["stage_tokens"] = tok_cards
+    if (
+        "deployed_tokens" in emit
+        or raw_stage_tokens is not None
+        or dep_tokens
+        or has_virtual_activity
+    ):
+        out["deployed_tokens"] = dep_tokens
+    if raw_summon_cards is not None or sum_cards:
+        out["summon_cards"] = sum_cards
+    if "deployed_summons" in emit or raw_summon_cards is not None or dep_summons:
+        out["deployed_summons"] = dep_summons
+    if raw_stage_devices is not None:
+        out["stage_devices"] = dev_list
+    if raw_map_obstacles is not None:
+        out["map_obstacles"] = [
+            dict(mo) for mo in raw_map_obstacles if isinstance(mo, dict)
+        ]
+
     if "in_speedup" in emit or speedup_toggles > 0:
         out["in_speedup"] = bool(emit.get("in_speedup", False)) ^ (
             speedup_toggles % 2 == 1
         )
+
+    # 仅统计在场编队干员（默认 slot_cost=1）及占槽召唤物（slot_cost >= 1）；
+    # 路障箱/地雷/夹子/水上平台等 slot_cost == 0 的道具绝不扣减 remaining_slots！
+    occupied_unit_slots = 0
+    for d_op in deployed:
+        op_sc = _valid_int_val(d_op.get("slot_cost"))
+        occupied_unit_slots += op_sc if (op_sc is not None and op_sc >= 0) else 1
+    for d_sum in dep_summons:
+        s_sc = _valid_int_val(d_sum.get("slot_cost", d_sum.get("deployment_slot_cost")))
+        if s_sc is not None and s_sc >= 1:
+            occupied_unit_slots += s_sc
+    for d_tok in dep_tokens:
+        t_sc = _valid_int_val(d_tok.get("slot_cost"))
+        if t_sc is not None and t_sc >= 1:
+            occupied_unit_slots += t_sc
 
     ul_val = unit_limit if unit_limit is not None else emit.get("unit_limit")
     if (
@@ -506,7 +995,7 @@ def synthesize_battle_state(
         and int(ul_val) > 0
     ):
         out["unit_limit"] = int(ul_val)
-        out["remaining_slots"] = max(0, int(ul_val) - len(deployed))
+        out["remaining_slots"] = max(0, int(ul_val) - occupied_unit_slots)
     else:
         raw_rem = emit.get("remaining_slots")
         if (
@@ -549,52 +1038,98 @@ def synthesize_battle_state(
     return out
 
 
+_SKILL_ACTION_TYPES = ("Skill", "SkillDevice", "SkillSummon")
+_RETREAT_ACTION_TYPES = ("Retreat", "RetreatToken", "RetreatSummon")
+
+
+def _is_valid_grid_rc(row: int, col: int, synth_state: dict[str, Any]) -> bool:
+    if row < 0 or col < 0:
+        return False
+    map_hw = synth_state.get("map_hw")
+    if (
+        isinstance(map_hw, (list, tuple))
+        and len(map_hw) == 2
+        and _valid_int_val(map_hw[0]) is not None
+        and _valid_int_val(map_hw[1]) is not None
+        and int(map_hw[0]) > 0
+        and int(map_hw[1]) > 0
+    ):
+        return row < int(map_hw[0]) and col < int(map_hw[1])
+    return True
+
+
 def attach_deployed_location(
     action: dict[str, Any], synth_state: dict[str, Any]
 ) -> dict[str, Any] | None:
-    """为 ``Skill`` / ``Retreat`` 动作强制校验并补齐在场干员坐标 ``[col, row]``。
+    """为 ``Skill*`` / ``Retreat*`` 动作校验并补齐目标坐标 ``[col, row]``。
 
-    根因修复（2026-11-27）：补丁 MAA ``SingleStepTask.cpp:56`` 每拍新建瞬态实例导致
-    ``m_battlefield_opers`` 恒空，无 ``location`` 按名下发 ``Skill``/``Retreat`` 在
-    ``BattleHelper.cpp`` 中 100% 报 ``No oper`` 不点击却返回 ``true`` 假成功。
-
-    规则：
-    - 非 ``Skill``/``Retreat`` 动作原样返回浅拷贝；
-    - ``Skill``/``Retreat`` 必须在 ``synth_state["deployed"]`` 台账中找到同名在场干员：
-      * 若台账条目含合法整数 ``(row, col)``，强制写入 ``"location": [col, row]``；
-      * 若台账条目无坐标但动作自身已携带合法 ``[col, row]``，归一化后放行；
-      * 若干员根本不在场或无任何合法坐标，返回 ``None`` 拒绝盲发。
+    支持：
+    - ``Skill`` / ``SkillDevice`` / ``SkillSummon`` 与
+      ``Retreat`` / ``RetreatToken`` / ``RetreatSummon``；
+    - 若动作已携带合法网格坐标 ``location: [col, row]``，直接校验并保留放行；
+    - 若未携带坐标，则在 ``deployed``、``deployed_tokens``、``deployed_summons``、
+      ``stage_devices`` 台账中查找绑定坐标；找不到合法坐标则返回 ``None`` 拒绝盲发。
     """
     atype = str(action.get("type") or "")
-    if atype not in ("Skill", "Retreat"):
+    if atype not in (*_SKILL_ACTION_TYPES, *_RETREAT_ACTION_TYPES):
         return dict(action)
-    name = str(action.get("name") or "")
-    if not name:
+
+    # 1. 若动作自身已携带合法网格坐标，直接归一化保留放行
+    explicit_rc = _parse_action_grid_rc(action)
+    if explicit_rc is not None:
+        r_exp, c_exp = explicit_rc
+        if _is_valid_grid_rc(r_exp, c_exp, synth_state):
+            out = dict(action)
+            out["location"] = [int(c_exp), int(r_exp)]
+            return out
         return None
-    deployed_entry: dict[str, Any] | None = None
-    for item in synth_state.get("deployed") or []:
-        if isinstance(item, dict) and str(item.get("name") or "") == name:
-            deployed_entry = item
-            break
-    if deployed_entry is None:
+
+    # 2. 未带坐标时，在对应在场台账中查找绑定坐标
+    query_keys = _entity_match_keys(action)
+    if not query_keys:
         return None
-    row = deployed_entry.get("row")
-    col = deployed_entry.get("col")
-    if (
-        not isinstance(row, bool)
-        and not isinstance(col, bool)
-        and isinstance(row, numbers.Integral)
-        and isinstance(col, numbers.Integral)
+
+    v9_kind = str(action.get("v9_kind") or "").strip().lower()
+    deployed = synth_state.get("deployed") or ()
+    deployed_tokens = synth_state.get("deployed_tokens") or ()
+    deployed_summons = synth_state.get("deployed_summons") or ()
+    stage_devices = synth_state.get("stage_devices") or ()
+
+    if atype == "SkillDevice" or (atype == "Skill" and v9_kind == "stage_device"):
+        candidate_pools: tuple[Any, ...] = (stage_devices,)
+    elif atype == "SkillSummon" or (atype == "Skill" and v9_kind == "summon"):
+        candidate_pools = (deployed_summons,)
+    elif atype == "RetreatToken" or (
+        atype == "Retreat" and v9_kind in ("token", "stage_token")
     ):
-        out = dict(action)
-        out["location"] = [int(col), int(row)]
-        return out
-    fallback = _parse_deploy_location(action.get("location"))
-    if fallback is not None:
-        r_fb, c_fb = fallback
-        out = dict(action)
-        out["location"] = [c_fb, r_fb]
-        return out
+        candidate_pools = (deployed_tokens,)
+    elif atype == "RetreatSummon" or (atype == "Retreat" and v9_kind == "summon"):
+        candidate_pools = (deployed_summons,)
+    elif atype == "Skill":
+        candidate_pools = (deployed, stage_devices, deployed_summons)
+    else:
+        candidate_pools = (deployed, deployed_tokens, deployed_summons)
+
+    name_exact = str(action.get("name") or "")
+    for pool in candidate_pools:
+        for item in pool:
+            if not isinstance(item, dict):
+                continue
+            matched = bool(
+                name_exact and str(item.get("name") or "") == name_exact
+            ) or bool(query_keys & _entity_match_keys(item))
+            if not matched:
+                continue
+            row = _valid_int_val(item.get("row"))
+            col = _valid_int_val(item.get("col"))
+            if (
+                row is not None
+                and col is not None
+                and _is_valid_grid_rc(row, col, synth_state)
+            ):
+                out = dict(action)
+                out["location"] = [int(col), int(row)]
+                return out
     return None
 
 
@@ -701,18 +1236,15 @@ def _is_unspent_ghost_deploy(
         return float(new_costs) > max_possible_landed
 
     if extra_dp > 0.0:
-        max_possible_landed = (
-            min(cap_dp, float(prev_costs) + dt_s * dp_rate + extra_dp - 4.0)
-            + float(margin)
-        )
+        max_possible_landed = min(
+            cap_dp, float(prev_costs) + dt_s * dp_rate + extra_dp - 4.0
+        ) + float(margin)
         return float(new_costs) > max_possible_landed
 
     return True
 
 
-def _remove_last_identity(
-    items: list[dict[str, Any]], target: dict[str, Any]
-) -> bool:
+def _remove_last_identity(items: list[dict[str, Any]], target: dict[str, Any]) -> bool:
     for idx in range(len(items) - 1, -1, -1):
         if items[idx] is target:
             items.pop(idx)
@@ -725,6 +1257,13 @@ def _was_retreated(name: str, history: list[dict[str, Any]]) -> bool:
     outcome = False
     for act in history:
         if str(act.get("name") or "") != name:
+            continue
+        if str(act.get("v9_kind") or "").strip().lower() in (
+            "token",
+            "stage_token",
+            "summon",
+            "stage_device",
+        ):
             continue
         t = str(act.get("type") or "")
         if t == "Retreat":
@@ -746,6 +1285,7 @@ def battle_decision_loop(
     stage_meta: dict[str, Any] | None = None,
     skill_ready_detector: Callable[[Any, list[dict[str, Any]]], dict[str, bool | None]]
     | None = None,
+    v9_visual_detector: Any | None = None,
 ) -> LoopStats:
     """战斗段决策循环状态机（**纯逻辑**，假 policy + 假状态流可全程驱动）。
 
@@ -761,13 +1301,17 @@ def battle_decision_loop(
     5. **自然结束判据（签名冻结）**：开闸后连续 ``cfg.freeze_ticks`` 拍
        签名不变 → 战斗结束（``out_of_battle``），去走结算；
     6. ``policy.decide`` 吃的是 :func:`synthesize_battle_state` 合成的完整
-       状态（台账 hand/deployed + ``in_battle=True``）；出动作则下发并入
+       状态（台账 hand/deployed + 虚拟实体 + ``in_battle=True``）；出动作则下发并入
        台账，**下发被拒/回收超时不中止循环**（``actions_lost`` 计数）；
        动作上限兜底（``action_cap``）。
 
     判终分支为正交枚举，便于下游按原因记账；``states`` 不由本函数持有，
     调用方在生成 ``tick_samples`` 时就地落盘。
     """
+    reset_ep = getattr(policy, "reset_episode", None)
+    if callable(reset_ep):
+        reset_ep()
+
     meta = stage_meta or {}
     cost_by_name: dict[str, int | float] | None = (
         dict(meta["cost_by_name"])
@@ -818,6 +1362,30 @@ def battle_decision_loop(
         if isinstance(raw_pot_tol, numbers.Real) and not isinstance(raw_pot_tol, bool)
         else 2.0
     )
+    meta_stage_tokens: list[dict[str, Any]] | None = (
+        [dict(x) for x in meta["stage_tokens"] if isinstance(x, dict)]
+        if isinstance(meta.get("stage_tokens"), list)
+        else None
+    )
+    meta_summon_cards: list[dict[str, Any]] | None = (
+        [dict(x) for x in meta["summon_cards"] if isinstance(x, dict)]
+        if isinstance(meta.get("summon_cards"), list)
+        else None
+    )
+    meta_stage_devices: list[dict[str, Any]] | None = (
+        [dict(x) for x in meta["stage_devices"] if isinstance(x, dict)]
+        if isinstance(meta.get("stage_devices"), list)
+        else None
+    )
+    meta_map_obstacles: list[dict[str, Any]] | None = (
+        [dict(x) for x in meta["map_obstacles"] if isinstance(x, dict)]
+        if isinstance(meta.get("map_obstacles"), list)
+        else None
+    )
+
+    v9_det = (
+        v9_visual_detector if v9_visual_detector is not None else skill_ready_detector
+    )
 
     stats = LoopStats()
     t0 = clock()
@@ -855,9 +1423,8 @@ def battle_decision_loop(
 
     def _advance_battle_clock(st: dict[str, Any]) -> float | None:
         nonlocal battle_elapsed_s, prev_battle_t_ms, prev_clock_s
-        has_t_ms = (
-            isinstance(st.get("t_ms"), numbers.Integral)
-            and not isinstance(st.get("t_ms"), bool)
+        has_t_ms = isinstance(st.get("t_ms"), numbers.Integral) and not isinstance(
+            st.get("t_ms"), bool
         )
         if has_t_ms:
             cur_t_ms = int(st["t_ms"])
@@ -882,6 +1449,7 @@ def battle_decision_loop(
         bsec: float | None,
         life_v: int | None,
         sk_ready: dict[str, bool | None] | None,
+        entity_sk_ready: dict[str, bool | None] | None = None,
     ) -> dict[str, Any]:
         return synthesize_battle_state(
             st,
@@ -894,7 +1462,36 @@ def battle_decision_loop(
             max_dp=meta_max_dp,
             battle_seconds=bsec,
             life=life_v,
+            stage_tokens=meta_stage_tokens if "stage_tokens" not in st else None,
+            summon_cards=meta_summon_cards if "summon_cards" not in st else None,
+            stage_devices=meta_stage_devices if "stage_devices" not in st else None,
+            map_obstacles=meta_map_obstacles if "map_obstacles" not in st else None,
+            entity_skill_ready_by_key=entity_sk_ready,
         )
+
+    def _apply_v9_hand_perception(
+        frame_obj: Any, synth_obj: dict[str, Any]
+    ) -> dict[str, Any]:
+        if frame_obj is None or v9_det is None:
+            return synth_obj
+        det_hand_fn = getattr(v9_det, "detect_v9_hand", None)
+        if not callable(det_hand_fn):
+            return synth_obj
+        if not (synth_obj.get("stage_tokens") or synth_obj.get("summon_cards")):
+            return synth_obj
+        upd_tok, upd_sum, upd_hand = det_hand_fn(
+            frame_obj,
+            synth_obj.get("stage_tokens"),
+            synth_obj.get("summon_cards"),
+            synth_obj.get("hand"),
+        )
+        enriched = dict(synth_obj)
+        if "stage_tokens" in synth_obj:
+            enriched["stage_tokens"] = upd_tok
+        if "summon_cards" in synth_obj:
+            enriched["summon_cards"] = upd_sum
+        enriched["hand"] = upd_hand
+        return enriched
 
     for sample in tick_samples:
         if on_tick is not None:
@@ -1027,6 +1624,17 @@ def battle_decision_loop(
             if target_deployed:
                 skill_ready_map = skill_ready_detector(sample.frame, target_deployed)
 
+        entity_ready_map: dict[str, bool | None] | None = None
+        if sample.frame is not None and v9_det is not None:
+            det_ent_fn = getattr(v9_det, "detect_v9_entities", None)
+            if callable(det_ent_fn):
+                v9_ents = [
+                    *(base_synth.get("stage_devices") or ()),
+                    *(base_synth.get("deployed_summons") or ()),
+                ]
+                if v9_ents:
+                    entity_ready_map = det_ent_fn(sample.frame, v9_ents)
+
         synth_state = (
             _build_synth(
                 state,
@@ -1034,10 +1642,12 @@ def battle_decision_loop(
                 bsec=cur_bsec,
                 life_v=cur_life,
                 sk_ready=skill_ready_map,
+                entity_sk_ready=entity_ready_map,
             )
-            if skill_ready_map is not None
+            if (skill_ready_map is not None or entity_ready_map is not None)
             else base_synth
         )
+        synth_state = _apply_v9_hand_perception(sample.frame, synth_state)
         prev_in_2x = bool(synth_state.get("in_speedup", False))
 
         raw_action = policy.decide(
@@ -1064,7 +1674,9 @@ def battle_decision_loop(
                     bsec=cur_bsec,
                     life_v=cur_life,
                     sk_ready=skill_ready_map,
+                    entity_sk_ready=entity_ready_map,
                 )
+                next_synth = _apply_v9_hand_perception(sample.frame, next_synth)
                 follow_raw = policy.decide(
                     next_synth,
                     list(temp_history),
@@ -1077,7 +1689,8 @@ def battle_decision_loop(
                     elif (
                         not bool(synth_state.get("in_speedup", False))
                         and not synth_state["deployed"]
-                        and str(follow_act.get("type") or "") == "Deploy"
+                        and str(follow_act.get("type") or "")
+                        in ("Deploy", "DeployToken", "DeploySummon")
                     ):
                         # 开局首名干员尚未下场且当前 1X：先部署再同链开 2X，零抢拍空窗
                         batch = [follow_act, speed_act]
@@ -1117,17 +1730,32 @@ def battle_decision_loop(
             atype = str(act.get("type") or "")
             if atype == "SpeedUp":
                 prev_in_2x = not prev_in_2x
-            elif atype == "Skill" and skill_ready_detector is not None:
-                mark_fn = getattr(skill_ready_detector, "mark_triggered", None)
-                if callable(mark_fn):
-                    mark_fn(str(act.get("name") or ""))
-            elif atype == "Deploy":
+            elif atype in _SKILL_ACTION_TYPES:
+                for det_target in (skill_ready_detector, v9_det):
+                    if det_target is None:
+                        continue
+                    mark_fn = getattr(det_target, "mark_triggered", None)
+                    if callable(mark_fn):
+                        act_n = str(act.get("name") or act.get("id") or "")
+                        if act_n:
+                            mark_fn(act_n)
+                        rc_sk = _parse_action_grid_rc(act)
+                        if rc_sk is not None and det_target is v9_det:
+                            mark_coord_fn = getattr(
+                                det_target, "mark_entity_triggered", None
+                            )
+                            if callable(mark_coord_fn):
+                                mark_coord_fn(f"@{rc_sk[0]},{rc_sk[1]}")
+                    if det_target is v9_det:
+                        break
+            elif atype in ("Deploy", "DeployToken", "DeploySummon"):
                 post_synth = _build_synth(
                     state,
                     history,
                     bsec=cur_bsec,
                     life_v=cur_life,
                     sk_ready=skill_ready_map,
+                    entity_sk_ready=entity_ready_map,
                 )
                 prev_in_2x = bool(post_synth.get("in_speedup", False))
                 dep_name = str(act.get("name") or "")
@@ -1141,6 +1769,24 @@ def battle_decision_loop(
                 }
                 if cost_by_name is not None and dep_name in cost_by_name:
                     pend["expected_cost"] = cost_by_name[dep_name]
+                elif isinstance(act.get("cost"), numbers.Real) and not isinstance(
+                    act.get("cost"), bool
+                ):
+                    pend["expected_cost"] = float(act["cost"])
+                else:
+                    v_card = _find_matching_card(
+                        [
+                            *(synth_state.get("stage_tokens") or ()),
+                            *(synth_state.get("summon_cards") or ()),
+                        ],
+                        act,
+                    )
+                    if (
+                        v_card is not None
+                        and isinstance(v_card.get("cost"), numbers.Real)
+                        and not isinstance(v_card.get("cost"), bool)
+                    ):
+                        pend["expected_cost"] = float(v_card["cost"])
                 if meta_max_dp is not None:
                     pend["max_dp"] = meta_max_dp
                 pending_deploy = pend
@@ -1714,6 +2360,249 @@ def load_core_policy(
     return _Policy()
 
 
+DEFAULT_EXTERNAL_POLICY_FACTORY = "sim_bridge.policy_executor:StagePolicyExecutor"
+"""外部统一策略执行器的默认逻辑模块入口（由运行环境 PYTHONPATH 解耦，零硬编码路径）。"""
+
+
+def _resolve_policy_factory(
+    factory: str | Callable[..., Any],
+) -> Callable[..., Any]:
+    """解析 `pkg.module:Attr` 或 `pkg.module.Attr` 为可调用对象。"""
+    if callable(factory):
+        return factory
+    spec = str(factory).strip()
+    if ":" in spec:
+        mod_name, attr_name = spec.split(":", 1)
+    elif "." in spec:
+        mod_name, attr_name = spec.rsplit(".", 1)
+    else:
+        raise ValueError(f"无法解析策略执行器入口标识: {factory!r}")
+    mod = importlib.import_module(mod_name.strip())
+    target = getattr(mod, attr_name.strip(), None)
+    if not callable(target):
+        raise TypeError(f"策略入口不可调用: {factory!r}")
+    return target
+
+
+class PluggablePolicyAdapter:
+    """将通用外部策略执行器（如 `StagePolicyExecutor`）适配为 `LoopPolicy` 协议。
+
+    - 支持关卡开始时通过 `set_stage(stage_id, roster)` 绑定地图与编队；
+    - 支持每局自动触发 `reset_episode()` 清空单局挂起计划与冷却台账；
+    - 当 `use_battle_seconds=True` 时，向秒级策略传递精确 `battle_seconds`。
+    """
+
+    def __init__(
+        self,
+        executor: Any,
+        *,
+        stage_id: str | None = None,
+        roster: list[dict[str, Any]] | None = None,
+        use_battle_seconds: bool = True,
+    ) -> None:
+        if not callable(getattr(executor, "decide", None)):
+            raise TypeError(f"外部策略对象缺少可调用的 decide 方法: {executor!r}")
+        self.executor = executor
+        self._use_battle_seconds = bool(use_battle_seconds)
+        self._accepts_t_kw = True
+        with contextlib.suppress(TypeError, ValueError):
+            sig = inspect.signature(executor.decide)
+            params = sig.parameters
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            self._accepts_t_kw = has_var_kw or ("t" in params)
+
+        if stage_id is not None and roster is not None:
+            self.set_stage(stage_id, roster)
+        else:
+            self.reset_episode()
+
+    def set_stage(self, stage_id: str, roster: list[dict[str, Any]]) -> None:
+        roster_copy = [dict(o) for o in roster]
+        set_stage_fn = getattr(self.executor, "set_stage", None)
+        if callable(set_stage_fn):
+            set_stage_fn(stage_id, roster_copy)
+        self.reset_episode()
+
+    def reset_episode(self) -> None:
+        reset_fn = getattr(self.executor, "reset_episode", None)
+        if callable(reset_fn):
+            reset_fn()
+
+    def decide(
+        self,
+        battle_state: dict[str, Any],
+        history: list[dict[str, Any]],
+        *,
+        t: int,
+    ) -> dict[str, Any] | None:
+        t_val: float | int = t
+        if self._use_battle_seconds:
+            bsec = battle_state.get("battle_seconds")
+            if (
+                isinstance(bsec, numbers.Real)
+                and not isinstance(bsec, bool)
+                and math.isfinite(float(bsec))
+                and float(bsec) >= 0.0
+            ):
+                t_val = float(bsec)
+        if self._accepts_t_kw:
+            return self.executor.decide(battle_state, history, t=t_val)
+        return self.executor.decide(battle_state, history)
+
+
+def _instantiate_external_executor(
+    factory_fn: Callable[..., Any],
+    *,
+    policy_spec: str | None,
+    stage: MilestoneStage,
+    ckpt_path: str | Path | None,
+    extra_kwargs: dict[str, Any] | None,
+) -> tuple[Any, bool]:
+    """按目标工厂签名自适应注入参数，返回 `(executor, stage_already_bound)`。"""
+    kw = dict(extra_kwargs or {})
+    roster_copy = [dict(o) for o in stage.opers]
+
+    params: dict[str, inspect.Parameter] = {}
+    has_var_kw = False
+    has_var_pos = False
+    with contextlib.suppress(TypeError, ValueError):
+        sig = inspect.signature(factory_fn)
+        params = dict(sig.parameters)
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        has_var_pos = any(
+            p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values()
+        )
+
+    pos_args: list[Any] = []
+    if policy_spec:
+        if "model_spec" in params:
+            pos_param = params["model_spec"]
+            if pos_param.kind == inspect.Parameter.POSITIONAL_ONLY:
+                pos_args.append(policy_spec)
+            else:
+                kw.setdefault("model_spec", policy_spec)
+        elif "policy_spec" in params:
+            kw.setdefault("policy_spec", policy_spec)
+        elif has_var_pos:
+            pos_args.append(policy_spec)
+
+    if ckpt_path:
+        ckpt_p = Path(ckpt_path)
+        if "checkpoint_path" in params or has_var_kw:
+            kw.setdefault("checkpoint_path", ckpt_p)
+        elif "ckpt_path" in params:
+            kw.setdefault("ckpt_path", str(ckpt_p))
+
+    passed_stage = False
+    if "stage" in params:
+        kw.setdefault("stage", stage.stage_id)
+        passed_stage = True
+    elif "stage_id" in params:
+        kw.setdefault("stage_id", stage.stage_id)
+        passed_stage = True
+
+    passed_roster = False
+    if "roster" in params:
+        kw.setdefault("roster", roster_copy)
+        passed_roster = True
+    elif "opers" in params:
+        kw.setdefault("opers", roster_copy)
+        passed_roster = True
+
+    return factory_fn(*pos_args, **kw), (passed_stage and passed_roster)
+
+
+def load_loop_policy(
+    *,
+    stage: MilestoneStage,
+    policy_spec: str | None = None,
+    policy_executor: Any | Callable[..., Any] | None = None,
+    policy_factory: str | Callable[..., Any] | None = None,
+    ckpt_path: str | None = None,
+    npz_path: str | None = None,
+    infer_cfg_path: str | None = None,
+    infer_overrides: dict[str, Any] | None = None,
+    policy_kwargs: dict[str, Any] | None = None,
+    use_battle_seconds: bool = True,
+) -> LoopPolicy:
+    """统一可插拔策略装载入口（兼容 `track_a_v1` 与 `unified_v8`/`unified_v9`）。
+
+    解耦原则：公开仓不硬编码任何私有仓目录或个人电脑路径，外部执行器通过注入对象、
+    `policy_factory` 参数或 `ARK_LOOP_POLICY_FACTORY` 环境变量按模块路径动态解析。
+    """
+    roster_copy = [dict(o) for o in stage.opers]
+
+    # 1. 直接注入策略实例或工厂回调
+    if policy_executor is not None:
+        if callable(getattr(policy_executor, "decide", None)) and not inspect.isclass(
+            policy_executor
+        ):
+            return PluggablePolicyAdapter(
+                policy_executor,
+                stage_id=stage.stage_id,
+                roster=roster_copy,
+                use_battle_seconds=use_battle_seconds,
+            )
+        if callable(policy_executor):
+            inst, bound = _instantiate_external_executor(
+                policy_executor,
+                policy_spec=policy_spec,
+                stage=stage,
+                ckpt_path=ckpt_path,
+                extra_kwargs=policy_kwargs,
+            )
+            return PluggablePolicyAdapter(
+                inst,
+                stage_id=None if bound else stage.stage_id,
+                roster=None if bound else roster_copy,
+                use_battle_seconds=use_battle_seconds,
+            )
+        raise TypeError(f"不支持的 policy_executor 类型: {type(policy_executor)!r}")
+
+    eff_spec = (
+        policy_spec.strip()
+        if isinstance(policy_spec, str) and policy_spec.strip()
+        else (os.environ.get("ARK_LOOP_POLICY_SPEC", "").strip() or None)
+    )
+    eff_factory = policy_factory or (
+        os.environ.get("ARK_LOOP_POLICY_FACTORY", "").strip() or None
+    )
+
+    # 2. 默认回退原有 core track_a_v1 路径（100% 向后兼容）
+    if (eff_spec is None or eff_spec == "track_a_v1") and eff_factory is None:
+        if not ckpt_path or not infer_cfg_path:
+            raise ValueError("track_a_v1 模式必须提供 ckpt_path 与 infer_cfg_path")
+        return load_core_policy(
+            ckpt_path=ckpt_path,
+            npz_path=npz_path,
+            infer_cfg_path=infer_cfg_path,
+            stage=stage,
+            infer_overrides=infer_overrides,
+        )
+
+    # 3. 外部策略执行器（如 unified_v8 / unified_v9 / rule_baseline）动态装载
+    resolved_factory = _resolve_policy_factory(
+        eff_factory or DEFAULT_EXTERNAL_POLICY_FACTORY
+    )
+    inst, bound = _instantiate_external_executor(
+        resolved_factory,
+        policy_spec=eff_spec,
+        stage=stage,
+        ckpt_path=ckpt_path,
+        extra_kwargs=policy_kwargs,
+    )
+    return PluggablePolicyAdapter(
+        inst,
+        stage_id=None if bound else stage.stage_id,
+        roster=None if bound else roster_copy,
+        use_battle_seconds=use_battle_seconds,
+    )
+
+
 # ---------------------------------------------------------------------------
 # 闭环运行器（运行侧，结构与 replay_controller 同风格）
 # ---------------------------------------------------------------------------
@@ -1744,7 +2633,7 @@ def _build_stage_visual_detectors(
     Any | None,
     Callable[[Any, list[dict[str, Any]]], dict[str, bool | None]] | None,
 ]:
-    """惰性构造阶段视觉识别器（`HudRecognizer` + `skill_ready_detector`）。
+    """惰性构造阶段视觉识别器（`HudRecognizer` + 常规干员与 v9 机关/手牌视觉检测器）。
 
     若 `ark_core.perception` 不可用，安全降级为 `(None, None)` 而不影响纯逻辑路径。
     """
@@ -1762,6 +2651,12 @@ def _build_stage_visual_detectors(
     except Exception:  # noqa: BLE001
         return None, None
 
+    from bridge.v9_perception import (  # noqa: PLC0415
+        EntitySkillReadyTracker,
+        detect_device_or_summon_skill_ready,
+        update_virtual_hand_from_frame,
+    )
+
     hud_recognizer = HudRecognizer()
     search_dirs = _extract_tile_pos_dirs(driver_cfg)
 
@@ -1777,6 +2672,9 @@ def _build_stage_visual_detectors(
         else BattleCameraModel.default_720p(rows=8, cols=12)
     )
     tracker = SkillReadyTracker(confirm_frames=2, post_trigger_cooldown_s=1.2)
+    entity_tracker = EntitySkillReadyTracker(
+        confirm_frames=2, post_trigger_cooldown_s=1.2
+    )
 
     class _StageSkillReadyDetector:
         def __call__(
@@ -1820,9 +2718,73 @@ def _build_stage_visual_detectors(
                 out[name] = tracker.update(name, res)
             return out
 
+        def detect_v9_entities(
+            self, frame: Any, entities: list[dict[str, Any]]
+        ) -> dict[str, bool | None]:
+            """检测场地预置机关与在场召唤物头顶绿色/金色技能就绪徽标。"""
+            out: dict[str, bool | None] = {}
+            if hasattr(frame, "shape"):
+                fh, fw = int(frame.shape[0]), int(frame.shape[1])
+            else:
+                fw, fh = int(frame.size[0]), int(frame.size[1])
+            if fw <= 0 or fh <= 0:
+                return out
+            proj = projector.scale_to_resolution(fw, fh)
+            for ent in entities:
+                if not isinstance(ent, dict):
+                    continue
+                row = ent.get("row")
+                col = ent.get("col")
+                if (
+                    isinstance(row, bool)
+                    or isinstance(col, bool)
+                    or not isinstance(row, numbers.Integral)
+                    or not isinstance(col, numbers.Integral)
+                ):
+                    continue
+                r_i, c_i = int(row), int(col)
+                if isinstance(proj, TilePosProjector):
+                    tx, ty = proj.tile_to_pixel(r_i, c_i, side=False)
+                else:
+                    tx, ty = proj.tile_to_pixel(r_i, c_i)
+                res = detect_device_or_summon_skill_ready(
+                    frame,
+                    (tx, ty),
+                    coord_space="frame",
+                    in_battle=True,
+                )
+                coord_key = f"@{r_i},{c_i}"
+                is_ready = entity_tracker.update(coord_key, res)
+                out[coord_key] = is_ready
+                for id_k in ("runtime_id", "manual_id", "id", "name"):
+                    v = ent.get(id_k)
+                    if v is not None and str(v).strip():
+                        out[str(v).strip()] = is_ready
+            return out
+
+        def detect_v9_hand(
+            self,
+            frame: Any,
+            stage_tokens: list[dict[str, Any]] | None,
+            summon_cards: list[dict[str, Any]] | None,
+            hand: list[dict[str, Any]] | None,
+        ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+            """动态切分混排手牌卡槽并更新道具/召唤卡冷却遮罩与灰阶可用态。"""
+            return update_virtual_hand_from_frame(
+                frame,
+                stage_tokens=stage_tokens,
+                summon_cards=summon_cards,
+                hand=hand,
+            )
+
         def mark_triggered(self, operator_name: str) -> None:
             if operator_name:
                 tracker.mark_triggered(str(operator_name))
+                entity_tracker.mark_triggered(str(operator_name))
+
+        def mark_entity_triggered(self, coord_key: str) -> None:
+            if coord_key:
+                entity_tracker.mark_triggered(str(coord_key))
 
     return hud_recognizer, _StageSkillReadyDetector()
 
@@ -2228,9 +3190,7 @@ class LoopRunner:
                     stats.terminal_result = snap_obs.result
                     stats.stars = snap_obs.stars
                     stats.leak_status = snap_obs.leak_status
-                    stats.leak_detected = (
-                        stats.leak_detected or snap_obs.leak_detected
-                    )
+                    stats.leak_detected = stats.leak_detected or snap_obs.leak_detected
                     stats.three_star_confirmed = snap_obs.three_star_confirmed
         settle_mark = self._driver.mark()
         settled = wait_settle(
@@ -2259,9 +3219,7 @@ class LoopRunner:
         verdict = resolve_settlement_metadata(
             lost_confirmed=bool(lost_hits) or stats.leak_status == "defeat",
             three_star_confirmed=stats.three_star_confirmed,
-            leak_detected=bool(
-                lifecycle_observer.leak_detected or stats.leak_detected
-            ),
+            leak_detected=bool(lifecycle_observer.leak_detected or stats.leak_detected),
             stars=stats.stars,
         )
         battle_result = verdict["battle_result"]
@@ -2411,6 +3369,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--infer-cfg", default=None, help="覆盖配置里的 InferConfig yaml"
     )
+    parser.add_argument(
+        "--policy-spec",
+        default=None,
+        help="策略规格（默认 track_a_v1，可选 unified_v8 / unified_v9 等）",
+    )
+    parser.add_argument(
+        "--policy-factory",
+        default=None,
+        help="外部策略执行器入口（如 pkg.module:ExecutorClass）",
+    )
     args = parser.parse_args(argv)
 
     for stream in (sys.stdout, sys.stderr):
@@ -2421,18 +3389,26 @@ def main(argv: list[str] | None = None) -> int:
     ckpt = args.ckpt or loop_cfg.ckpt_path
     infer_cfg = args.infer_cfg or loop_cfg.infer_cfg_path
     npz = args.npz or loop_cfg.npz_path
-    if not ckpt or not infer_cfg:
+    policy_spec = args.policy_spec or loop_cfg.policy_spec
+    policy_factory = args.policy_factory or loop_cfg.policy_factory
+    is_legacy_core = (
+        policy_spec is None or policy_spec == "track_a_v1"
+    ) and policy_factory is None
+    if is_legacy_core and (not ckpt or not infer_cfg):
         raise SystemExit("ckpt/infer_cfg 必须用配置 paths 或 CLI 提供（无内置默认值）")
 
     runner = LoopRunner(args.instance, args.nav, args.work, loop_cfg)
 
     def policy_for(stage: MilestoneStage) -> LoopPolicy:
-        return load_core_policy(
+        return load_loop_policy(
+            stage=stage,
+            policy_spec=policy_spec,
+            policy_factory=policy_factory,
             ckpt_path=ckpt,
             npz_path=npz,
             infer_cfg_path=infer_cfg,
-            stage=stage,
             infer_overrides=loop_cfg.infer_overrides,
+            policy_kwargs=loop_cfg.policy_kwargs,
         )
 
     only = set(args.only.split(",")) if args.only else None

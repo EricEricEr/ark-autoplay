@@ -1,49 +1,100 @@
-"""战场状态转换：MaaCore 的 ``BattleState`` 回调 → 协议化状态序列。
+"""战场状态转换：MaaCore 的 ``BattleState`` 回调 / 视觉合成帧 → 协议化状态序列。
 
 背景
 ----
 MaaCore 内部**本就维护**战场数值状态（费用/击杀/待部署栏/已部署干员），但官方
 发行版**不通过 asst 接口暴露**。本项目以
 ``patches/0001-battle-state-callback.patch`` 打补丁后，它会在每个作业动作执行前
-发出 ``SubTaskExtraInfo`` + ``what="BattleState"`` 的回调。
+发出 ``SubTaskExtraInfo`` + ``what="BattleState"`` 的回调；纯视觉路径（零 MAA 依赖）
+同样按同一协议字典结构消费与落盘。
 
-本模块把该回调体转换成**稳定、可版本化**的落盘格式（``battle_states.jsonl``），
-供 core 侧训练消费。转换职责有三：
+本模块把该状态体转换成**稳定、可版本化**的落盘格式（``battle_states.jsonl``），
+供 core 与 unified_policy 侧训练/推理消费。转换职责有三：
 
-1. **字段白名单与改名**：只保留训练需要的字段，剔除上游内部细节；
-2. **坐标系归一**：上游 ``deployed[].row/col`` 已是**格子坐标**（MaaCore 的 Point
-   即格子），与 core 的 ``protocol.State`` 一致，**不做翻转**——这一点极易搞错，
-   详见下方"坐标序"；
-3. **精度标注**：击杀数在上游**识别不稳**（其源码自注"击杀数经常识别不准，
-   所以依赖外部传入作为参考"），故本模块**原样透传**并不做任何平滑/插值，
-   由下游自行决定如何使用。
+1. **字段白名单与规范化**：保留常规字段及 ``v9`` 机制字段（``stage_tokens``、
+   ``deployed_tokens``、``summon_cards``、``deployed_summons``、``stage_devices``、
+   ``map_obstacles``），规范化手牌 ``slot_cost``、``choose_facing``、可选 ``rect`` /
+   ``slot_index``，剔除未知内部细节；
+2. **坐标系归一**：上游 ``deployed[].row/col`` 已是**格子坐标**，与 core 的
+   ``protocol.State`` 一致，**不做翻转**；
+3. **精度标注**：缺失字段绝不伪造 ``0`` 或空列表。
 
 坐标序（**关键，勿改**）
 ------------------------
-- MaaCore 的 ``Point`` 在战场语境下是 **(col, row)**：上游 ``BattleHelper`` 的
-  ``m_battlefield_opers`` 注释为 "已部署的干员, <实际职业,名称> -> <坐标>"，其
-  ``Point.x`` 对应列、``Point.y`` 对应行。
-- 本模块把上游的 ``loc.y`` → ``row``、``loc.x`` → ``col``（patch 里已如此命名），
-  故落盘字段名自解释，**下游直接按名取用即可**。
-- 注意这与 **episodes 里 deploy 动作**的坐标口径不同：后者是 MAA 作业的
-  ``location=[x,y]=[col,row]``，core 侧消费时须经
-  ``stagefeat.normalize_deploy_location`` 转成 ``[row,col]``。
-  两者是**不同来源的两种数据**，不要混用同一条转换规则。
+- MaaCore 的 ``Point`` 在战场语境下是 **(col, row)**：``loc.y`` → ``row``、
+  ``loc.x`` → ``col``，落盘字段名自解释，**下游直接按名取用即可**。
+- 注意这与 **episodes 里 deploy 动作**的坐标口径不同：后者是 ``location=[col, row]``，
+  core 侧消费时转成 ``[row, col]``。两者不要混用同一条转换规则。
 
 版本
 ----
-``STATE_PROTOCOL_VERSION`` 与 core 的 ``protocol.version.PROTOCOL_VERSION`` 语义对齐，
-但序列结构尚未纳入 RFC（当前为 draft）；字段变更必须升版本。
+``STATE_PROTOCOL_VERSION`` 与 core 的 ``protocol.version.PROTOCOL_VERSION`` 语义对齐；
+字段变更必须升版本。
 """
 
 from __future__ import annotations
 
+import numbers
 from typing import Any
 
-STATE_PROTOCOL_VERSION = "0.1.0-battlestate-draft"
+STATE_PROTOCOL_VERSION = "0.2.0-battlestate-v9"
 """battle_states.jsonl 的结构版本（字段变更必须升版）。"""
 
-# 落盘字段白名单：上游 BattleState.details 里保留的键
+# 免占部署位（slot_cost == 0）的已知关卡道具 / 陷阱标识与行为类别
+FREE_SLOT_TOKEN_IDS: frozenset[str] = frozenset(
+    {
+        "trap_001_crate",
+        "trap_002_emp",
+        "trap_005_sensor",
+        "trap_006_antidr",
+        "trap_008_farm",
+        "trap_009_battery",
+        "trap_012_mine",
+        "trap_016_peon",
+        "trap_018_bomb",
+        "trap_019_electric",
+        "trap_025_prison",
+        "trap_040_canoe",
+        "trap_045_dublst",
+        "trap_087_allady",
+        "trap_161_lrcage",
+        "token_10012_shamare_doll",
+        "token_10013_robin_mine",
+        "token_10015_rfrost_trap",
+        "token_10019_robrta_mach",
+        "token_10025_doroth_recttp",
+        "token_10042_ela_grzmot",
+    }
+)
+
+FREE_SLOT_BEHAVIORS: frozenset[str] = frozenset(
+    {
+        "roadblock",
+        "interference-mine",
+        "demolition",
+        "stun-pulse",
+        "prison",
+        "blast",
+        "barrier",
+        "platform",
+        "range-supply",
+        "electric-coil",
+        "mushroom-worker",
+        "withered-altar",
+        "reveal",
+        "terminal",
+    }
+)
+
+DIRECTIONAL_TOKEN_IDS: frozenset[str] = frozenset(
+    {
+        "trap_009_battery",
+        "trap_045_dublst",
+        "trap_016_peon",
+    }
+)
+
+# 落盘字段白名单：上游 BattleState.details / 可见状态里保留的标量键
 _KEEP_SCALARS = (
     "in_battle",
     "in_speedup",
@@ -53,19 +104,37 @@ _KEEP_SCALARS = (
     "camera_count",
     "stage_name",
     "camera_shift",
+    "life",
+    "max_dp",
+    "unit_limit",
+    "remaining_slots",
+    "deployed_slots",
+    "battle_seconds",
+    "map_hw",
 )
+
 _HAND_FIELDS = (
     "index",
+    "slot_index",
+    "id",
     "name",
     "role",
     "role_id",
     "cost",
     "available",
     "cooling",
+    "cooldown_rem",
     "rect",
     "is_usual_location",
+    "slot_cost",
+    "choose_facing",
+    "v9_kind",
+    "card_key",
+    "token_id",
 )
+
 _DEPLOYED_FIELDS = (
+    "id",
     "name",
     "role",
     "role_id",
@@ -74,12 +143,290 @@ _DEPLOYED_FIELDS = (
     "direction",
     "skill_ready",
     "skill_type",
+    "slot_cost",
+)
+
+_STAGE_TOKEN_FIELDS = (
+    "id",
+    "token_id",
+    "name",
+    "cost",
+    "count",
+    "stock",
+    "available",
+    "cooling",
+    "cooldown_rem",
+    "active_count",
+    "max_active",
+    "behavior",
+    "ground_build_only",
+    "ranged_build_only",
+    "any_build_only",
+    "water_only",
+    "choose_facing",
+    "obstacle",
+    "retreatable",
+    "slot_cost",
+    "rect",
+    "index",
+    "slot_index",
+)
+
+_DEPLOYED_TOKEN_FIELDS = (
+    "id",
+    "token_id",
+    "name",
+    "supply_id",
+    "runtime_id",
+    "row",
+    "col",
+    "direction",
+    "hp",
+    "maxHp",
+    "obstacle",
+    "retreatable",
+    "behavior",
+    "slot_cost",
+)
+
+_SUMMON_CARD_FIELDS = (
+    "key",
+    "id",
+    "card_key",
+    "owner_id",
+    "token_id",
+    "name",
+    "cost",
+    "stock",
+    "count",
+    "deployed",
+    "max_deploy_count",
+    "available",
+    "cooling",
+    "cooldown_rem",
+    "choose_facing",
+    "deployment_slot_cost",
+    "slot_cost",
+    "position",
+    "rect",
+    "index",
+    "slot_index",
+)
+
+_DEPLOYED_SUMMON_FIELDS = (
+    "id",
+    "runtime_id",
+    "card_key",
+    "token_id",
+    "owner_id",
+    "name",
+    "row",
+    "col",
+    "direction",
+    "hp",
+    "maxHp",
+    "skill_ready",
+    "skill_type",
+    "retreatable",
+    "slot_cost",
+)
+
+_STAGE_DEVICE_FIELDS = (
+    "id",
+    "runtime_id",
+    "manual_id",
+    "name",
+    "row",
+    "col",
+    "hp",
+    "maxHp",
+    "cost",
+    "charging",
+    "skill_ready",
+    "skill_type",
+    "kind",
+)
+
+_MAP_OBSTACLE_FIELDS = (
+    "id",
+    "runtime_id",
+    "name",
+    "row",
+    "col",
+    "hp",
+    "maxHp",
+    "kind",
+    "obstacle",
+    "destructible",
 )
 
 
 def _pick(src: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
     """按白名单取字段（缺失即忽略，不补 None——避免下游把缺字段当成 0）。"""
     return {k: src[k] for k in fields if k in src}
+
+
+def _normalize_rect(val: Any) -> list[int | float] | None:
+    """规范化像素框 `rect = [x, y, w, h]`；非法值返回 `None`。"""
+    if not isinstance(val, (list, tuple)) or len(val) != 4:
+        return None
+    out: list[int | float] = []
+    for item in val:
+        if isinstance(item, bool) or not isinstance(item, numbers.Real):
+            return None
+        out.append(int(item) if isinstance(item, numbers.Integral) else float(item))
+    return out
+
+
+def _normalize_nonneg_int(val: Any) -> int | None:
+    if (
+        isinstance(val, numbers.Integral)
+        and not isinstance(val, bool)
+        and int(val) >= 0
+    ):
+        return int(val)
+    return None
+
+
+def infer_default_slot_cost(
+    entry: dict[str, Any], *, default_for_operator: int = 1
+) -> int:
+    """推断手牌/实体部署位消耗：常规干员默认为 1，免占槽位道具/陷阱为 0。"""
+    for key in ("slot_cost", "deployment_slot_cost"):
+        explicit = _normalize_nonneg_int(entry.get(key))
+        if explicit is not None:
+            return explicit
+    v9_kind = str(entry.get("v9_kind") or "").strip().lower()
+    if v9_kind in ("token", "stage_token"):
+        return 0
+    eid = str(entry.get("token_id") or entry.get("id") or "").strip()
+    beh = str(entry.get("behavior") or "").strip().lower()
+    name = str(entry.get("name") or "").strip().lower()
+    if (
+        eid in FREE_SLOT_TOKEN_IDS
+        or eid.startswith("trap_")
+        or beh in FREE_SLOT_BEHAVIORS
+        or name in ("roadblock", "障碍物")
+    ):
+        return 0
+    return int(default_for_operator)
+
+
+def infer_default_choose_facing(
+    entry: dict[str, Any],
+    *,
+    is_stage_token: bool = False,
+) -> bool:
+    """推断部署时是否需要二段朝向选择。"""
+    raw_cf = entry.get("choose_facing")
+    if isinstance(raw_cf, bool):
+        return raw_cf
+    if raw_cf is not None:
+        return bool(raw_cf)
+    v9_kind = str(entry.get("v9_kind") or "").strip().lower()
+    eid = str(entry.get("token_id") or entry.get("id") or "").strip()
+    beh = str(entry.get("behavior") or "").strip().lower()
+    name = str(entry.get("name") or "").strip().lower()
+    if is_stage_token or v9_kind in ("token", "stage_token") or eid.startswith("trap_"):
+        return eid in DIRECTIONAL_TOKEN_IDS
+    if name in ("roadblock", "障碍物") or beh in FREE_SLOT_BEHAVIORS:
+        return eid in DIRECTIONAL_TOKEN_IDS
+    return True
+
+
+def _sanitize_optional_box_and_slot(out: dict[str, Any], src: dict[str, Any]) -> None:
+    if "rect" in src:
+        norm_r = _normalize_rect(src.get("rect"))
+        if norm_r is not None:
+            out["rect"] = norm_r
+        else:
+            out.pop("rect", None)
+    if "slot_index" in src:
+        norm_si = _normalize_nonneg_int(src.get("slot_index"))
+        if norm_si is not None:
+            out["slot_index"] = norm_si
+        else:
+            out.pop("slot_index", None)
+    if "index" in src:
+        norm_i = _normalize_nonneg_int(src.get("index"))
+        if norm_i is not None:
+            out["index"] = norm_i
+        else:
+            out.pop("index", None)
+
+
+def normalize_hand_entry(src: dict[str, Any]) -> dict[str, Any]:
+    """按白名单提取并规范化单张手牌记录（补齐 `slot_cost` 与 `choose_facing`）。"""
+    out = _pick(src, _HAND_FIELDS)
+    _sanitize_optional_box_and_slot(out, src)
+    out["slot_cost"] = infer_default_slot_cost(src, default_for_operator=1)
+    out["choose_facing"] = infer_default_choose_facing(src, is_stage_token=False)
+    return out
+
+
+def normalize_stage_token_entry(src: dict[str, Any]) -> dict[str, Any]:
+    """规范化关卡道具卡条目（默认 `slot_cost=0`）。"""
+    out = _pick(src, _STAGE_TOKEN_FIELDS)
+    _sanitize_optional_box_and_slot(out, src)
+    out["slot_cost"] = infer_default_slot_cost(src, default_for_operator=0)
+    out["choose_facing"] = infer_default_choose_facing(src, is_stage_token=True)
+    if "available" in out:
+        out["available"] = bool(out["available"])
+    if "cooling" in out:
+        out["cooling"] = bool(out["cooling"])
+    return out
+
+
+def normalize_summon_card_entry(src: dict[str, Any]) -> dict[str, Any]:
+    """规范化召唤物手牌条目（对齐 `slot_cost` 与 `deployment_slot_cost`）。"""
+    out = _pick(src, _SUMMON_CARD_FIELDS)
+    _sanitize_optional_box_and_slot(out, src)
+    sc = infer_default_slot_cost(src, default_for_operator=0)
+    out["slot_cost"] = sc
+    if "deployment_slot_cost" in out:
+        out["deployment_slot_cost"] = sc
+    out["choose_facing"] = infer_default_choose_facing(src, is_stage_token=False)
+    if "available" in out:
+        out["available"] = bool(out["available"])
+    if "cooling" in out:
+        out["cooling"] = bool(out["cooling"])
+    return out
+
+
+def _normalize_coord_entity(
+    src: dict[str, Any],
+    fields: tuple[str, ...],
+    *,
+    default_slot_cost: int | None = None,
+) -> dict[str, Any]:
+    out = _pick(src, fields)
+    for coord_key in ("row", "col"):
+        if coord_key in out:
+            raw_v = out[coord_key]
+            if isinstance(raw_v, numbers.Integral) and not isinstance(raw_v, bool):
+                out[coord_key] = int(raw_v)
+            else:
+                out.pop(coord_key, None)
+    if "slot_cost" in out:
+        norm_sc = _normalize_nonneg_int(out["slot_cost"])
+        if norm_sc is not None:
+            out["slot_cost"] = norm_sc
+        elif default_slot_cost is not None:
+            out["slot_cost"] = default_slot_cost
+        else:
+            out.pop("slot_cost", None)
+    elif default_slot_cost is not None and "slot_cost" in fields:
+        out["slot_cost"] = default_slot_cost
+    for bool_key in (
+        "skill_ready",
+        "charging",
+        "obstacle",
+        "retreatable",
+        "destructible",
+    ):
+        if bool_key in out and out[bool_key] is not None:
+            out[bool_key] = bool(out[bool_key])
+    return out
 
 
 def battle_state_to_record(
@@ -89,7 +436,7 @@ def battle_state_to_record(
     job_id: int | str | None = None,
     stage_code: str | None = None,
 ) -> dict[str, Any]:
-    """``BattleState`` 回调体 → 一条可落盘的状态记录。
+    """``BattleState`` 回调体 / 可见状态帧 → 一条可落盘的状态记录。
 
     ``t_ms`` 为相对本局开始的毫秒数（由调用方提供，保证与动作事件同一时间轴）；
     ``job_id`` / ``stage_code`` 用于把状态与其来源作业绑定（便于多局混合分析）。
@@ -104,19 +451,67 @@ def battle_state_to_record(
         rec["stage_code"] = stage_code
 
     for k in _KEEP_SCALARS:
-        if k in details:
+        if k in details and details[k] is not None:
             rec[k] = details[k]
 
     hand = details.get("hand")
     if isinstance(hand, list):
-        rec["hand"] = [
-            _pick(h, _HAND_FIELDS) for h in hand if isinstance(h, dict)
-        ]
+        rec["hand"] = [normalize_hand_entry(h) for h in hand if isinstance(h, dict)]
+
     deployed = details.get("deployed")
     if isinstance(deployed, list):
         rec["deployed"] = [
-            _pick(d, _DEPLOYED_FIELDS) for d in deployed if isinstance(d, dict)
+            _normalize_coord_entity(d, _DEPLOYED_FIELDS, default_slot_cost=None)
+            for d in deployed
+            if isinstance(d, dict)
         ]
+
+    stage_tokens = details.get("stage_tokens")
+    if isinstance(stage_tokens, list):
+        rec["stage_tokens"] = [
+            normalize_stage_token_entry(t) for t in stage_tokens if isinstance(t, dict)
+        ]
+
+    deployed_tokens = details.get("deployed_tokens")
+    if isinstance(deployed_tokens, list):
+        rec["deployed_tokens"] = [
+            _normalize_coord_entity(dt, _DEPLOYED_TOKEN_FIELDS, default_slot_cost=0)
+            for dt in deployed_tokens
+            if isinstance(dt, dict)
+        ]
+
+    summon_cards = details.get("summon_cards")
+    if isinstance(summon_cards, list):
+        rec["summon_cards"] = [
+            normalize_summon_card_entry(sc)
+            for sc in summon_cards
+            if isinstance(sc, dict)
+        ]
+
+    deployed_summons = details.get("deployed_summons")
+    if isinstance(deployed_summons, list):
+        rec["deployed_summons"] = [
+            _normalize_coord_entity(ds, _DEPLOYED_SUMMON_FIELDS, default_slot_cost=None)
+            for ds in deployed_summons
+            if isinstance(ds, dict)
+        ]
+
+    stage_devices = details.get("stage_devices")
+    if isinstance(stage_devices, list):
+        rec["stage_devices"] = [
+            _normalize_coord_entity(sd, _STAGE_DEVICE_FIELDS, default_slot_cost=None)
+            for sd in stage_devices
+            if isinstance(sd, dict)
+        ]
+
+    map_obstacles = details.get("map_obstacles")
+    if isinstance(map_obstacles, list):
+        rec["map_obstacles"] = [
+            _normalize_coord_entity(mo, _MAP_OBSTACLE_FIELDS, default_slot_cost=None)
+            for mo in map_obstacles
+            if isinstance(mo, dict)
+        ]
+
     return rec
 
 
@@ -127,10 +522,6 @@ def summarize_states(records: list[dict[str, Any]]) -> dict[str, Any]:
     空列表时返回 ``{"n": 0}``——**不伪造 0 值**，让"没采到"与"采到 0"可区分。
 
     has_costs / has_kills 语义（D10，2026-10-10）：只在**观测到非零值**时为 True。
-    此前是"字段存在即 True"，而上游 MaaCore 的 costs/kills 实测恒为 0（其源码自注
-    击杀/费用识别常不准），导致这两个字段永远为 True、完全失去指示作用。
-    与"没采到"仍可区分：无字段 → False；有字段但全 0 → 同样 False，
-    但 costs_range/kills_range 会如常给出 [0, 0]（= 采到了，值确实是 0）。
     """
     if not records:
         return {"n": 0}
@@ -141,7 +532,6 @@ def summarize_states(records: list[dict[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {
         "n": len(records),
         "protocol_version": STATE_PROTOCOL_VERSION,
-        # 观测到非零值才 True（字段存在≠有有效值；上游实测恒 0，见 docstring）
         "has_costs": any(c != 0 for c in costs),
         "has_kills": any(k != 0 for k in kills),
         "hand_size_max": max(hand_sizes) if hand_sizes else 0,

@@ -128,11 +128,20 @@ class TacticalHudLayout720p:
     direction_drag_distance_px: int = 170
 
     def card_center(self, slot_index: int, total_hand_cards: int | None = None) -> tuple[int, int]:
-        """计算手牌槽位中心（默认从右侧第 0 槽向左递增，适配明日方舟手牌栏排布）。"""
+        """计算手牌槽位中心（默认从右侧第 0 槽向左递增，>12 张混排卡时自适应压缩步长）。"""
         idx = max(0, int(slot_index))
         if total_hand_cards is not None and total_hand_cards > 0:
             idx = min(idx, total_hand_cards - 1)
-        x = max(56, self.card_right_x - idx * self.card_step_x)
+        max_span = max(1, self.card_right_x - 56)
+        if (
+            total_hand_cards is not None
+            and total_hand_cards > 1
+            and (total_hand_cards - 1) * self.card_step_x > max_span
+        ):
+            eff_step = float(max_span) / float(total_hand_cards - 1)
+            x = max(56, int(round(float(self.card_right_x) - idx * eff_step)))
+        else:
+            x = max(56, self.card_right_x - idx * self.card_step_x)
         return x, self.card_y
 
 
@@ -261,9 +270,10 @@ class ArknightsTouchController:
         slot_index: int,
         row: int,
         col: int,
-        direction: str | int,
-        projector: TilePosProjector | BattleCameraModel,
+        direction: str | int | None = "RIGHT",
+        projector: TilePosProjector | BattleCameraModel | None = None,
         *,
+        choose_facing: bool = True,
         capture_fn: FrameCaptureFn | None = None,
         is_highland: bool | None = None,
         total_hand_cards: int | None = None,
@@ -281,10 +291,18 @@ class ArknightsTouchController:
     ) -> dict[str, Any]:
         """纯 Python 路径 A 部署原语（无 MAA 依赖）。
 
-        顺序：暂停稳态 → 高台校准落格拖拽 → 松手等待并视觉定位朝向菱形真中心
-        → 边界安全二段朝向滑动 → `finally` 恢复暂停。
+        顺序：
+        - 有朝向干员 / 有朝向召唤物：暂停稳态 → 高台校准落格拖拽 → 松手等待并视觉定位朝向菱形真中心
+          → 边界安全二段朝向滑动 → `finally` 恢复暂停；
+        - 无朝向瞬发道具（`choose_facing=False` 或 `direction` 为空/`"None"`）：
+          手牌拖放至目标格松手即完成部署，跳过朝向菱形等待与二段滑动，不触发 `cancel_deploy`。
         """
-        norm_dir = normalize_direction(direction)
+        if projector is None:
+            projector = BattleCameraModel.default_720p()
+        no_facing = (
+            not choose_facing or direction is None or str(direction).strip().upper() in ("", "NONE")
+        )
+        norm_dir: str = "NONE" if no_facing else normalize_direction(direction)  # type: ignore[arg-type]
         card_xy = (
             (float(card_xy_720p[0]), float(card_xy_720p[1]))
             if card_xy_720p is not None
@@ -323,6 +341,22 @@ class ArknightsTouchController:
                 steps=16,
                 hold_end_ms=50,
             )
+            if no_facing:
+                if settle_delay_ms > 0:
+                    self._sleep(min(settle_delay_ms, 80) / 1000.0)
+                return {
+                    "direction": norm_dir,
+                    "choose_facing": False,
+                    "card_device": p_card,
+                    "tile_logical_720p": (float(tile_x_720), float(tile_y_720)),
+                    "tile_device": p_tile,
+                    "diamond_detected": False,
+                    "diamond_source": "skipped_no_facing",
+                    "dir_start_device": p_tile,
+                    "dir_end_device": p_tile,
+                    "paused_toggled": paused_toggled,
+                }
+
             if settle_delay_ms > 0:
                 self._sleep(settle_delay_ms / 1000.0)
 

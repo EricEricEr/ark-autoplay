@@ -4,7 +4,8 @@
 （`TilePosProjector` / `detect_deploy_diamond_center`），实现 `SingleStepChannel` 协议：
 1. 禁止导入 `asst`、调用 `MaaCore.dll` 或 `SingleStepTask`；
 2. 严禁触碰官方客户端包名 `com.hypergryph.arknights`；
-3. 支持可选 `heartbeat_channel` 在开发过渡期兼容心跳帧采集。
+3. 支持常规干员及 `v9` 关卡道具卡 / 召唤物卡 / 场地预置机关全套动作（含混排手牌对齐、
+   免朝向瞬发道具免菱形直投、多同名箱子按坐标精确撤回）。
 """
 
 from __future__ import annotations
@@ -15,9 +16,35 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from bridge.battle_state import (
+    DIRECTIONAL_TOKEN_IDS,
+    FREE_SLOT_BEHAVIORS,
+    FREE_SLOT_TOKEN_IDS,
+)
+
 _LOG = logging.getLogger(__name__)
 
 FORBIDDEN_OFFICIAL_PACKAGE = "com.hypergryph.arknights"
+
+_DEPLOY_ACTION_TYPES = ("Deploy", "DeployToken", "DeploySummon")
+_SKILL_ACTION_TYPES = ("Skill", "SkillDevice", "SkillSummon")
+_RETREAT_ACTION_TYPES = ("Retreat", "RetreatToken", "RetreatSummon")
+_TOUCH_ACTION_TYPES = (
+    *_DEPLOY_ACTION_TYPES,
+    *_SKILL_ACTION_TYPES,
+    *_RETREAT_ACTION_TYPES,
+    "SpeedUp",
+)
+
+_NON_FACING_SUMMON_TOKEN_IDS: frozenset[str] = frozenset(
+    {
+        "token_10012_shamare_doll",
+        "token_10013_robin_mine",
+        "token_10015_rfrost_trap",
+        "token_10025_doroth_recttp",
+        "token_10042_ela_grzmot",
+    }
+)
 
 
 def assert_non_official_package(package_name: str | None) -> None:
@@ -31,18 +58,18 @@ def assert_non_official_package(package_name: str | None) -> None:
     if base_pkg == FORBIDDEN_OFFICIAL_PACKAGE or base_pkg.startswith(
         f"{FORBIDDEN_OFFICIAL_PACKAGE}."
     ):
-        raise ValueError(
-            f"安全拦截：严禁触碰官方客户端 {FORBIDDEN_OFFICIAL_PACKAGE}"
-        )
+        raise ValueError(f"安全拦截：严禁触碰官方客户端 {FORBIDDEN_OFFICIAL_PACKAGE}")
 
 
 def _valid_pos_int(val: Any) -> int | None:
     """校验非 bool 正整数并返回 int。"""
-    if (
-        isinstance(val, numbers.Integral)
-        and not isinstance(val, bool)
-        and int(val) > 0
-    ):
+    if isinstance(val, numbers.Integral) and not isinstance(val, bool) and int(val) > 0:
+        return int(val)
+    return None
+
+
+def _valid_int(val: Any) -> int | None:
+    if isinstance(val, numbers.Integral) and not isinstance(val, bool):
         return int(val)
     return None
 
@@ -171,6 +198,60 @@ def _parse_location(location: Any) -> tuple[int, int] | None:
     return int(row), int(col)
 
 
+def _parse_action_coords(act: dict[str, Any]) -> tuple[int, int] | None:
+    """从动作的 `location=[col, row]` 或显式整数 `row`/`col` 解析 `(row, col)`。"""
+    parsed = _parse_location(act.get("location"))
+    if parsed is not None:
+        return parsed
+    r = _valid_int(act.get("row"))
+    c = _valid_int(act.get("col"))
+    if r is not None and c is not None:
+        return r, c
+    return None
+
+
+def _card_has_positive_stock(card: dict[str, Any], keys: tuple[str, ...]) -> bool:
+    for k in keys:
+        val = _valid_int(card.get(k))
+        if val is not None:
+            return val > 0
+    return True
+
+
+def _card_match_keys(card: dict[str, Any]) -> set[str]:
+    out: set[str] = set()
+    for k in (
+        "id",
+        "token_id",
+        "card_key",
+        "key",
+        "name",
+        "supply_id",
+        "manual_id",
+        "runtime_id",
+    ):
+        v = card.get(k)
+        if v is not None and str(v).strip():
+            out.add(str(v).strip())
+    return out
+
+
+def _extract_rect_center(rect: Any) -> tuple[float, float] | None:
+    if (
+        isinstance(rect, (list, tuple))
+        and len(rect) == 4
+        and all(isinstance(v, numbers.Real) and not isinstance(v, bool) for v in rect)
+    ):
+        rx, ry, rw, rh = (
+            float(rect[0]),
+            float(rect[1]),
+            float(rect[2]),
+            float(rect[3]),
+        )
+        return (rx + rw * 0.5, ry + rh * 0.5)
+    return None
+
+
 class PurePythonActionChannel:
     """零 MAA 依赖的纯 Python 动作下发通道（实现 `SingleStepChannel` 协议）。"""
 
@@ -227,9 +308,7 @@ class PurePythonActionChannel:
             self._resolution_explicit = True
         else:
             ctrl_mapper = (
-                getattr(controller, "mapper", None)
-                if controller is not None
-                else None
+                getattr(controller, "mapper", None) if controller is not None else None
             )
             mw = _valid_pos_int(getattr(ctrl_mapper, "device_width", None))
             mh = _valid_pos_int(getattr(ctrl_mapper, "device_height", None))
@@ -264,6 +343,11 @@ class PurePythonActionChannel:
 
         self._context_hand: list[dict[str, Any]] = []
         self._context_deployed: list[dict[str, Any]] = []
+        self._context_stage_tokens: list[dict[str, Any]] = []
+        self._context_deployed_tokens: list[dict[str, Any]] = []
+        self._context_summon_cards: list[dict[str, Any]] = []
+        self._context_deployed_summons: list[dict[str, Any]] = []
+        self._context_stage_devices: list[dict[str, Any]] = []
         self._context_in_speedup: bool = False
         self.opens: int = 0
 
@@ -342,20 +426,22 @@ class PurePythonActionChannel:
         synth_state: dict[str, Any],
         history: list[dict[str, Any]] | None = None,
     ) -> None:
-        """同步最新合成战场状态（手牌顺序/矩形、在场干员坐标、倍速态）。"""
+        """同步最新合成战场状态（含混排虚拟道具/召唤卡、在场实体坐标与倍速态）。"""
         del history
-        hand = synth_state.get("hand")
-        self._context_hand = (
-            [dict(h) for h in hand if isinstance(h, dict)]
-            if isinstance(hand, list)
-            else []
-        )
-        deployed = synth_state.get("deployed")
-        self._context_deployed = (
-            [dict(d) for d in deployed if isinstance(d, dict)]
-            if isinstance(deployed, list)
-            else []
-        )
+
+        def _copy_dicts(key: str) -> list[dict[str, Any]]:
+            val = synth_state.get(key)
+            if isinstance(val, list):
+                return [dict(item) for item in val if isinstance(item, dict)]
+            return []
+
+        self._context_hand = _copy_dicts("hand")
+        self._context_deployed = _copy_dicts("deployed")
+        self._context_stage_tokens = _copy_dicts("stage_tokens")
+        self._context_deployed_tokens = _copy_dicts("deployed_tokens")
+        self._context_summon_cards = _copy_dicts("summon_cards")
+        self._context_deployed_summons = _copy_dicts("deployed_summons")
+        self._context_stage_devices = _copy_dicts("stage_devices")
         if "in_speedup" in synth_state:
             self._context_in_speedup = bool(synth_state["in_speedup"])
         if "paused" in synth_state:
@@ -367,50 +453,195 @@ class PurePythonActionChannel:
             self.opens = 1
         return 1
 
-    def _find_hand_slot_and_rect(
-        self, op_name: str
-    ) -> tuple[int | None, tuple[float, float] | None, int | None]:
-        total = len(self._context_hand)
-        for idx, item in enumerate(self._context_hand):
-            if str(item.get("name") or "") != op_name:
-                continue
-            rect = item.get("rect")
-            card_xy: tuple[float, float] | None = None
-            if (
-                isinstance(rect, (list, tuple))
-                and len(rect) == 4
-                and all(
-                    isinstance(v, numbers.Real) and not isinstance(v, bool)
-                    for v in rect
-                )
-            ):
-                rx, ry, rw, rh = (
-                    float(rect[0]),
-                    float(rect[1]),
-                    float(rect[2]),
-                    float(rect[3]),
-                )
-                card_xy = (rx + rw * 0.5, ry + rh * 0.5)
-            slot_idx = item.get("index")
-            if isinstance(slot_idx, numbers.Integral) and not isinstance(
-                slot_idx, bool
-            ):
-                return int(slot_idx), card_xy, total or None
-            return idx, card_xy, total or None
-        return None, None, total or None
+    def _build_merged_visible_hand(self) -> list[tuple[str, dict[str, Any]]]:
+        """构造合并排序后的完整可见手牌序列 `[(source_kind, card_dict), ...]`。
 
-    def _find_deployed_rc(self, op_name: str) -> tuple[int, int] | None:
-        for item in self._context_deployed:
-            if str(item.get("name") or "") != op_name:
+        - 当手牌栏同时存在常规干员卡与库存 > 0 的关卡道具卡 / 召唤物卡时，合并去重；
+        - 若全带 `rect`，按像素框中心 X 从右向左（第 0 槽最右）排定真实物理序；
+        - 若带显式 `slot_index` / `index`，锚定指定槽位并顺延其余卡片防挤位。
+        """
+        hand_keys: set[str] = set()
+        for h in self._context_hand:
+            hand_keys.update(_card_match_keys(h))
+
+        virtual_cards: list[tuple[str, dict[str, Any]]] = []
+        seen_virtual: set[str] = set()
+        for tok in self._context_stage_tokens:
+            if not _card_has_positive_stock(tok, ("count", "stock")):
                 continue
-            r, c = item.get("row"), item.get("col")
-            if (
-                not isinstance(r, bool)
-                and not isinstance(c, bool)
-                and isinstance(r, numbers.Integral)
-                and isinstance(c, numbers.Integral)
+            keys = _card_match_keys(tok)
+            if keys & hand_keys or keys & seen_virtual:
+                continue
+            seen_virtual.update(keys)
+            virtual_cards.append(("stage_token", tok))
+
+        for sc in self._context_summon_cards:
+            if not _card_has_positive_stock(sc, ("stock", "count")):
+                continue
+            keys = _card_match_keys(sc)
+            if keys & hand_keys or keys & seen_virtual:
+                continue
+            seen_virtual.update(keys)
+            virtual_cards.append(("summon_card", sc))
+
+        raw_merged: list[tuple[str, dict[str, Any]]] = [
+            *virtual_cards,
+            *[("hand", h) for h in self._context_hand],
+        ]
+        if len(raw_merged) <= 1:
+            return raw_merged
+
+        # 1. 若所有可见卡均携带观测像素框 rect，按中心 X 降序（右->左）严格排序
+        centers = [_extract_rect_center(c.get("rect")) for _, c in raw_merged]
+        if all(ct is not None for ct in centers):
+            paired = list(zip(centers, range(len(raw_merged)), raw_merged, strict=True))
+            paired.sort(key=lambda item: (-float(item[0][0]), item[1]))  # type: ignore[index]
+            return [item[2] for item in paired]
+
+        # 2. 若没有任何额外虚拟卡合并进来，保持原有 _context_hand 行为
+        has_any_slot = any(
+            _valid_int(c.get("slot_index")) is not None
+            or _valid_int(c.get("index")) is not None
+            for _, c in raw_merged
+        )
+        if not virtual_cards and not has_any_slot:
+            return raw_merged
+
+        # 3. 存在显式 slot_index（最高优先级）或 index 时，锚定指定槽位并顺延其余卡片
+        total = len(raw_merged)
+        anchored: dict[int, tuple[str, dict[str, Any]]] = {}
+        deferred_index: list[tuple[int, tuple[str, dict[str, Any]]]] = []
+        floating: list[tuple[str, dict[str, Any]]] = []
+
+        for src_kind, card in raw_merged:
+            si = _valid_int(card.get("slot_index"))
+            idx_legacy = _valid_int(card.get("index"))
+            if si is not None and 0 <= si < total and si not in anchored:
+                anchored[si] = (src_kind, card)
+            elif (
+                not virtual_cards
+                and idx_legacy is not None
+                and 0 <= idx_legacy < total
+                and idx_legacy not in anchored
             ):
-                return int(r), int(c)
+                anchored[idx_legacy] = (src_kind, card)
+            elif idx_legacy is not None and idx_legacy >= 0:
+                deferred_index.append((idx_legacy, (src_kind, card)))
+            else:
+                floating.append((src_kind, card))
+
+        # 若无虚拟卡占用槽位，或 deferred_index 目标槽位尚空且无前序虚拟卡冲突，按序填入
+        if not anchored and not floating and deferred_index:
+            deferred_index.sort(key=lambda item: item[0])
+            return [item[1] for item in deferred_index]
+
+        rem_pool = [*floating, *[item[1] for item in deferred_index]]
+        rem_iter = iter(rem_pool)
+        ordered: list[tuple[str, dict[str, Any]]] = []
+        for pos in range(total):
+            if pos in anchored:
+                ordered.append(anchored[pos])
+            else:
+                ordered.append(next(rem_iter))
+        return ordered
+
+    def _find_hand_slot_and_rect_with_meta(
+        self,
+        op_name: str,
+        *,
+        action: dict[str, Any] | None = None,
+    ) -> tuple[
+        int | None,
+        tuple[float, float] | None,
+        int | None,
+        str | None,
+        dict[str, Any] | None,
+    ]:
+        merged = self._build_merged_visible_hand()
+        total = len(merged)
+        query_keys: list[str] = []
+        if action is not None:
+            for k in ("id", "token_id", "card_key", "name"):
+                v = action.get(k)
+                if (
+                    v is not None
+                    and str(v).strip()
+                    and str(v).strip() not in query_keys
+                ):
+                    query_keys.append(str(v).strip())
+        if op_name and op_name not in query_keys:
+            query_keys.append(op_name)
+
+        has_virtual_mix = any(src_k != "hand" for src_k, _ in merged)
+        for merged_idx, (src_kind, item) in enumerate(merged):
+            item_keys = _card_match_keys(item)
+            if not any(qk in item_keys for qk in query_keys):
+                continue
+            card_xy = _extract_rect_center(item.get("rect"))
+            explicit_si = _valid_int(item.get("slot_index"))
+            legacy_idx = _valid_int(item.get("index"))
+            if explicit_si is not None:
+                resolved_slot = explicit_si
+            elif not has_virtual_mix and legacy_idx is not None:
+                resolved_slot = legacy_idx
+            else:
+                resolved_slot = merged_idx
+            return resolved_slot, card_xy, total or None, src_kind, item
+
+        return None, None, total or None, None, None
+
+    def _find_hand_slot_and_rect(
+        self,
+        op_name: str,
+        *,
+        action: dict[str, Any] | None = None,
+    ) -> tuple[int | None, tuple[float, float] | None, int | None]:
+        """在合并排序后的完整可见手牌序列中定位目标卡槽位号、真实像素框中心与总卡数。"""
+        slot_idx, card_xy, total, _, _ = self._find_hand_slot_and_rect_with_meta(
+            op_name, action=action
+        )
+        return slot_idx, card_xy, total
+
+    def _find_deployed_rc(
+        self,
+        op_name: str,
+        *,
+        action: dict[str, Any] | None = None,
+    ) -> tuple[int, int] | None:
+        query_keys: list[str] = []
+        if action is not None:
+            for k in (
+                "runtime_id",
+                "supply_id",
+                "manual_id",
+                "id",
+                "token_id",
+                "card_key",
+                "name",
+            ):
+                v = action.get(k)
+                if (
+                    v is not None
+                    and str(v).strip()
+                    and str(v).strip() not in query_keys
+                ):
+                    query_keys.append(str(v).strip())
+        if op_name and op_name not in query_keys:
+            query_keys.append(op_name)
+
+        pools = (
+            self._context_deployed,
+            self._context_deployed_tokens,
+            self._context_deployed_summons,
+            self._context_stage_devices,
+        )
+        for pool in pools:
+            for item in pool:
+                if not any(qk in _card_match_keys(item) for qk in query_keys):
+                    continue
+                r, c = _valid_int(item.get("row")), _valid_int(item.get("col"))
+                if r is not None and c is not None:
+                    return r, c
         return None
 
     def _project_tile_720p(
@@ -431,26 +662,114 @@ class PurePythonActionChannel:
             )
         return proj720.tile_to_pixel(row, col)
 
+    @staticmethod
+    def _resolve_deploy_choose_facing(
+        act: dict[str, Any],
+        src_kind: str | None,
+        matched_card: dict[str, Any] | None,
+    ) -> tuple[bool, bool]:
+        """返回 `(is_valid, choose_facing)`。
+
+        - 免朝向瞬发道具（`choose_facing=False`、免朝向 `v9_kind` 或空方向）
+          返回 `(True, False)`；
+        - 常规干员若未设 `choose_facing=False` 且缺 `direction`，返回 `(False, True)`。
+        """
+        atype = str(act.get("type") or "")
+        v9_kind = str(act.get("v9_kind") or "").strip().lower()
+        eid = str(
+            act.get("token_id")
+            or act.get("id")
+            or (matched_card or {}).get("token_id")
+            or (matched_card or {}).get("id")
+            or ""
+        ).strip()
+        beh = (
+            str(act.get("behavior") or (matched_card or {}).get("behavior") or "")
+            .strip()
+            .lower()
+        )
+        name_low = str(act.get("name") or "").strip().lower()
+        direction = act.get("direction")
+        dir_empty = direction is None or str(direction).strip().upper() in ("", "NONE")
+
+        if "choose_facing" in act and act["choose_facing"] is not None:
+            cf_act = bool(act["choose_facing"])
+            if not cf_act:
+                return True, False
+            if dir_empty:
+                return False, True
+            return True, True
+
+        is_token_like = (
+            atype == "DeployToken"
+            or v9_kind in ("token", "stage_token")
+            or src_kind == "stage_token"
+            or eid in FREE_SLOT_TOKEN_IDS
+            or eid.startswith("trap_")
+            or beh in FREE_SLOT_BEHAVIORS
+            or name_low in ("roadblock", "障碍物")
+        )
+        is_summon_like = (
+            atype == "DeploySummon" or v9_kind == "summon" or src_kind == "summon_card"
+        )
+
+        if (
+            matched_card is not None
+            and "choose_facing" in matched_card
+            and matched_card["choose_facing"] is not None
+        ):
+            cf_card = bool(matched_card["choose_facing"])
+            if not cf_card:
+                return True, False
+            if dir_empty:
+                return (True, False) if is_token_like else (False, True)
+            return True, True
+
+        if is_token_like:
+            if dir_empty:
+                return True, False
+            return True, (eid in DIRECTIONAL_TOKEN_IDS)
+
+        if is_summon_like:
+            if dir_empty:
+                return True, False
+            if eid in _NON_FACING_SUMMON_TOKEN_IDS:
+                return True, False
+            return True, True
+
+        if dir_empty:
+            return False, True
+        return True, True
+
     def _execute_deploy(self, act: dict[str, Any]) -> bool:
-        op_name = str(act.get("name") or "")
-        parsed = _parse_location(act.get("location"))
+        op_name = str(
+            act.get("name")
+            or act.get("token_id")
+            or act.get("card_key")
+            or act.get("id")
+            or ""
+        )
+        parsed = _parse_action_coords(act)
         if not op_name or parsed is None:
             return False
         row, col = parsed
-        direction = act.get("direction")
-        if direction is None or direction == "":
+
+        slot_idx, card_xy, total_cards, src_kind, matched_card = (
+            self._find_hand_slot_and_rect_with_meta(op_name, action=act)
+        )
+        valid_dir, choose_facing = self._resolve_deploy_choose_facing(
+            act, src_kind, matched_card
+        )
+        if not valid_dir:
             return False
 
-        slot_idx, card_xy, total_cards = self._find_hand_slot_and_rect(op_name)
         if slot_idx is None:
-            # 允许测试或直接动作通过显式 slot_index 指定槽位
-            raw_slot = act.get("slot_index")
-            if isinstance(raw_slot, numbers.Integral) and not isinstance(
-                raw_slot, bool
-            ):
-                slot_idx = int(raw_slot)
+            raw_slot = _valid_int(act.get("slot_index"))
+            if raw_slot is not None and raw_slot >= 0:
+                slot_idx = raw_slot
+                card_xy = _extract_rect_center(act.get("rect"))
             else:
-                _LOG.warning("PurePythonActionChannel: 手牌中未找到干员 %r", op_name)
+                _LOG.warning("PurePythonActionChannel: 手牌中未找到目标卡 %r", op_name)
                 return False
 
         ctrl = self._ensure_controller()
@@ -466,39 +785,158 @@ class PurePythonActionChannel:
 
             cap_fn = _wrapped_capture
 
+        direction = act.get("direction")
         res = ctrl.deploy_operator_pure(
             slot_idx,
             row,
             col,
-            direction,
+            direction if choose_facing else "NONE",
             proj,
-            capture_fn=cap_fn,
+            choose_facing=choose_facing,
+            capture_fn=cap_fn if choose_facing else None,
             total_hand_cards=total_cards,
             card_xy_720p=card_xy,
             use_pause=self._use_pause_for_deploy,
             already_paused=self._paused_hint,
             resume_after_deploy=True,
             abort_if_diamond_missing=bool(
-                cap_fn is not None and self._require_diamond_detection
+                choose_facing and cap_fn is not None and self._require_diamond_detection
             ),
         )
         if res.get("aborted"):
             return False
-        self._context_deployed.append(
-            {"name": op_name, "row": row, "col": col, "direction": str(direction)}
-        )
-        self._context_hand = [
-            h for h in self._context_hand if str(h.get("name") or "") != op_name
-        ]
+
+        atype = str(act.get("type") or "")
+        v9_kind = str(act.get("v9_kind") or "").strip().lower()
+        ent_id = str(act.get("token_id") or act.get("id") or op_name)
+        dep_record: dict[str, Any] = {
+            "id": ent_id,
+            "name": op_name,
+            "row": row,
+            "col": col,
+        }
+        if choose_facing and direction is not None and str(direction).strip():
+            dep_record["direction"] = str(direction)
+
+        if (
+            atype == "DeployToken"
+            or v9_kind in ("token", "stage_token")
+            or src_kind == "stage_token"
+        ):
+            self._context_deployed_tokens.append(dep_record)
+            if matched_card is not None:
+                cur_cnt = _valid_int(matched_card.get("count"))
+                if cur_cnt is not None:
+                    matched_card["count"] = max(0, cur_cnt - 1)
+                    if matched_card["count"] <= 0:
+                        matched_card["available"] = False
+                else:
+                    self._context_stage_tokens = [
+                        t for t in self._context_stage_tokens if t is not matched_card
+                    ]
+            # 若该道具卡原本是直接放在 _context_hand 里传入的，也同步处理库存或移除
+            for h in list(self._context_hand):
+                if matched_card is h:
+                    h_cnt = _valid_int(h.get("count"))
+                    if h_cnt is not None:
+                        h["count"] = max(0, h_cnt - 1)
+                    else:
+                        self._context_hand.remove(h)
+        elif (
+            atype == "DeploySummon" or v9_kind == "summon" or src_kind == "summon_card"
+        ):
+            if act.get("card_key"):
+                dep_record["card_key"] = str(act["card_key"])
+            self._context_deployed_summons.append(dep_record)
+            if matched_card is not None:
+                cur_stk = _valid_int(matched_card.get("stock"))
+                if cur_stk is not None:
+                    matched_card["stock"] = max(0, cur_stk - 1)
+                    if matched_card["stock"] <= 0:
+                        matched_card["available"] = False
+        else:
+            self._context_deployed.append(dep_record)
+            self._context_hand = [
+                h for h in self._context_hand if str(h.get("name") or "") != op_name
+            ]
         return True
+
+    def _remove_retreated_entity(
+        self,
+        act: dict[str, Any],
+        op_name: str,
+        row: int,
+        col: int,
+        *,
+        has_explicit_coords: bool,
+    ) -> None:
+        """精确移除已撤退的单个在场实体，绝不误清空其他格子上的同名障碍箱/召唤物。"""
+        if has_explicit_coords:
+            removed_any = False
+            for pool in (
+                self._context_deployed,
+                self._context_deployed_tokens,
+                self._context_deployed_summons,
+            ):
+                keep: list[dict[str, Any]] = []
+                for item in pool:
+                    ir = _valid_int(item.get("row"))
+                    ic = _valid_int(item.get("col"))
+                    if ir is not None and ic is not None and ir == row and ic == col:
+                        removed_any = True
+                        continue
+                    keep.append(item)
+                pool[:] = keep
+            # 向后兼容：若台账中是无 row/col 的旧式干员条目，仅移除首个同名项
+            if not removed_any and op_name:
+                for idx, item in enumerate(self._context_deployed):
+                    if (
+                        _valid_int(item.get("row")) is None
+                        and _valid_int(item.get("col")) is None
+                        and str(item.get("name") or "") == op_name
+                    ):
+                        self._context_deployed.pop(idx)
+                        break
+            return
+
+        # 未提供显式坐标时，优先按唯一 runtime_id / supply_id 匹配，否则仅移除首个匹配项
+        uniq_id = act.get("runtime_id") or act.get("supply_id")
+        for pool in (
+            self._context_deployed,
+            self._context_deployed_tokens,
+            self._context_deployed_summons,
+        ):
+            for idx, item in enumerate(pool):
+                if uniq_id is not None and (
+                    item.get("runtime_id") == uniq_id
+                    or item.get("supply_id") == uniq_id
+                ):
+                    pool.pop(idx)
+                    return
+        for pool in (
+            self._context_deployed,
+            self._context_deployed_tokens,
+            self._context_deployed_summons,
+        ):
+            for idx, item in enumerate(pool):
+                ir = _valid_int(item.get("row"))
+                ic = _valid_int(item.get("col"))
+                coord_ok = (ir is None or ic is None) or (ir == row and ic == col)
+                if coord_ok and (
+                    (op_name and op_name in _card_match_keys(item))
+                    or (act.get("id") and str(act["id"]) in _card_match_keys(item))
+                ):
+                    pool.pop(idx)
+                    return
 
     def _execute_skill_or_retreat(
         self, act: dict[str, Any], *, is_retreat: bool
     ) -> bool:
-        op_name = str(act.get("name") or "")
-        parsed = _parse_location(act.get("location"))
-        if parsed is None and op_name:
-            parsed = self._find_deployed_rc(op_name)
+        op_name = str(act.get("name") or act.get("id") or "")
+        explicit_rc = _parse_action_coords(act)
+        parsed = explicit_rc
+        if parsed is None:
+            parsed = self._find_deployed_rc(op_name, action=act)
         if parsed is None:
             return False
         row, col = parsed
@@ -524,22 +962,25 @@ class PurePythonActionChannel:
             if callable(sleep_fn):
                 sleep_fn(0.08)
             ctrl.tap_logical(btn_xy[0], btn_xy[1])
-            if is_retreat and op_name:
-                self._context_deployed = [
-                    d
-                    for d in self._context_deployed
-                    if str(d.get("name") or "") != op_name
-                ]
+            if is_retreat:
+                self._remove_retreated_entity(
+                    act,
+                    op_name,
+                    row,
+                    col,
+                    has_explicit_coords=explicit_rc is not None,
+                )
             return True
 
         if is_retreat:
             ctrl.retreat_operator(tile_xy)
-            if op_name:
-                self._context_deployed = [
-                    d
-                    for d in self._context_deployed
-                    if str(d.get("name") or "") != op_name
-                ]
+            self._remove_retreated_entity(
+                act,
+                op_name,
+                row,
+                col,
+                has_explicit_coords=explicit_rc is not None,
+            )
         else:
             ctrl.activate_skill(tile_xy)
         return True
@@ -559,7 +1000,7 @@ class PurePythonActionChannel:
         for act in actions:
             atype = str(act.get("type") or "")
             if (
-                atype in ("Deploy", "Skill", "Retreat", "SpeedUp")
+                atype in _TOUCH_ACTION_TYPES
                 and not self._resolution_explicit
                 and not self._resolution_adapted
                 and self._screencap_fn is not None
@@ -580,13 +1021,13 @@ class PurePythonActionChannel:
                     and not self._heartbeat_channel.push_actions([act])
                 ):
                     return False
-            elif atype == "Deploy":
+            elif atype in _DEPLOY_ACTION_TYPES:
                 if not self._execute_deploy(act):
                     return False
-            elif atype == "Skill":
+            elif atype in _SKILL_ACTION_TYPES:
                 if not self._execute_skill_or_retreat(act, is_retreat=False):
                     return False
-            elif atype == "Retreat":
+            elif atype in _RETREAT_ACTION_TYPES:
                 if not self._execute_skill_or_retreat(act, is_retreat=True):
                     return False
             elif atype == "SpeedUp":

@@ -34,8 +34,14 @@ MaaCore 内部**本就维护**战场数值状态（费用/击杀/待部署栏/�
 
 from __future__ import annotations
 
+import math
 import numbers
 from typing import Any
+
+from bridge.visual_tactical_perception import (
+    normalize_coarse_visual_grid,
+    quantize_ally_hp_ratio,
+)
 
 STATE_PROTOCOL_VERSION = "0.2.0-battlestate-v9"
 """battle_states.jsonl 的结构版本（字段变更必须升版）。"""
@@ -144,6 +150,8 @@ _DEPLOYED_FIELDS = (
     "skill_ready",
     "skill_type",
     "slot_cost",
+    "hp_ratio_coarse",
+    "under_pressure",
 )
 
 _STAGE_TOKEN_FIELDS = (
@@ -229,6 +237,8 @@ _DEPLOYED_SUMMON_FIELDS = (
     "skill_type",
     "retreatable",
     "slot_cost",
+    "hp_ratio_coarse",
+    "under_pressure",
 )
 
 _STAGE_DEVICE_FIELDS = (
@@ -426,6 +436,24 @@ def _normalize_coord_entity(
     ):
         if bool_key in out and out[bool_key] is not None:
             out[bool_key] = bool(out[bool_key])
+    if "hp_ratio_coarse" in out:
+        raw_hp = out["hp_ratio_coarse"]
+        if (
+            isinstance(raw_hp, numbers.Real)
+            and not isinstance(raw_hp, bool)
+            and math.isfinite(float(raw_hp))
+        ):
+            out["hp_ratio_coarse"] = quantize_ally_hp_ratio(float(raw_hp))
+        else:
+            out.pop("hp_ratio_coarse", None)
+    if "under_pressure" in out:
+        raw_up = out["under_pressure"]
+        if isinstance(raw_up, bool):
+            out["under_pressure"] = 1 if raw_up else 0
+        elif isinstance(raw_up, numbers.Real) and math.isfinite(float(raw_up)):
+            out["under_pressure"] = 1 if float(raw_up) >= 0.5 else 0
+        else:
+            out.pop("under_pressure", None)
     return out
 
 
@@ -511,6 +539,11 @@ def battle_state_to_record(
             for mo in map_obstacles
             if isinstance(mo, dict)
         ]
+
+    if "coarse_visual_grid" in details and details["coarse_visual_grid"] is not None:
+        norm_cvg = normalize_coarse_visual_grid(details["coarse_visual_grid"])
+        if norm_cvg is not None:
+            rec["coarse_visual_grid"] = norm_cvg
 
     return rec
 

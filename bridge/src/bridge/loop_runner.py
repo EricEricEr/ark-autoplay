@@ -114,6 +114,11 @@ from bridge.nav_maa import (
 )
 from bridge.replay_controller import assert_patched_runtime, ensure_home
 from bridge.state_logger import StateLogger, is_dropped_shot
+from bridge.visual_tactical_perception import (
+    VisualTacticalPerceptionTracker,
+    normalize_coarse_visual_grid,
+    quantize_ally_hp_ratio,
+)
 
 if TYPE_CHECKING:
     from bridge.maa_driver import MaaEvent
@@ -528,6 +533,8 @@ def synthesize_battle_state(
     stage_devices: list[dict[str, Any]] | None = None,
     map_obstacles: list[dict[str, Any]] | None = None,
     entity_skill_ready_by_key: dict[str, bool | None] | None = None,
+    coarse_visual_grid: dict[str, Any] | None = None,
+    ally_visual_status_by_name: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """原始心跳快照 + 编队名册 + 已下发动作台账 → 喂给模型的完整状态。
 
@@ -643,6 +650,35 @@ def synthesize_battle_state(
                 sc_int = _valid_int_val(raw_sc)
                 if sc_int is not None and sc_int >= 0:
                     entry["slot_cost"] = sc_int
+
+                ally_vis = (
+                    ally_visual_status_by_name.get(name)
+                    if ally_visual_status_by_name is not None
+                    else None
+                )
+                raw_hp_c: Any = (
+                    ally_vis.get("hp_ratio_coarse")
+                    if isinstance(ally_vis, dict) and "hp_ratio_coarse" in ally_vis
+                    else emit_dep_meta.get(name, {}).get("hp_ratio_coarse")
+                )
+                if (
+                    isinstance(raw_hp_c, numbers.Real)
+                    and not isinstance(raw_hp_c, bool)
+                    and math.isfinite(float(raw_hp_c))
+                ):
+                    entry["hp_ratio_coarse"] = quantize_ally_hp_ratio(float(raw_hp_c))
+
+                raw_up_c: Any = (
+                    ally_vis.get("under_pressure")
+                    if isinstance(ally_vis, dict) and "under_pressure" in ally_vis
+                    else emit_dep_meta.get(name, {}).get("under_pressure")
+                )
+                if isinstance(raw_up_c, bool):
+                    entry["under_pressure"] = 1 if raw_up_c else 0
+                elif isinstance(raw_up_c, numbers.Real) and math.isfinite(
+                    float(raw_up_c)
+                ):
+                    entry["under_pressure"] = 1 if float(raw_up_c) >= 0.5 else 0
 
                 deployed_by_name[name] = entry
             elif atype == "Retreat":
@@ -1035,6 +1071,18 @@ def synthesize_battle_state(
     ):
         out["life"] = int(life_val)
 
+    raw_cvg = (
+        coarse_visual_grid
+        if coarse_visual_grid is not None
+        else emit.get("coarse_visual_grid")
+    )
+    if raw_cvg is not None:
+        norm_cvg = normalize_coarse_visual_grid(raw_cvg)
+        if norm_cvg is not None:
+            out["coarse_visual_grid"] = norm_cvg
+        else:
+            out.pop("coarse_visual_grid", None)
+
     return out
 
 
@@ -1386,6 +1434,14 @@ def battle_decision_loop(
     v9_det = (
         v9_visual_detector if v9_visual_detector is not None else skill_ready_detector
     )
+    for det_reset_obj in (skill_ready_detector, v9_det):
+        if det_reset_obj is None:
+            continue
+        reset_det_fn = getattr(det_reset_obj, "reset_episode", None)
+        if callable(reset_det_fn):
+            reset_det_fn()
+        if det_reset_obj is v9_det:
+            break
 
     stats = LoopStats()
     t0 = clock()
@@ -1450,6 +1506,8 @@ def battle_decision_loop(
         life_v: int | None,
         sk_ready: dict[str, bool | None] | None,
         entity_sk_ready: dict[str, bool | None] | None = None,
+        coarse_vis_grid: dict[str, Any] | None = None,
+        ally_vis_status: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         return synthesize_battle_state(
             st,
@@ -1467,6 +1525,8 @@ def battle_decision_loop(
             stage_devices=meta_stage_devices if "stage_devices" not in st else None,
             map_obstacles=meta_map_obstacles if "map_obstacles" not in st else None,
             entity_skill_ready_by_key=entity_sk_ready,
+            coarse_visual_grid=coarse_vis_grid,
+            ally_visual_status_by_name=ally_vis_status,
         )
 
     def _apply_v9_hand_perception(
@@ -1625,6 +1685,8 @@ def battle_decision_loop(
                 skill_ready_map = skill_ready_detector(sample.frame, target_deployed)
 
         entity_ready_map: dict[str, bool | None] | None = None
+        coarse_grid_obs: dict[str, Any] | None = None
+        ally_hp_obs: dict[str, dict[str, Any]] | None = None
         if sample.frame is not None and v9_det is not None:
             det_ent_fn = getattr(v9_det, "detect_v9_entities", None)
             if callable(det_ent_fn):
@@ -1634,6 +1696,18 @@ def battle_decision_loop(
                 ]
                 if v9_ents:
                     entity_ready_map = det_ent_fn(sample.frame, v9_ents)
+            det_tac_fn = getattr(v9_det, "detect_tactical_perception", None)
+            if callable(det_tac_fn):
+                tac_res = det_tac_fn(
+                    sample.frame,
+                    base_synth.get("deployed") or [],
+                    camera_shift=state.get("camera_shift"),
+                )
+                if isinstance(tac_res, dict):
+                    if isinstance(tac_res.get("coarse_visual_grid"), dict):
+                        coarse_grid_obs = tac_res["coarse_visual_grid"]
+                    if isinstance(tac_res.get("ally_status_by_name"), dict):
+                        ally_hp_obs = tac_res["ally_status_by_name"]
 
         synth_state = (
             _build_synth(
@@ -1643,8 +1717,15 @@ def battle_decision_loop(
                 life_v=cur_life,
                 sk_ready=skill_ready_map,
                 entity_sk_ready=entity_ready_map,
+                coarse_vis_grid=coarse_grid_obs,
+                ally_vis_status=ally_hp_obs,
             )
-            if (skill_ready_map is not None or entity_ready_map is not None)
+            if (
+                skill_ready_map is not None
+                or entity_ready_map is not None
+                or coarse_grid_obs is not None
+                or ally_hp_obs is not None
+            )
             else base_synth
         )
         synth_state = _apply_v9_hand_perception(sample.frame, synth_state)
@@ -1675,6 +1756,8 @@ def battle_decision_loop(
                     life_v=cur_life,
                     sk_ready=skill_ready_map,
                     entity_sk_ready=entity_ready_map,
+                    coarse_vis_grid=coarse_grid_obs,
+                    ally_vis_status=ally_hp_obs,
                 )
                 next_synth = _apply_v9_hand_perception(sample.frame, next_synth)
                 follow_raw = policy.decide(
@@ -2675,6 +2758,7 @@ def _build_stage_visual_detectors(
     entity_tracker = EntitySkillReadyTracker(
         confirm_frames=2, post_trigger_cooldown_s=1.2
     )
+    tactical_tracker = VisualTacticalPerceptionTracker(projector=projector)
 
     class _StageSkillReadyDetector:
         def __call__(
@@ -2776,6 +2860,23 @@ def _build_stage_visual_detectors(
                 summon_cards=summon_cards,
                 hand=hand,
             )
+
+        def detect_tactical_perception(
+            self,
+            frame: Any,
+            deployed_entries: list[dict[str, Any]],
+            *,
+            camera_shift: Any = None,
+        ) -> dict[str, Any]:
+            """零内存粗粒度视觉态势检测（格级敌情血条/运动 + 友方干员粗粒度血量）。"""
+            return tactical_tracker.observe(
+                frame,
+                deployed=deployed_entries,
+                camera_shift=camera_shift,
+            )
+
+        def reset_episode(self) -> None:
+            tactical_tracker.reset()
 
         def mark_triggered(self, operator_name: str) -> None:
             if operator_name:

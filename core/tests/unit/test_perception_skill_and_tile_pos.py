@@ -322,3 +322,30 @@ def test_detect_deploy_diamond_center_wheel_and_orange_cluster() -> None:
     # 4. 纯暗背景诚实返回 None
     dark_bg = np.full((720, 1280, 3), 30, dtype=np.uint8)
     assert detect_deploy_diamond_center(dark_bg) is None
+
+    # 5. Stage C：暂停半透明遮罩下纯白 45° 大菱形外框兜底（中心站立绘无暗核、无橙色主簇）
+    from PIL import ImageDraw
+
+    pause_1080 = np.full((1080, 1920, 3), 68, dtype=np.uint8)
+    pil_p = Image.fromarray(pause_1080, mode="RGB")
+    draw_p = ImageDraw.Draw(pil_p)
+    dcx, dcy = 1120, 560
+    # 模拟暂停拖放态格子中心半透明干员立绘遮挡（无 <60 暗圆盘核）与外围纯白 45° 大菱形线框
+    draw_p.ellipse(
+        [dcx - 52, dcy - 52, dcx + 52, dcy + 52], fill=(108, 114, 126)
+    )
+    pts = [(dcx, dcy - 110), (dcx + 140, dcy), (dcx, dcy + 110), (dcx - 140, dcy)]
+    draw_p.line([*pts, pts[0]], fill=(248, 248, 250), width=8)
+    pause_arr = np.asarray(pil_p, dtype=np.uint8)
+
+    # 未提供 expected_xy 时不盲启用 Stage C；提供 expected_xy 时精准返回 pause_white_diamond
+    assert detect_deploy_diamond_center(pause_arr) is None
+    res_pause = detect_deploy_diamond_center(
+        pause_arr,
+        expected_xy=(dcx / 1.5 - 40.0, dcy / 1.5 + 15.0),
+        coord_space="720p",
+    )
+    assert res_pause is not None
+    assert res_pause.mode == "pause_white_diamond"
+    assert abs(res_pause.center_xy[0] - dcx) < 12.0
+    assert abs(res_pause.center_xy[1] - dcy) < 12.0

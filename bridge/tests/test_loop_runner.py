@@ -1685,3 +1685,369 @@ def test_loop_runner_resolution_cfg_and_frame_sync_no_extra_screencap(
     assert (ch._device_width, ch._device_height) == (1280, 720)
     assert ch._resolution_adapted is True
     assert ops == [("tap", (1108, 52))]
+
+
+def test_pure_visual_tick_stream_zero_maa_calls_and_lazy_fft_observer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """阶段 4 pure_visual_tick_stream：0 次 MAA 调用、超时零等待、活跃免 FFT 与结算。"""
+    import numpy as np
+    from ark_core.perception.hud import (
+        HudRecognizer,
+        HudRoiConfig,
+        PureVisualHudTracker,
+    )
+    from PIL import Image, ImageDraw, ImageFont
+
+    import bridge.loop_runner as lr
+    from bridge.battle_lifecycle import LifecycleObservation
+    from bridge.episode_writer import EpisodeWriter
+    from bridge.loop_runner import (
+        LoopConfig,
+        LoopRunner,
+        load_loop_config,
+        pure_visual_tick_stream,
+    )
+    from bridge.pure_action_channel import PurePythonActionChannel
+
+    def _synth_frame(
+        *,
+        in_battle: bool = True,
+        cost: int = 15,
+        kills: int = 0,
+        total_kills: int = 20,
+        life: int = 3,
+        settle_stars: int | None = None,
+    ) -> np.ndarray:
+        cfg = HudRoiConfig()
+        canvas = np.full((720, 1280, 3), 38, dtype=np.uint8)
+        if settle_stars is not None:
+            sx, sy, _, _ = cfg.settlement_stars_roi
+            for idx_s, (rx, ry, bw, bh) in enumerate(cfg.star_boxes_rel):
+                col = (35, 195, 225) if idx_s < settle_stars else (55, 55, 58)
+                canvas[
+                    sy + ry + 6 : sy + ry + bh - 6,
+                    sx + rx + 6 : sx + rx + bw - 6,
+                ] = col
+            return canvas
+        if not in_battle:
+            return canvas
+
+        px, py, _, ph = cfg.pause_roi
+        canvas[py + 5 : py + ph - 5, px + 10 : px + 20] = (250, 250, 250)
+        canvas[py + 5 : py + ph - 5, px + 30 : px + 40] = (250, 250, 250)
+
+        font = None
+        for fname in ("arialbd.ttf", "arial.ttf", "segoeui.ttf"):
+            try:
+                font = ImageFont.truetype(fname, 24)
+                break
+            except OSError:
+                continue
+        if font is None:
+            font = ImageFont.load_default(size=22)
+
+        pil = Image.fromarray(canvas, mode="RGB")
+        draw = ImageDraw.Draw(pil)
+        draw.rectangle([528, 15, 644, 41], fill=(24, 28, 36))
+        draw.text((536, 16), f"{kills}/{total_kills}", fill=(248, 250, 255), font=font)
+        lx, ly, lw, lh = cfg.life_roi
+        draw.rectangle([lx, ly, lx + lw, ly + lh], fill=(24, 28, 36))
+        draw.text((lx + 8, ly + 6), str(life), fill=(248, 250, 255), font=font)
+        cx, cy, cw, ch_h = cfg.cost_digit_roi
+        draw.rectangle([cx, cy, cx + cw, cy + ch_h], fill=(24, 28, 36))
+        draw.text((cx + 8, cy + 6), str(cost), fill=(248, 250, 255), font=font)
+        return np.asarray(pil, dtype=np.uint8)
+
+    # 1. 校验快拍补眠、慢拍 0ms 零等待、活跃战斗跳过 observer.observe、终局立即触发
+    frames_seq = [
+        # 拍 1：过场未入战 -> 触发 observer (active=False)
+        _synth_frame(in_battle=False),
+        # 拍 2：活跃战中 -> 跳过 observer
+        _synth_frame(in_battle=True, cost=14, kills=0, total_kills=20, life=3),
+        # 拍 3：慢动作后 0ms 采拍 -> 跳过 observer
+        _synth_frame(in_battle=True, cost=6, kills=2, total_kills=20, life=3),
+        # 拍 4：进入结算页 -> 立即触发 observer 判 3★ win
+        _synth_frame(in_battle=False, settle_stars=3),
+    ]
+    cap_idx = {"i": 0}
+    fake_now = {"t": 10.0}
+    sleeps: list[float] = []
+    on_frame_ticks: list[int] = []
+    observer_calls: list[int] = []
+
+    def _screencap() -> np.ndarray:
+        i = min(cap_idx["i"], len(frames_seq) - 1)
+        cap_idx["i"] += 1
+        return frames_seq[i]
+
+    def _sleep(dt: float) -> None:
+        sleeps.append(round(dt, 4))
+        fake_now["t"] += dt
+
+    class _SpyLifecycleObserver:
+        def __init__(self) -> None:
+            self.leak_detected = False
+
+        def observe(self, frame: Image.Image) -> LifecycleObservation:
+            observer_calls.append(cap_idx["i"])
+            is_end = cap_idx["i"] >= 4
+            return LifecycleObservation(
+                active=False,
+                result="win" if is_end else None,
+                home=False,
+                scores={},
+                frame=frame,
+                stars=3 if is_end else None,
+                leak_status="zero_leak" if is_end else "unknown",
+                leak_detected=self.leak_detected,
+                three_star_confirmed=is_end and not self.leak_detected,
+            )
+
+    class _ForbidMaaTaskDriver:
+        """战斗期一旦被调用任何 MAA 任务链接口立即报错。"""
+
+        _cfg: dict[str, Any] = {
+            "package_name": "com.example.local",
+            "resolution": "1280x720",
+        }
+
+        def append_task(self, *_a: Any, **_kw: Any) -> int:
+            raise AssertionError("纯视觉节拍流严禁调用 MaaDriver.append_task")
+
+        def set_task_params(self, *_a: Any, **_kw: Any) -> bool:
+            raise AssertionError("纯视觉节拍流严禁调用 MaaDriver.set_task_params")
+
+        def start(self) -> bool:
+            raise AssertionError("纯视觉节拍流严禁调用 MaaDriver.start")
+
+        def tap(self, x: int, y: int) -> None:
+            del x, y
+
+        def swipe(
+            self, x1: int, y1: int, x2: int, y2: int, *, duration_ms: int = 240
+        ) -> None:
+            del x1, y1, x2, y2, duration_ms
+            # 模拟部署拖拽耗时 0.45s (> heartbeat_s=0.15s)，验证下一拍 0ms 零等待！
+            fake_now["t"] += 0.45
+
+    forbid_drv = _ForbidMaaTaskDriver()
+    pure_ch = PurePythonActionChannel(
+        "0-1",
+        driver=forbid_drv,
+        screencap_fn=None,
+        use_pause_for_deploy=False,
+        require_diamond_detection=False,
+    )
+    spy_obs = _SpyLifecycleObserver()
+    stream = pure_visual_tick_stream(
+        screencap_fn=_screencap,
+        t0_wall_ms=10_000,
+        job_tag="pv-test",
+        stage_code="0-1",
+        heartbeat_s=0.15,
+        hud_recognizer=HudRecognizer(),
+        hud_tracker=PureVisualHudTracker(),
+        observer=spy_obs,
+        lifecycle_check_interval_ticks=32,
+        on_frame=lambda tk, _frm, st: on_frame_ticks.append(
+            (tk, st.get("costs"))  # type: ignore[arg-type]
+        ),
+        clock=lambda: fake_now["t"],
+        wall_ms_fn=lambda: int(fake_now["t"] * 1000),
+        sleep_fn=_sleep,
+    )
+
+    policy = _FakePolicy([dict(_DEPLOY), None])
+    stats = battle_decision_loop(
+        channel=pure_ch,
+        policy=policy,
+        tick_samples=stream,
+        cfg=_cfg(
+            channel_mode="pure_touch",
+            use_maa_heartbeat=False,
+            heartbeat_s=0.15,
+            freeze_ticks=0,
+            verify_deploy_dp=True,
+        ),
+        squad_names=["芬", "阿米娅"],
+        stage_meta={"cost_by_name": {"芬": 10}},
+    )
+
+    assert stats.terminal_result == "win"
+    assert stats.three_star_confirmed is True
+    assert stats.actions_sent == 1
+    assert stats.actions_lost == 0
+    # 拍 2、拍 3 处于 in_battle=True 且费用可见，跳过 FFT observer（仅拍 1 与拍 4 调用）
+    assert observer_calls == [1, 4]
+    # 拍 1->2 补眠 0.15s；拍 2 部署耗时 0.45s > 0.15s，拍 2->3 严格 0ms 零等待！
+    assert sleeps == [0.15, 0.15]
+    assert len(on_frame_ticks) == 4
+    assert policy.states[0]["costs"] == 14
+    assert policy.states[0]["kills"] == 0
+    assert policy.states[0]["total_kills"] == 20
+    assert policy.states[1]["costs"] == 6
+    assert policy.states[1]["kills"] == 2
+
+    # 2. 验证 LoopRunConfig.use_maa_heartbeat 解析与 LoopRunner._run_stage 纯视觉路由
+    cfg_file = tmp_path / "loop_pv.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "paths": {"ckpt": "/c.pt", "infer_cfg": "/i.yaml"},
+                "run": {
+                    "heartbeat_s": 0.15,
+                    "chain_timeout_s": 120,
+                    "shell_timeout_s": 60,
+                    "settle_timeout_s": 60,
+                    "pre_retry_attempts": 1,
+                    "pre_retry_idle_wait_s": 5,
+                    "no_state_timeout_ticks": 5,
+                    "max_model_actions": 32,
+                    "channel_mode": "pure_touch",
+                    "use_maa_heartbeat": False,
+                },
+                "stages": [
+                    {
+                        "stage_id": "main_00-01",
+                        "stage_code": "0-1",
+                        "ref_job_id": 1,
+                        "total_proxy": 1,
+                        "opers": [{"name": "芬", "skill": 1}],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_loop_config(cfg_file)
+    assert loaded.run.channel_mode == "pure_touch"
+    assert loaded.run.use_maa_heartbeat is False
+
+    logger_active_history: list[bool] = []
+    pv_stream_called = {"n": 0}
+
+    class _ShellOnlyDriver(_FakeDriver):
+        def __init__(self) -> None:
+            super().__init__()
+            self._cfg = {
+                "maa_dir": str(tmp_path / "maa"),
+                "package_name": "com.example.local",
+                "resolution": "1280x720",
+            }
+            self.battle_phase = False
+
+        def append_copilot(self, *_a: Any, **_kw: Any) -> int:
+            return 1
+
+        def append_task(self, task_type: str, params: dict[str, Any]) -> int:
+            if self.battle_phase and task_type == "SingleStep":
+                raise AssertionError("战斗段不得发起 SingleStep")
+            return super().append_task(task_type, params)
+
+        def start(self) -> bool:
+            super().start()
+            self.post("TaskChainCompleted", {"taskid": 1})
+            self._running = False
+            return True
+
+        def stop(self) -> bool:
+            return True
+
+        def screencap(self) -> Image.Image:
+            return Image.fromarray(
+                _synth_frame(in_battle=False, settle_stars=3), mode="RGB"
+            )
+
+    class _TrackActiveLogger:
+        shots_dropped_black = 0
+
+        def __init__(self, _drv: Any, run_dir: Path, **_kw: Any) -> None:
+            (Path(run_dir) / "shots").mkdir(parents=True, exist_ok=True)
+
+        def start(self) -> None:
+            pass
+
+        def set_active(self, active: bool) -> None:
+            logger_active_history.append(bool(active))
+
+        def snap(self, _tag: str) -> str:
+            return "BLACK_DROPPED:1"
+
+        def stop(self) -> None:
+            pass
+
+    class _StubSentry:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def count(self) -> int:
+            return 0
+
+        def set_battle_active(self, _active: bool) -> None:
+            pass
+
+        def poll(self) -> None:
+            pass
+
+        def hits_since(self, *_a: Any) -> list[Any]:
+            return []
+
+        def events(self) -> list[Any]:
+            return []
+
+    class _StubObs:
+        leak_detected = False
+
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def observe(self, frame: Image.Image, **_kw: Any) -> LifecycleObservation:
+            return LifecycleObservation(
+                active=False,
+                result="win",
+                home=False,
+                scores={},
+                frame=frame,
+                stars=3,
+                leak_status="zero_leak",
+                leak_detected=False,
+                three_star_confirmed=True,
+            )
+
+    orig_pv_stream = lr.pure_visual_tick_stream
+
+    def _spy_pv_stream(**kwargs: Any) -> Any:
+        pv_stream_called["n"] += 1
+        return orig_pv_stream(**kwargs)
+
+    def _forbid_maa_stream(**_kwargs: Any) -> Any:
+        raise AssertionError("use_maa_heartbeat=False 时严禁走 maa_tick_stream")
+
+    monkeypatch.setattr(lr, "ensure_home", lambda *_a, **_kw: True)
+    monkeypatch.setattr(lr, "navigate_only", lambda *_a, **_kw: True)
+    monkeypatch.setattr(lr, "wait_idle", lambda *_a, **_kw: True)
+    monkeypatch.setattr(lr, "wait_settle", lambda *_a, **_kw: True)
+    monkeypatch.setattr(lr, "BlockerSentry", _StubSentry)
+    monkeypatch.setattr(lr, "StateLogger", _TrackActiveLogger)
+    monkeypatch.setattr(lr, "BattleLifecycleObserver", _StubObs)
+    monkeypatch.setattr(lr, "pure_visual_tick_stream", _spy_pv_stream)
+    monkeypatch.setattr(lr, "maa_tick_stream", _forbid_maa_stream)
+
+    work = tmp_path / "work_pv"
+    (work / "tmp" / "maa_jobs").mkdir(parents=True)
+    runner = LoopRunner.__new__(LoopRunner)
+    runner._work = work
+    drv_inst = _ShellOnlyDriver()
+    runner._driver = drv_inst  # type: ignore[assignment]
+    runner._brief_check = None
+    runner._writer = EpisodeWriter(work)
+    runner._cfg = LoopConfig(run=loaded.run, stages=loaded.stages)
+
+    summary = runner._run_stage(loaded.stages[0], _FakePolicy([]))
+    assert summary["ok"] is True
+    assert summary["battle_result"] == "win"
+    assert pv_stream_called["n"] == 1
+    # 编队壳启动时 True，进入纯视觉战斗闭环前立即置 False 暂停后台竞争截屏
+    assert logger_active_history[:2] == [True, False]

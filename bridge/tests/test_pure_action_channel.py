@@ -628,7 +628,7 @@ def test_pure_channel_external_controller_inherits_mapper_and_parse_isascii() ->
     assert ch_1080.push_actions([{"type": "SpeedUp"}]) is True
     assert spy_1080.events == [("tap", (1662, 78))]
 
-    # 3. 外部 controller 带 1280x720 mapper + 2 帧序列 Deploy：不额外消耗探针帧
+    # 3. 外部 controller 带 720p mapper + 序列帧 Deploy：零探针帧（失败含 1 次重采）
     proj = _make_projector_1_12()
     exp_720_x, exp_720_y = proj.scale_to_resolution(1280, 720).tile_to_pixel(
         5, 7, side=True, calibrate_highland_drop=True
@@ -643,7 +643,7 @@ def test_pure_channel_external_controller_inherits_mapper_and_parse_isascii() ->
         wheel_720[ay - 12 : ay + 12, ax - 12 : ax + 12] = (245, 245, 245)
     dark_720 = np.full((720, 1280, 3), 20, dtype=np.uint8)
 
-    frame_queue = [wheel_720, dark_720]
+    frame_queue = [wheel_720, dark_720, dark_720]
     cap_count = {"n": 0}
 
     def _cap_seq() -> np.ndarray:
@@ -695,4 +695,4 @@ def test_pure_channel_external_controller_inherits_mapper_and_parse_isascii() ->
         )
         is False
     )
-    assert cap_count["n"] == 2
+    assert cap_count["n"] == 3

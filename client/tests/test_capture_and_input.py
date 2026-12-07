@@ -652,3 +652,99 @@ def test_deploy_operator_pure_choose_facing_false_and_overflow_hand_layout() -> 
     xs_14 = [ctrl.layout.card_center(i, total_hand_cards=14)[0] for i in range(14)]
     assert all(xs_14[i] > xs_14[i + 1] for i in range(13))
     assert xs_14[-1] >= 56
+
+
+def test_deploy_operator_pure_120ms_diamond_retry_recovers_delayed_render() -> None:
+    """首帧菱形尚未渲染完（返回暗帧）、120ms 重采第 2 帧出现白菱形外框时成功防丢拍部署。"""
+    from PIL import ImageDraw
+
+    class _SpyTouch:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, tuple[int, ...]]] = []
+
+        @property
+        def name(self) -> str:
+            return "spy"
+
+        def is_available(self) -> bool:
+            return True
+
+        def touch_down(self, contact: int, x: int, y: int) -> None:
+            self.events.append(("down", (contact, x, y)))
+
+        def touch_move(self, contact: int, x: int, y: int) -> None:
+            self.events.append(("move", (contact, x, y)))
+
+        def touch_up(self, contact: int) -> None:
+            self.events.append(("up", (contact,)))
+
+        def tap(self, x: int, y: int, *, hold_ms: int = 40) -> None:
+            del hold_ms
+            self.events.append(("tap", (x, y)))
+
+        def swipe(
+            self,
+            x1: int,
+            y1: int,
+            x2: int,
+            y2: int,
+            *,
+            duration_ms: int = 240,
+            steps: int = 12,
+            hold_end_ms: int = 30,
+        ) -> None:
+            del duration_ms, steps, hold_end_ms
+            self.events.append(("swipe", (x1, y1, x2, y2)))
+
+        def key_press(self, android_keycode: int) -> None:
+            self.events.append(("key", (android_keycode,)))
+
+    cam = BattleCameraModel.default_720p(rows=8, cols=12)
+    tx_720, ty_720 = cam.tile_to_pixel(4, 6)
+    dcx = int(round(tx_720 * 1.5 + 90.0))
+    dcy = int(round(ty_720 * 1.5))
+
+    unrendered_1080 = np.full((1080, 1920, 3), 68, dtype=np.uint8)
+    pil_rendered = Image.fromarray(unrendered_1080.copy(), mode="RGB")
+    draw_r = ImageDraw.Draw(pil_rendered)
+    draw_r.ellipse(
+        [dcx - 52, dcy - 52, dcx + 52, dcy + 52], fill=(108, 114, 126)
+    )
+    pts = [(dcx, dcy - 110), (dcx + 140, dcy), (dcx, dcy + 110), (dcx - 140, dcy)]
+    draw_r.line([*pts, pts[0]], fill=(248, 248, 250), width=8)
+    rendered_1080 = np.asarray(pil_rendered, dtype=np.uint8)
+
+    sleeps_ms: list[int] = []
+    spy = _SpyTouch()
+    mapper = CoordinateMapper(1280, 720, 1920, 1080)
+    ctrl = ArknightsTouchController(
+        spy,
+        mapper=mapper,
+        sleep_fn=lambda s: sleeps_ms.append(int(round(s * 1000.0))),
+    )
+
+    seq = [unrendered_1080, rendered_1080]
+    calls = {"n": 0}
+
+    def _cap() -> np.ndarray:
+        idx = min(calls["n"], len(seq) - 1)
+        calls["n"] += 1
+        return seq[idx]
+
+    res = ctrl.deploy_operator_pure(
+        slot_index=0,
+        row=4,
+        col=6,
+        direction="RIGHT",
+        projector=cam,
+        capture_fn=_cap,
+        abort_if_diamond_missing=True,
+    )
+    assert calls["n"] == 2
+    assert res.get("aborted") is None
+    assert res["diamond_detected"] is True
+    assert res["diamond_source"] == "pause_white_diamond"
+    assert res["diamond_attempts"] == 2
+    # 默认时序核验：pause_settle=90ms, settle=180ms, retry=120ms, post_deploy=100ms
+    assert sleeps_ms == [90, 180, 120, 100]
+    assert [e[0] for e in spy.events] == ["tap", "swipe", "swipe", "tap"]

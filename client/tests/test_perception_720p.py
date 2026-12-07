@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import pytest
 from ark_core.perception import (
@@ -258,6 +260,7 @@ def test_perception_exports_and_backward_compatibility() -> None:
     for sym in (
         "BattleCameraModel",
         "HudRecognizer",
+        "PureVisualHudTracker",
         "PerceptionStateBuilder",
         "SkillReadyResult",
         "SkillReadyTracker",
@@ -277,3 +280,189 @@ def test_perception_exports_and_backward_compatibility() -> None:
     px, py = cam.tile_to_pixel(2, 4, is_highland=False)
     hit = cam.pixel_to_tile(px, py, is_highland=False)
     assert hit.in_bounds and hit.row == 2 and hit.col == 4
+
+
+def _make_live_style_battle_frame(
+    *,
+    kills: int = 6,
+    total_kills: int = 83,
+    life: int = 15,
+    cost: int = 14,
+    paused_triangle: bool = False,
+    coral_life_color: bool = True,
+    resolution: tuple[int, int] = (1920, 1080),
+) -> np.ndarray:
+    """构造带真机左侧骷髅/蓝盾/DP 图标干扰与暂停三角/双竖线的战斗测试帧。"""
+    cfg = HudRoiConfig()
+    canvas = np.full((720, 1280, 3), 42, dtype=np.uint8)
+
+    # 右上角暂停区：实心向右三角 ▶（已暂停） vs 双竖线 ||（进行中）
+    px, py, pw, ph = cfg.pause_roi
+    if paused_triangle:
+        img_p = Image.fromarray(canvas[py : py + ph, px : px + pw], mode="RGB")
+        draw_p = ImageDraw.Draw(img_p)
+        draw_p.polygon([(12, 5), (12, ph - 6), (pw - 10, ph // 2)], fill=(250, 250, 250))
+        canvas[py : py + ph, px : px + pw] = np.asarray(img_p, dtype=np.uint8)
+    else:
+        canvas[py + 5 : py + ph - 5, px + 13 : px + 24] = (250, 250, 250)
+        canvas[py + 5 : py + ph - 5, px + 33 : px + 44] = (250, 250, 250)
+
+    font = None
+    for name in ("arialbd.ttf", "arial.ttf", "segoeui.ttf"):
+        try:
+            font = ImageFont.truetype(name, 22)
+            break
+        except OSError:
+            continue
+    if font is None:
+        font = ImageFont.load_default(size=20)
+
+    font_cost = None
+    for name in ("arialbd.ttf", "arial.ttf", "segoeui.ttf"):
+        try:
+            font_cost = ImageFont.truetype(name, 30)
+            break
+        except OSError:
+            continue
+    if font_cost is None:
+        font_cost = ImageFont.load_default(size=26)
+
+    # 1. 顶栏骷髅图标 x=[499..522], y=[16..40] + 右侧 `<kills>/<total_kills>` x=[528..645]
+    canvas[16:40, 499:522] = (210, 210, 215)
+    canvas[14:43, 526:646] = (28, 30, 36)
+    pil_full = Image.fromarray(canvas, mode="RGB")
+    draw = ImageDraw.Draw(pil_full)
+    draw.text((536, 17), f"{kills}/{total_kills}", fill=(248, 250, 255), font=font)
+
+    # 2. 顶栏蓝盾图标 x=[686..724], y=[15..41]（故意跨入旧 life_roi x=715 左边界）
+    draw.rectangle([688, 16, 723, 40], fill=(45, 175, 235))
+    draw.rectangle([730, 15, 796, 44], fill=(28, 30, 36))
+    life_rgb = (253, 119, 119) if coral_life_color else (235, 248, 255)
+    draw.text((738, 17), str(life), fill=life_rgb, font=font)
+
+    # 3. 右下角 DP 图标 x=[1162..1196] + 顶白框线 y=[489..492] + 真实费用数字 (1199, 494, 78, 44)
+    draw.rectangle([1180, 488, 1276, 539], fill=(24, 28, 34))
+    draw.rectangle([1165, 489, 1218, 492], fill=(240, 242, 245))
+    draw.ellipse([1166, 498, 1195, 532], outline=(242, 242, 245), width=3)
+    draw.text((1206, 498), str(cost), fill=(250, 252, 255), font=font_cost)
+
+    if resolution != (1280, 720):
+        pil_full = pil_full.resize(resolution, Image.Resampling.BILINEAR)
+    return np.asarray(pil_full, dtype=np.uint8)
+
+
+@pytest.mark.parametrize(
+    ("kills_v", "tk_v"),
+    [(0, 30), (6, 83), (11, 44), (17, 27), (105, 120)],
+)
+def test_hud_slash_pair_kills_and_live_icon_immunity_and_pause_triangle(
+    kills_v: int, tk_v: int
+) -> None:
+    rec = HudRecognizer()
+    frame_1080 = _make_live_style_battle_frame(
+        kills=kills_v,
+        total_kills=tk_v,
+        life=15,
+        cost=14,
+        paused_triangle=False,
+        coral_life_color=True,
+        resolution=(1920, 1080),
+    )
+    obs = rec.recognize(frame_1080)
+    assert obs.in_battle is True
+    assert obs.paused is False
+    assert obs.kills == kills_v
+    assert obs.total_kills == tk_v
+    assert obs.kills_confidence >= 0.55
+    assert obs.cost == 14
+    assert obs.life == 15
+    assert obs.latency_ms < 40.0
+
+    # 暂停态实心向右三角 ▶ 必须检出 in_battle=True 且 paused=True
+    paused_frame = _make_live_style_battle_frame(
+        kills=kills_v,
+        total_kills=tk_v,
+        life=3,
+        cost=9,
+        paused_triangle=True,
+        coral_life_color=False,
+        resolution=(1920, 1080),
+    )
+    obs_paused = rec.recognize(paused_frame)
+    assert obs_paused.in_battle is True
+    assert obs_paused.paused is True
+    assert obs_paused.cost == 9
+    assert obs_paused.life == 3
+
+    # 非法 kills > total_kills（如 45/30）必须被校验拦截返回 None
+    bad_patch = np.full((32, 120, 3), 24, dtype=np.uint8)
+    pil_bad = Image.fromarray(bad_patch, mode="RGB")
+    font_b = ImageFont.load_default(size=20)
+    ImageDraw.Draw(pil_bad).text((10, 5), "45/30", fill=(250, 250, 250), font=font_b)
+    bad_k, bad_tk, _ = rec.recognize_slash_pair(np.asarray(pil_bad, dtype=np.uint8))
+    assert bad_k is None and bad_tk is None
+
+
+def test_pure_visual_hud_tracker_monotonic_kills_and_dp_spike_filter() -> None:
+    from ark_core.perception import PureVisualHudTracker
+
+    rec = HudRecognizer()
+    trk = PureVisualHudTracker()
+
+    # 第 1~2 帧：众数锁定 total_kills=40，正常起步 kills=2, cost=12, life=3
+    f1 = rec.recognize(
+        _make_live_style_battle_frame(kills=2, total_kills=40, life=3, cost=12)
+    )
+    o1 = trk.update(f1, now_s=1.0)
+    assert (o1.kills, o1.total_kills, o1.cost, o1.life) == (2, 40, 12, 3)
+
+    f2 = rec.recognize(
+        _make_live_style_battle_frame(kills=3, total_kills=40, life=3, cost=14)
+    )
+    o2 = trk.update(f2, now_s=1.5)
+    assert (o2.kills, o2.total_kills, o2.cost) == (3, 40, 14)
+
+    # 单帧倒退误读 kills=1 与越界 kills=45 必须被拒绝，保持 kills=3
+    o_back = trk.update(
+        dataclasses_replace_hud(o2, kills=1, total_kills=40, kills_confidence=0.9),
+        now_s=1.7,
+    )
+    assert o_back.kills == 3
+    o_over = trk.update(
+        dataclasses_replace_hud(o2, kills=45, total_kills=40, kills_confidence=0.9),
+        now_s=1.9,
+    )
+    assert o_over.kills == 3
+
+    # 单帧大幅跳变 kills=18（+15 >= 8）：首帧挂起保持 3，连续第 2 帧确认后更新为 18
+    o_jmp1 = trk.update(
+        dataclasses_replace_hud(o2, kills=18, total_kills=40, kills_confidence=0.85),
+        now_s=2.1,
+    )
+    assert o_jmp1.kills == 3
+    o_jmp2 = trk.update(
+        dataclasses_replace_hud(o2, kills=19, total_kills=40, kills_confidence=0.85),
+        now_s=2.3,
+    )
+    assert o_jmp2.kills == 19
+
+    # dt=0.2s (<1.5s) 内无撤退却低置信度突增 +45 DP (14 -> 59)：首帧过滤毛刺保持 14
+    o_spike = trk.update(
+        dataclasses_replace_hud(o_jmp2, cost=59, cost_confidence=0.62),
+        now_s=2.5,
+    )
+    assert o_spike.cost == 14
+
+    # 通知撤退后（notify_retreat），合理返费大跳变立即放行
+    trk.notify_retreat(now_s=2.6)
+    o_ret = trk.update(
+        dataclasses_replace_hud(o_jmp2, cost=46, cost_confidence=0.65),
+        now_s=2.7,
+    )
+    assert o_ret.cost == 46
+
+
+def dataclasses_replace_hud(obs: Any, **changes: Any) -> Any:
+    from dataclasses import replace
+
+    return replace(obs, **changes)

@@ -87,7 +87,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol
 
 from bridge.battle_lifecycle import BattleLifecycleObserver, LifecycleObservation
 from bridge.battle_state import (
@@ -100,11 +100,13 @@ from bridge.battle_state import (
 from bridge.blocker_watchdog import (
     BLOCKER_SETTLE_LOST,
     BlockerSentry,
+    detect_blocker,
+    is_mission_accomplished_banner,
     resolve_settlement_metadata,
 )
 from bridge.episode_writer import EpisodeWriter
 from bridge.live_trace import LiveTrace
-from bridge.maa_driver import MaaDriver, load_instance_config
+from bridge.maa_driver import MaaDriver, MaaEvent, load_instance_config
 from bridge.nav_maa import (
     PRTS_TASKS,
     NavigationError,
@@ -113,15 +115,12 @@ from bridge.nav_maa import (
     wait_settle,
 )
 from bridge.replay_controller import assert_patched_runtime, ensure_home
-from bridge.state_logger import StateLogger, is_dropped_shot
+from bridge.state_logger import StateLogger, is_black_frame, is_dropped_shot
 from bridge.visual_tactical_perception import (
     VisualTacticalPerceptionTracker,
     normalize_coarse_visual_grid,
     quantize_ally_hp_ratio,
 )
-
-if TYPE_CHECKING:
-    from bridge.maa_driver import MaaEvent
 
 HEARTBEAT_ACTION: dict[str, Any] = {"type": "Output"}
 """心跳动作：上游真 no-op，触发一次 BattleState 回调即取到新鲜快照。"""
@@ -165,6 +164,8 @@ class LoopRunConfig:
     """DP 核验容差：new_costs >= min(99, prev_costs + regen) - margin 判未扣费。"""
     action_timeout_s: float = DEFAULT_ACTION_TIMEOUT_S
     """SingleStep 动作链默认回收上限（秒，非正数时将由运行时收敛至默认有限值）。"""
+    use_maa_heartbeat: bool = True
+    """是否使用 MAA Output 心跳；pure_touch 且为 False 时启用零 MAA 纯视觉节拍流。"""
 
 
 @dataclass
@@ -225,6 +226,7 @@ def load_loop_config(path: str | Path) -> LoopConfig:
         verify_deploy_dp=bool(r.get("verify_deploy_dp", True)),
         deploy_dp_margin=float(r.get("deploy_dp_margin", 1.5)),
         action_timeout_s=float(r.get("action_timeout_s", DEFAULT_ACTION_TIMEOUT_S)),
+        use_maa_heartbeat=bool(r.get("use_maa_heartbeat", True)),
     )
     stages = []
     for s in raw.get("stages") or []:
@@ -2315,6 +2317,293 @@ def maa_tick_stream(
         )
 
 
+def _ensure_pil_rgb_frame(frame: Any) -> Any:
+    """将 numpy RGB 数组或 PIL 图像安全规整为 PIL RGB Image（按需惰性转换）。"""
+    if hasattr(frame, "save") and hasattr(frame, "convert"):
+        return frame
+    import numpy as np  # noqa: PLC0415
+    from PIL import Image  # noqa: PLC0415
+
+    arr = np.asarray(frame)
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        raise ValueError(f"期望 3 通道图像，收到 shape={arr.shape}")
+    if arr.shape[2] > 3:
+        arr = arr[..., :3]
+    if arr.dtype != np.uint8:
+        arr = np.clip(arr, 0, 255).astype(np.uint8)
+    return Image.fromarray(arr, mode="RGB")
+
+
+def pure_visual_tick_stream(
+    *,
+    screencap_fn: Callable[[], Any],
+    t0_wall_ms: int | None = None,
+    job_tag: str = "",
+    stage_code: str = "",
+    heartbeat_s: float = 0.15,
+    hud_recognizer: Any | None = None,
+    hud_tracker: Any | None = None,
+    expected_total_kills: int | None = None,
+    initial_life: int | None = None,
+    observer: Any | None = None,
+    lifecycle_check_interval_ticks: int = 16,
+    sentry: Any | None = None,
+    loss_event_mark: int = 0,
+    on_event: Callable[[MaaEvent], None] | None = None,
+    on_state: Callable[[dict[str, Any]], None] | None = None,
+    on_lifecycle: Callable[[LifecycleObservation], None] | None = None,
+    on_frame: Callable[[int, Any, dict[str, Any]], None] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    wall_ms_fn: Callable[[], int] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Iterator[TickSample]:
+    """阶段 4 零 MAA 心跳纯视觉作战节拍流（战斗全程 0 次 SingleStep / MaaCore 调用）。
+
+    - 每拍按 ``heartbeat_s`` 触发一次 ``screencap_fn()``；若上一拍推理+触控耗时已超过
+      ``heartbeat_s``，则 **0ms 零等待**立即采集下一拍；
+    - 通过 ``HudRecognizer`` + ``PureVisualHudTracker`` 提取滤波后的
+      ``costs``、``kills``、``total_kills``、``life``、``in_battle``、
+      ``paused``、``speed_2x``、``leak_detected``，构造与
+      ``battle_decision_loop`` 100% 兼容的标准 ``state`` 字典；
+    - 终局检测按需触发：当 ``hud_obs.in_battle`` 为 ``True`` 且费用可见时跳过
+      昂贵的全套 FFT 结算星模板匹配；一旦脱离战斗态、连续 ``costs is None``
+      或到达抽检拍，立即全速调用 ``observer.observe`` 精确产出
+      ``terminal_result`` / ``stars`` / ``three_star_confirmed``；
+    - 支持 ``on_frame(tick_idx, frame, state)`` 将内存现成帧交由采样落盘队列，
+      避免后台竞争截屏。
+    """
+    if hud_recognizer is None or hud_tracker is None:
+        from ark_core.perception.hud import (  # noqa: PLC0415
+            HudRecognizer,
+            PureVisualHudTracker,
+        )
+
+        if hud_recognizer is None:
+            hud_recognizer = HudRecognizer()
+        if hud_tracker is None:
+            hud_tracker = PureVisualHudTracker(
+                expected_total_kills=expected_total_kills,
+                initial_life=initial_life,
+            )
+
+    reset_rec = getattr(hud_recognizer, "reset", None)
+    if callable(reset_rec):
+        reset_rec()
+
+    now_wall_fn = (
+        wall_ms_fn if wall_ms_fn is not None else (lambda: int(time.time() * 1000))
+    )
+    base_wall_ms = int(now_wall_fn()) if t0_wall_ms is None else int(t0_wall_ms)
+    eff_hb_s = max(0.0, float(heartbeat_s))
+    eff_lc_interval = max(0, int(lifecycle_check_interval_ticks))
+
+    next_beat_at = 0.0
+    tick_idx = 0
+    was_active = False
+    home_frames = 0
+    missing_cost_streak = 0
+    leak_detected_any = False
+
+    while True:
+        now_c = float(clock())
+        if next_beat_at > 0.0 and now_c < next_beat_at:
+            sleep_fn(next_beat_at - now_c)
+
+        beat_started_at = float(clock())
+        next_beat_at = beat_started_at + eff_hb_s
+        tick_idx += 1
+
+        try:
+            frame = screencap_fn()
+        except Exception as error:  # noqa: BLE001
+            if on_event is not None:
+                on_event(
+                    MaaEvent(
+                        int(now_wall_fn()),
+                        0,
+                        "PureVisualCaptureUnavailable",
+                        {"error": f"{type(error).__name__}: {error}"},
+                    )
+                )
+            yield TickSample(
+                state=None,
+                heartbeat_ok=False,
+                leak_status="leaked" if leak_detected_any else "unknown",
+                leak_detected=leak_detected_any,
+            )
+            continue
+
+        if frame is None:
+            yield TickSample(
+                state=None,
+                heartbeat_ok=False,
+                leak_status="leaked" if leak_detected_any else "unknown",
+                leak_detected=leak_detected_any,
+            )
+            continue
+
+        t_ms = max(0, int(now_wall_fn()) - base_wall_ms)
+        raw_hud = hud_recognizer.recognize(frame)
+        hud_obs = hud_tracker.update(raw_hud, now_s=beat_started_at)
+
+        if raw_hud.cost is None:
+            missing_cost_streak += 1
+        else:
+            missing_cost_streak = 0
+
+        if hud_obs.leak_detected:
+            leak_detected_any = True
+            if observer is not None and hasattr(observer, "leak_detected"):
+                observer.leak_detected = True
+
+        raw_details: dict[str, Any] = {
+            "in_battle": bool(hud_obs.in_battle),
+            "costs": hud_obs.cost,
+            "kills": hud_obs.kills,
+            "total_kills": hud_obs.total_kills,
+            "life": hud_obs.life,
+        }
+        rec_state = battle_state_to_record(
+            raw_details,
+            t_ms,
+            job_id=job_tag or None,
+            stage_code=stage_code or None,
+        )
+        rec_state["in_battle"] = bool(hud_obs.in_battle)
+        rec_state["costs"] = hud_obs.cost
+        rec_state["kills"] = hud_obs.kills
+        rec_state["total_kills"] = hud_obs.total_kills
+        if hud_obs.life is not None:
+            rec_state["life"] = int(hud_obs.life)
+        rec_state["paused"] = bool(hud_obs.paused)
+        rec_state["hud_speed_2x"] = hud_obs.speed_2x
+        rec_state["leak_detected"] = bool(leak_detected_any)
+        rec_state["raw_state"] = raw_details
+
+        if on_state is not None and hud_obs.in_battle:
+            on_state(rec_state)
+        if on_frame is not None:
+            on_frame(tick_idx, frame, rec_state)
+
+        active: bool | None = bool(hud_obs.in_battle)
+        result: str | None = None
+        stars: int | None = None
+        leak_status = "leaked" if leak_detected_any else "unknown"
+        three_star_confirmed = False
+
+        if hud_obs.in_battle:
+            was_active = True
+            home_frames = 0
+
+        should_run_observer = observer is not None and (
+            not hud_obs.in_battle
+            or bool(hud_obs.settlement_detected)
+            or missing_cost_streak >= 2
+            or (eff_lc_interval > 0 and (tick_idx % eff_lc_interval == 0))
+        )
+
+        if should_run_observer:
+            assert observer is not None
+            try:
+                pil_frame = _ensure_pil_rgb_frame(frame)
+                observation = observer.observe(pil_frame)
+            except Exception as error:  # noqa: BLE001
+                if on_event is not None:
+                    on_event(
+                        MaaEvent(
+                            int(now_wall_fn()),
+                            0,
+                            "LifecycleCaptureUnavailable",
+                            {"error": f"{type(error).__name__}: {error}"},
+                        )
+                    )
+                yield TickSample(
+                    state=rec_state if hud_obs.in_battle else None,
+                    heartbeat_ok=True,
+                    battle_active=active,
+                    leak_status=leak_status,
+                    leak_detected=leak_detected_any,
+                    frame=frame,
+                    hud_life=hud_obs.life,
+                    hud_cost=hud_obs.cost,
+                )
+                continue
+
+            active = observation.active
+            result = observation.result
+            stars = observation.stars
+            leak_detected_any = leak_detected_any or bool(observation.leak_detected)
+            leak_status = (
+                "leaked"
+                if (leak_detected_any and observation.leak_status == "unknown")
+                else observation.leak_status
+            )
+            three_star_confirmed = observation.three_star_confirmed
+            was_active = was_active or observation.active
+            home_frames = home_frames + 1 if observation.home and was_active else 0
+            if result is None and home_frames >= 2:
+                result = "unknown"
+            if (
+                sentry is not None
+                and callable(getattr(sentry, "hits_since", None))
+                and sentry.hits_since(loss_event_mark, BLOCKER_SETTLE_LOST)
+            ):
+                result = "lost"
+                stars = 0
+                leak_status = "defeat"
+                three_star_confirmed = False
+            if result == "win" and leak_detected_any:
+                result = "lost"
+                stars = 2 if stars is None or stars == 3 else stars
+                leak_status = "leaked"
+                three_star_confirmed = False
+            if on_lifecycle is not None:
+                on_lifecycle(observation)
+        elif observer is None and not hud_obs.in_battle:
+            # 零 MAA 模板目录的纯轻量结算/战败视觉判终兜底
+            if hud_obs.settlement_detected:
+                stars = hud_obs.stars
+                if (
+                    hud_obs.three_star_confirmed
+                    and stars == 3
+                    and not leak_detected_any
+                ):
+                    result = "win"
+                    leak_status = "zero_leak"
+                    three_star_confirmed = True
+                elif stars in (1, 2) or (stars == 3 and leak_detected_any):
+                    result = "lost"
+                    stars = 2 if stars == 3 else stars
+                    leak_status = "leaked"
+                    three_star_confirmed = False
+            else:
+                with contextlib.suppress(Exception):
+                    pil_chk = _ensure_pil_rgb_frame(frame)
+                    if detect_blocker(
+                        pil_chk
+                    ) == BLOCKER_SETTLE_LOST and not is_mission_accomplished_banner(
+                        pil_chk
+                    ):
+                        result = "lost"
+                        stars = 0
+                        leak_status = "defeat"
+                        three_star_confirmed = False
+
+        yield TickSample(
+            state=rec_state,
+            heartbeat_ok=True,
+            battle_active=active,
+            terminal_result=result,
+            stars=stars,
+            leak_status=leak_status,
+            leak_detected=leak_detected_any,
+            three_star_confirmed=three_star_confirmed,
+            frame=frame,
+            hud_life=hud_obs.life,
+            hud_cost=hud_obs.cost,
+        )
+
+
 def observe_battle(
     samples: Iterable[TickSample],
     *,
@@ -3228,22 +3517,69 @@ class LoopRunner:
         if stage_costs:
             stage_meta["cost_by_name"] = stage_costs
 
-        samples = maa_tick_stream(
-            channel=channel,
-            driver=self._driver,
-            sentry=sentry,
-            t0_wall_ms=t0_wall,
-            job_tag=f"model-{stage.ref_job_id}",
-            stage_code=stage.stage_code,
-            heartbeat_s=cfg.heartbeat_s,
-            on_event=on_event,
-            on_state=on_state,
-            observer=lifecycle_observer,
-            on_lifecycle=on_lifecycle,
-            loss_event_mark=battle_mark,
-            capture_frames=True,
-            hud_recognizer=hud_recognizer,
+        use_pure_visual_hb = bool(
+            cfg.channel_mode == "pure_touch" and not cfg.use_maa_heartbeat
         )
+        if use_pure_visual_hb:
+            # 暂停战斗期后台 StateLogger 竞争截屏，改由 on_frame 抽样复用内存帧落盘
+            logger.set_active(False)
+            sampled_shot_seq = 0
+            last_sampled_shot_s = 0.0
+            shots_dir = run_dir / "shots"
+            shots_dir.mkdir(parents=True, exist_ok=True)
+
+            def _on_pure_visual_frame(
+                _tick_idx: int, frame_obj: Any, _st: dict[str, Any]
+            ) -> None:
+                nonlocal sampled_shot_seq, last_sampled_shot_s
+                now_mono = time.monotonic()
+                if (now_mono - last_sampled_shot_s) < 1.5:
+                    return
+                last_sampled_shot_s = now_mono
+                with contextlib.suppress(Exception):
+                    pil_f = _ensure_pil_rgb_frame(frame_obj)
+                    if is_black_frame(pil_f):
+                        return
+                    sampled_shot_seq += 1
+                    rel_f = f"shots/pv_tick_{sampled_shot_seq:05d}.png"
+                    pil_f.save(run_dir / rel_f)
+                    on_shot("tick", rel_f)
+
+            cap_source = (
+                getattr(channel, "_screencap_fn", None) or self._driver.screencap
+            )
+            samples = pure_visual_tick_stream(
+                screencap_fn=cap_source,
+                t0_wall_ms=t0_wall,
+                job_tag=f"model-{stage.ref_job_id}",
+                stage_code=stage.stage_code,
+                heartbeat_s=cfg.heartbeat_s,
+                hud_recognizer=hud_recognizer,
+                observer=lifecycle_observer,
+                sentry=sentry,
+                loss_event_mark=battle_mark,
+                on_event=on_event,
+                on_state=on_state,
+                on_lifecycle=on_lifecycle,
+                on_frame=_on_pure_visual_frame,
+            )
+        else:
+            samples = maa_tick_stream(
+                channel=channel,
+                driver=self._driver,
+                sentry=sentry,
+                t0_wall_ms=t0_wall,
+                job_tag=f"model-{stage.ref_job_id}",
+                stage_code=stage.stage_code,
+                heartbeat_s=cfg.heartbeat_s,
+                on_event=on_event,
+                on_state=on_state,
+                observer=lifecycle_observer,
+                on_lifecycle=on_lifecycle,
+                loss_event_mark=battle_mark,
+                capture_frames=True,
+                hud_recognizer=hud_recognizer,
+            )
         recorded = RecordingPolicy(
             policy, lambda act, tick: rec("LoopAction", action=act, tick=tick)
         )
@@ -3253,7 +3589,7 @@ class LoopRunner:
             tick_samples=samples,
             cfg=cfg,
             squad_names=[str(o["name"]) for o in stage.opers],
-            on_tick=sentry.poll,
+            on_tick=None if use_pure_visual_hb else sentry.poll,
             stage_meta=stage_meta or None,
             skill_ready_detector=skill_ready_detector,
         )
@@ -3267,8 +3603,9 @@ class LoopRunner:
         )
         sentry.set_battle_active(False)
         # 战斗大概率已自然结束；若仍在打（timeout/token 等），停链再推进结算
-        self._driver.stop()
-        wait_idle(self._driver, timeout_s=_IDLE_RESTART_WAIT_S)
+        if not use_pure_visual_hb or self._driver.running():
+            self._driver.stop()
+            wait_idle(self._driver, timeout_s=_IDLE_RESTART_WAIT_S)
 
         # 结算抓帧与推进：保留生命周期观测到的真实结算帧 + 补拍 settle 帧
         logger.set_active(False)

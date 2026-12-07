@@ -281,13 +281,16 @@ class ArknightsTouchController:
         use_pause: bool = True,
         already_paused: bool = False,
         resume_after_deploy: bool = True,
-        pause_settle_ms: int = 120,
+        pause_settle_ms: int = 90,
         drag_duration_ms: int = 320,
-        settle_delay_ms: int = 240,
+        settle_delay_ms: int = 180,
         dir_duration_ms: int = 180,
+        post_deploy_delay_ms: int = 100,
         direction_distance_px: float = 260.0,
         panel_avoid_min_x_720p: float = 475.0,
         abort_if_diamond_missing: bool = False,
+        diamond_retry_attempts: int = 1,
+        diamond_retry_delay_ms: int = 120,
     ) -> dict[str, Any]:
         """纯 Python 路径 A 部署原语（无 MAA 依赖）。
 
@@ -362,26 +365,41 @@ class ArknightsTouchController:
 
             diamond_detected = False
             diamond_source = "fallback_prior"
+            diamond_attempts = 0
             dir_start_720 = (
                 max(float(tile_x_720), float(panel_avoid_min_x_720p)),
                 float(tile_y_720),
             )
             if capture_fn is not None:
-                frame = capture_fn()
-                det = None
-                if frame is not None:
-                    try:
-                        det = detect_deploy_diamond_center(
-                            frame,
-                            expected_xy=(tile_x_720, tile_y_720),
-                            coord_space="720p",
-                        )
-                    except (ValueError, TypeError) as exc:
-                        _LOG.warning(
-                            "deploy_operator_pure: 朝向菱形视觉检测输入无效，降级处理 (%s)",
-                            exc,
-                        )
-                        det = None
+                def _capture_and_detect() -> tuple[Any, Any]:
+                    assert capture_fn is not None
+                    frm = capture_fn()
+                    detected = None
+                    if frm is not None:
+                        try:
+                            detected = detect_deploy_diamond_center(
+                                frm,
+                                expected_xy=(tile_x_720, tile_y_720),
+                                coord_space="720p",
+                            )
+                        except (ValueError, TypeError) as exc:
+                            _LOG.warning(
+                                "deploy_operator_pure: 朝向菱形视觉检测输入无效，降级处理 (%s)",
+                                exc,
+                            )
+                            detected = None
+                    return frm, detected
+
+                diamond_attempts = 1
+                frame, det = _capture_and_detect()
+                retries_left = max(0, int(diamond_retry_attempts))
+                while det is None and retries_left > 0:
+                    retries_left -= 1
+                    if diamond_retry_delay_ms > 0:
+                        self._sleep(diamond_retry_delay_ms / 1000.0)
+                    diamond_attempts += 1
+                    frame, det = _capture_and_detect()
+
                 if det is not None and frame is not None:
                     if hasattr(frame, "shape"):
                         fh, fw = int(frame.shape[0]), int(frame.shape[1])  # type: ignore[union-attr]
@@ -402,6 +420,7 @@ class ArknightsTouchController:
                         "tile_device": p_tile,
                         "diamond_detected": False,
                         "diamond_source": "missing_aborted",
+                        "diamond_attempts": diamond_attempts,
                         "dir_start_device": p_tile,
                         "dir_end_device": p_tile,
                         "paused_toggled": paused_toggled,
@@ -422,7 +441,8 @@ class ArknightsTouchController:
                 steps=10,
                 hold_end_ms=40,
             )
-            self._sleep(0.18)
+            if post_deploy_delay_ms > 0:
+                self._sleep(post_deploy_delay_ms / 1000.0)
             return {
                 "direction": norm_dir,
                 "card_device": p_card,
@@ -430,6 +450,7 @@ class ArknightsTouchController:
                 "tile_device": p_tile,
                 "diamond_detected": diamond_detected,
                 "diamond_source": diamond_source,
+                "diamond_attempts": diamond_attempts,
                 "dir_start_device": p_dir_start,
                 "dir_end_device": p_dir_end,
                 "paused_toggled": paused_toggled,

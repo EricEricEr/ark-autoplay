@@ -524,3 +524,80 @@ def test_screenshot_file_smoke_and_zero_maa_runtime_dependency(tmp_path: Path) -
         or "maacore" in mod_name.lower()
     ]
     assert forbidden == [], f"检测到违规 MAA 运行时依赖: {forbidden}"
+
+
+def test_1080p_fast_stride_under_50ms_and_uint8_underflow_immunity() -> None:
+    """验证 1080p 零拷贝 ::2 极速路径 <50ms、显式框缩放对齐及 uint8 减法零下溢。"""
+    import statistics
+    import time
+
+    from bridge.visual_tactical_perception import (
+        build_battle_ui_valid_mask,
+        detect_enemy_hp_bar_in_roi,
+    )
+
+    proj = _make_stage_projector()
+    clean_1080 = _make_clean_battle_canvas(1920, 1080)
+    rects_1080 = build_tile_screen_rects((1920, 1080), projector=proj)
+
+    combat_1080 = clean_1080.copy()
+    _draw_enemy_hp_bar(combat_1080, rects_1080[3, 4], fill_ratio=0.75)
+    _draw_ally_hp_and_sp_bars(combat_1080, rects_1080[4, 2], hp_fill_ratio=0.48)
+    # 满血行进敌人色块 (3, 7)
+    ex, ey, ew, eh = (int(v) for v in rects_1080[3, 7])
+    combat_1080[
+        ey + eh // 4 : ey + (3 * eh) // 4,
+        ex + ew // 4 : ex + (3 * ew) // 4,
+    ] = (
+        188,
+        182,
+        175,
+    )
+
+    tracker_fast = VisualTacticalPerceptionTracker(projector=proj, max_work_width=1280)
+    tracker_full = VisualTacticalPerceptionTracker(projector=proj, max_work_width=2560)
+    deployed = [{"name": "塞雷娅", "row": 4, "col": 2}]
+    hand_rects = [[1710, 910, 140, 155]]
+
+    tracker_fast.observe(clean_1080, deployed=deployed, hand_rects=hand_rects)
+    tracker_full.observe(clean_1080, deployed=deployed, hand_rects=hand_rects)
+
+    lats_ms: list[float] = []
+    obs_fast: dict[str, Any] = {}
+    for _ in range(15):
+        t0 = time.perf_counter()
+        obs_fast = tracker_fast.observe(
+            combat_1080, deployed=deployed, hand_rects=hand_rects
+        )
+        lats_ms.append((time.perf_counter() - t0) * 1000.0)
+    obs_full = tracker_full.observe(
+        combat_1080, deployed=deployed, hand_rects=hand_rects
+    )
+
+    assert statistics.median(lats_ms) < 50.0
+    cvg_f = obs_fast["coarse_visual_grid"]
+    cvg_u = obs_full["coarse_visual_grid"]
+    assert cvg_f["cells"][3][4][1] == 1 and cvg_u["cells"][3][4][1] == 1
+    assert cvg_f["cells"][3][7][0] >= 0.33 and cvg_u["cells"][3][7][0] >= 0.33
+    assert obs_fast["ally_status_by_name"]["塞雷娅"]["hp_ratio_coarse"] == 0.50
+
+    # 显式传入 1080p frame 空间 tile_rects 时，::2 工作分辨率同样精确缩放对齐
+    tr_explicit = VisualTacticalPerceptionTracker(
+        tile_rects=rects_1080, coord_space="frame", max_work_width=1280
+    )
+    tr_explicit.observe(clean_1080)
+    obs_exp = tr_explicit.observe(combat_1080)
+    assert obs_exp["coarse_visual_grid"]["cells"][3][4][1] == 1
+
+    # uint8 无符号下溢边界压测：构造 R < G / R < B / B < R / G < R 的极端对比像素块
+    tricky = np.full((240, 320, 3), 40, dtype=np.uint8)
+    # B=10 < R=120 但 G=200 >= 170（翠绿治疗条）：不应因 uint8(B - R) 下溢破坏其它分支
+    # 反之 R=120, G=10, B=10（R<=145 非友军条，且 R<175 非敌军条）：两项均严格为 False
+    tricky[80:86, 90:150] = (120, 10, 10)
+    tricky[100:106, 90:150] = (40, 160, 150)  # max_gb=160 < 170
+    vm = build_battle_ui_valid_mask((240, 320))
+    assert detect_enemy_hp_bar_in_roi(tricky, vm, (70, 70, 100, 70)).detected is False
+    assert (
+        detect_ally_hp_bar(tricky, (70, 70, 100, 70), valid_mask=vm).bar_visible
+        is False
+    )

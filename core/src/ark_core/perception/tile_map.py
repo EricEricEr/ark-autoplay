@@ -897,7 +897,7 @@ class DeployDiamondResult:
 
     center_xy: tuple[float, float]
     bbox: tuple[int, int, int, int]
-    mode: Literal["direction_wheel", "orange_cluster"]
+    mode: Literal["direction_wheel", "orange_cluster", "pause_white_diamond"]
     confidence: float
     pixel_count: int
 
@@ -1203,6 +1203,51 @@ def _detect_orange_cluster_roi(
     )
 
 
+def _detect_pause_white_diamond_roi(
+    rgb: np.ndarray,
+    *,
+    sx: float,
+    sy: float,
+    exp_frame_xy: tuple[float, float],
+    exclude_left_panel_ratio: float = 0.33,
+    exclude_bottom_cards_ratio: float = 0.85,
+) -> DeployDiamondResult | None:
+    """Stage C：暂停半透明遮罩下检测纯白 45° 大菱形外框中心（需提供 expected_xy）。"""
+    h_img, w_img = rgb.shape[:2]
+    if h_img < 360 or w_img < 640:
+        return None
+    ex, ey = float(exp_frame_xy[0]), float(exp_frame_xy[1])
+    left_bound = int(round(min(float(exclude_left_panel_ratio), 0.33) * w_img))
+    bot_bound = int(round(max(float(exclude_bottom_cards_ratio), 0.85) * h_img))
+    x1 = max(left_bound, int(round(ex - 290.0 * sx)))
+    x2 = min(int(round(0.99 * w_img)), int(round(ex + 290.0 * sx)))
+    y1 = max(int(round(0.11 * h_img)), int(round(ey - 255.0 * sy)))
+    y2 = min(bot_bound, int(round(ey + 255.0 * sy)))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    sub = rgb[y1:y2, x1:x2]
+    white = (sub[..., 0] > 235) & (sub[..., 1] > 235) & (sub[..., 2] > 235)
+    if float(white.mean()) > 0.65:
+        return None
+    wy, wx = np.nonzero(white)
+    min_px = max(400, int(round(800.0 * sx * sy)))
+    if len(wx) < min_px:
+        return None
+    bx1, bx2 = int(wx.min() + x1), int(wx.max() + x1)
+    by1, by2 = int(wy.min() + y1), int(wy.max() + y1)
+    if (bx2 - bx1) < int(round(160.0 * sx)) or (by2 - by1) < int(round(135.0 * sy)):
+        return None
+    cx = 0.5 * (float(wx.mean() + x1) + 0.5 * float(bx1 + bx2))
+    cy = 0.5 * (float(wy.mean() + y1) + 0.5 * float(by1 + by2))
+    return DeployDiamondResult(
+        center_xy=(cx, cy),
+        bbox=(bx1, by1, bx2, by2),
+        mode="pause_white_diamond",
+        confidence=0.95,
+        pixel_count=int(len(wx)),
+    )
+
+
 def detect_deploy_diamond_center(
     frame: Image.Image | np.ndarray,
     *,
@@ -1213,11 +1258,13 @@ def detect_deploy_diamond_center(
 ) -> DeployDiamondResult | None:
     """在部署面板弹出后的截图上视觉定位朝向菱形/轮盘真中心（纯 numpy，720p/1080p 自适应）。
 
-    两级定位：
+    三级定位：
     1. Stage A（``"direction_wheel"``）：优先检出四向白箭头对称簇 + 暗圆盘中心
        （不受远距攻击范围偏向）；
     2. Stage B（``"orange_cluster"``）：若未检出完整白箭头轮盘，屏蔽左侧详情面板与
-       底部手牌区后定位橙黑高亮主簇中心。
+       底部手牌区后定位橙黑高亮主簇中心；
+    3. Stage C（``"pause_white_diamond"``）：常规高亮菱形未检出且提供了 ``expected_xy`` 时，
+       检测暂停态纯白 45° 大菱形外框中心兜底。
     """
     rgb = _to_rgb_array(frame)
     h_img, w_img = rgb.shape[:2]
@@ -1287,5 +1334,18 @@ def detect_deploy_diamond_center(
         )
         if cluster is not None:
             return cluster
+
+    # Stage C: 暂停态纯白 45° 大菱形外框兜底（仅当提供 expected_xy 时启用）
+    if exp_frame_xy is not None:
+        pause_diamond = _detect_pause_white_diamond_roi(
+            rgb,
+            sx=sx,
+            sy=sy,
+            exp_frame_xy=exp_frame_xy,
+            exclude_left_panel_ratio=exclude_left_panel_ratio,
+            exclude_bottom_cards_ratio=exclude_bottom_cards_ratio,
+        )
+        if pause_diamond is not None:
+            return pause_diamond
 
     return None

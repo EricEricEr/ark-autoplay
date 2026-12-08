@@ -462,6 +462,32 @@ def test_pure_visual_hud_tracker_monotonic_kills_and_dp_spike_filter() -> None:
     assert o_ret.cost == 46
 
 
+def test_hud_warm_terrain_false_settlement_suppressed_in_battle() -> None:
+    """回归单测：局内左侧暖黄沙地落入结算星区时，双重 HUD 铁证保持 in_battle=True。"""
+    cfg = HudRoiConfig()
+    frame_1080 = _make_live_style_battle_frame(
+        kills=15,
+        total_kills=52,
+        life=3,
+        cost=27,
+        paused_triangle=False,
+        resolution=(1920, 1080),
+    ).copy()
+    sx, sy, sw, sh = cfg.settlement_stars_roi
+    frame_1080[
+        int(sy * 1.5) : int((sy + sh) * 1.5),
+        int(sx * 1.5) : int((sx + sw) * 1.5),
+    ] = (220, 168, 78)
+
+    obs = HudRecognizer().recognize(frame_1080)
+    assert obs.in_battle is True
+    assert obs.settlement_detected is False
+    assert obs.stars is None
+    assert obs.cost == 27
+    assert obs.kills == 15
+    assert obs.total_kills == 52
+
+
 def dataclasses_replace_hud(obs: Any, **changes: Any) -> Any:
     from dataclasses import replace
 

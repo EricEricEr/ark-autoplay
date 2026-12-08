@@ -89,6 +89,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from bridge.adaptive_decision import (
+    DEFAULT_MAX_SKIP_TICKS,
+    AdaptiveDecisionGate,
+    EpisodicMilestoneTracker,
+)
 from bridge.battle_lifecycle import BattleLifecycleObserver, LifecycleObservation
 from bridge.battle_state import (
     FREE_SLOT_BEHAVIORS,
@@ -166,6 +171,12 @@ class LoopRunConfig:
     """SingleStep 动作链默认回收上限（秒，非正数时将由运行时收敛至默认有限值）。"""
     use_maa_heartbeat: bool = True
     """是否使用 MAA Output 心跳；pure_touch 且为 False 时启用零 MAA 纯视觉节拍流。"""
+    enable_adaptive_gate: bool = False
+    """是否启用自适应稀疏决策门控（平稳攒费拍跳过重度推理，降低普通 CPU 负载）。"""
+    adaptive_gate_max_skip: int = DEFAULT_MAX_SKIP_TICKS
+    """自适应门控最长连续跳过拍数上限（到达后强制唤醒一次策略推理保底）。"""
+    enable_episodic_memory: bool = True
+    """是否向合成状态挂载双时间尺度战局里程碑记忆快照（非特权、纯视觉兼容）。"""
 
 
 @dataclass
@@ -227,6 +238,11 @@ def load_loop_config(path: str | Path) -> LoopConfig:
         deploy_dp_margin=float(r.get("deploy_dp_margin", 1.5)),
         action_timeout_s=float(r.get("action_timeout_s", DEFAULT_ACTION_TIMEOUT_S)),
         use_maa_heartbeat=bool(r.get("use_maa_heartbeat", True)),
+        enable_adaptive_gate=bool(r.get("enable_adaptive_gate", False)),
+        adaptive_gate_max_skip=int(
+            r.get("adaptive_gate_max_skip", DEFAULT_MAX_SKIP_TICKS)
+        ),
+        enable_episodic_memory=bool(r.get("enable_episodic_memory", True)),
     )
     stages = []
     for s in raw.get("stages") or []:
@@ -398,6 +414,8 @@ class LoopStats:
     three_star_confirmed: bool = False
     model_actions: list[dict[str, Any]] = field(default_factory=list)
     """模型实际生效下发的作业形态动作序列（episode.model_actions 原样落盘）。"""
+    adaptive_gate_skips: int = 0
+    """自适应稀疏决策门控在平稳过渡拍跳过的策略前向推理次数。"""
 
 
 def _vitals_sig(state: dict[str, Any]) -> tuple[Any, Any, Any]:
@@ -1555,6 +1573,16 @@ def battle_decision_loop(
         enriched["hand"] = upd_hand
         return enriched
 
+    adaptive_gate = (
+        AdaptiveDecisionGate(max_skip_ticks=int(cfg.adaptive_gate_max_skip))
+        if cfg.enable_adaptive_gate
+        else None
+    )
+    milestone_tracker = (
+        EpisodicMilestoneTracker() if cfg.enable_episodic_memory else None
+    )
+    prev_tick_sent_action = False
+
     for sample in tick_samples:
         if on_tick is not None:
             on_tick()
@@ -1732,6 +1760,20 @@ def battle_decision_loop(
         )
         synth_state = _apply_v9_hand_perception(sample.frame, synth_state)
         prev_in_2x = bool(synth_state.get("in_speedup", False))
+        if milestone_tracker is not None:
+            synth_state = dict(synth_state)
+            synth_state["dual_timescale_memory"] = milestone_tracker.observe_tick(
+                synth_state, tick=stats.ticks
+            )
+
+        if adaptive_gate is not None:
+            should_invoke, _gate_reason = adaptive_gate.should_invoke_policy(
+                synth_state, prev_action_sent=prev_tick_sent_action
+            )
+            if not should_invoke:
+                stats.adaptive_gate_skips += 1
+                prev_tick_sent_action = False
+                continue
 
         raw_action = policy.decide(
             synth_state,
@@ -1739,6 +1781,7 @@ def battle_decision_loop(
             t=stats.ticks,
         )
         if not raw_action:
+            prev_tick_sent_action = False
             continue
 
         # 消除开局 SpeedUp 抢拍空窗 + Skill/Retreat 在场坐标强制对齐
@@ -1812,6 +1855,8 @@ def battle_decision_loop(
             stats.actions_sent += 1
             stats.model_actions.append(act)
             history.append(act)
+            if milestone_tracker is not None:
+                milestone_tracker.record_action(act, synth_state, tick=stats.ticks)
             atype = str(act.get("type") or "")
             if atype == "SpeedUp":
                 prev_in_2x = not prev_in_2x
@@ -1875,6 +1920,7 @@ def battle_decision_loop(
                 if meta_max_dp is not None:
                     pend["max_dp"] = meta_max_dp
                 pending_deploy = pend
+        prev_tick_sent_action = True
     else:
         stats.terminal_cause = "stream_end"
     stats.idle_restarts = max(0, channel.opens - 1)

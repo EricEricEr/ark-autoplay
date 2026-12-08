@@ -349,3 +349,120 @@ def test_detect_deploy_diamond_center_wheel_and_orange_cluster() -> None:
     assert res_pause.mode == "pause_white_diamond"
     assert abs(res_pause.center_xy[0] - dcx) < 12.0
     assert abs(res_pause.center_xy[1] - dcy) < 12.0
+
+
+def test_detect_deploy_diamond_center_left_column_wheel_and_pause_diamond() -> None:
+    """回归单测：左列格点（x < 0.34*W，720p=(316.5,363.1)）轮盘与白菱形定位。"""
+    from PIL import ImageDraw
+
+    # 1. Stage A (1080p): 左列 (475, 545) 四向白箭头 + 暗圆盘核
+    wheel_1080 = np.full((1080, 1920, 3), 46, dtype=np.uint8)
+    cx, cy = 475, 545
+    yy, xx = np.mgrid[cy - 65 : cy + 65, cx - 65 : cx + 65]
+    ring = ((xx - cx) ** 2 + (yy - cy) ** 2) <= 56**2
+    wheel_1080[cy - 65 : cy + 65, cx - 65 : cx + 65][ring] = (24, 24, 28)
+    d = 108
+    for ax, ay in ((cx, cy - d), (cx, cy + d), (cx - d, cy), (cx + d, cy)):
+        wheel_1080[ay - 18 : ay + 18, ax - 18 : ax + 18] = (246, 246, 246)
+
+    # 无 expected_xy 时维持 left_cut=0.34*W 保护，不误检左面板区域
+    assert detect_deploy_diamond_center(wheel_1080) is None
+
+    res_w_frame = detect_deploy_diamond_center(
+        wheel_1080, expected_xy=(474.8, 544.7), coord_space="frame"
+    )
+    assert res_w_frame is not None and res_w_frame.mode == "direction_wheel"
+    assert math.hypot(res_w_frame.center_xy[0] - cx, res_w_frame.center_xy[1] - cy) < 6.0
+
+    res_w_720 = detect_deploy_diamond_center(
+        wheel_1080, expected_xy=(316.5, 363.1), coord_space="720p"
+    )
+    assert res_w_720 is not None and res_w_720.mode == "direction_wheel"
+    assert math.hypot(res_w_720.center_xy[0] - cx, res_w_720.center_xy[1] - cy) < 6.0
+
+    # 2. Stage B (720p): 左列 (316, 363) 橙黑高亮主簇（局部 local_valid_mask 生效）
+    orange_720 = np.full((720, 1280, 3), 40, dtype=np.uint8)
+    orange_720[318:408, 272:362] = (242, 116, 24)
+    assert detect_deploy_diamond_center(orange_720) is None
+    res_o_720 = detect_deploy_diamond_center(
+        orange_720, expected_xy=(316.5, 363.1), coord_space="720p"
+    )
+    assert res_o_720 is not None and res_o_720.mode == "orange_cluster"
+    assert abs(res_o_720.center_xy[0] - 317.0) < 6.0
+    assert abs(res_o_720.center_xy[1] - 363.0) < 6.0
+
+    # 3. Stage C (1080p & 720p): 左列暂停纯白 45° 大菱形外框
+    pause_1080 = np.full((1080, 1920, 3), 68, dtype=np.uint8)
+    pil_p = Image.fromarray(pause_1080, mode="RGB")
+    draw_p = ImageDraw.Draw(pil_p)
+    draw_p.ellipse([cx - 52, cy - 52, cx + 52, cy + 52], fill=(108, 114, 126))
+    pts = [(cx, cy - 110), (cx + 140, cy), (cx, cy + 110), (cx - 140, cy)]
+    draw_p.line([*pts, pts[0]], fill=(248, 248, 250), width=8)
+    pause_left_arr = np.asarray(pil_p, dtype=np.uint8)
+
+    assert detect_deploy_diamond_center(pause_left_arr) is None
+    res_p_1080 = detect_deploy_diamond_center(
+        pause_left_arr, expected_xy=(474.8, 544.7), coord_space="frame"
+    )
+    assert res_p_1080 is not None and res_p_1080.mode == "pause_white_diamond"
+    assert abs(res_p_1080.center_xy[0] - cx) < 12.0
+    assert abs(res_p_1080.center_xy[1] - cy) < 12.0
+
+    pause_left_720 = np.asarray(
+        pil_p.resize((1280, 720), Image.Resampling.BILINEAR), dtype=np.uint8
+    )
+    res_p_720 = detect_deploy_diamond_center(
+        pause_left_720, expected_xy=(316.5, 363.1), coord_space="720p"
+    )
+    assert res_p_720 is not None and res_p_720.mode == "pause_white_diamond"
+    assert abs(res_p_720.center_xy[0] - 316.5) < 10.0
+    assert abs(res_p_720.center_xy[1] - 363.1) < 10.0
+
+
+def test_hud_warm_terrain_in_settlement_roi_suppressed_by_dual_battle_hud() -> None:
+    """回归单测：左侧暖黄地形落入结算星区时，暂停按钮 + DP 数字保持 in_battle=True。"""
+    from PIL import ImageDraw, ImageFont
+
+    from ark_core.perception import HudRecognizer, HudRoiConfig
+
+    cfg = HudRoiConfig()
+    canvas = np.full((720, 1280, 3), 42, dtype=np.uint8)
+
+    # 模拟第 3 章左侧暖黄沙地落入 settlement_stars_roi (r>180, g>140, b<130)
+    sx, sy, sw, sh = cfg.settlement_stars_roi
+    canvas[sy : sy + sh, sx : sx + sw] = (218, 168, 76)
+
+    # 右上角战斗暂停双竖线 ||
+    px, py, pw, ph = cfg.pause_roi
+    canvas[py + 5 : py + ph - 5, px + 13 : px + 24] = (250, 250, 250)
+    canvas[py + 5 : py + ph - 5, px + 33 : px + 44] = (250, 250, 250)
+
+    font_k = ImageFont.load_default(size=20)
+    font_c = ImageFont.load_default(size=28)
+    for name in ("arialbd.ttf", "arial.ttf", "segoeui.ttf"):
+        try:
+            font_k = ImageFont.truetype(name, 22)
+            font_c = ImageFont.truetype(name, 30)
+            break
+        except OSError:
+            continue
+
+    pil_img = Image.fromarray(canvas, mode="RGB")
+    draw = ImageDraw.Draw(pil_img)
+    # 顶栏击杀 12/45 与生命 3
+    draw.rectangle([526, 14, 646, 43], fill=(28, 30, 36))
+    draw.text((536, 17), "12/45", fill=(248, 250, 255), font=font_k)
+    draw.rectangle([730, 15, 796, 44], fill=(28, 30, 36))
+    draw.text((738, 17), "3", fill=(248, 250, 255), font=font_k)
+    # 右下角 DP 费用 24
+    cx_roi, cy_roi, cw_roi, ch_roi = cfg.cost_digit_roi
+    draw.rectangle([cx_roi, cy_roi, cx_roi + cw_roi, cy_roi + ch_roi], fill=(24, 28, 36))
+    draw.text((cx_roi + 10, cy_roi + 6), "24", fill=(250, 252, 255), font=font_c)
+
+    obs = HudRecognizer().recognize(pil_img)
+    assert obs.in_battle is True
+    assert obs.settlement_detected is False
+    assert obs.stars is None
+    assert obs.cost == 24
+    assert obs.kills == 12
+    assert obs.total_kills == 45

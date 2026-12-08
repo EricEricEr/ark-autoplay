@@ -868,6 +868,12 @@ class HudRecognizer:
         life_val, life_conf = self._recognize_life_adaptive(rgb)
 
         settlement_hit, stars, third_cyan = count_lit_settlement_stars(rgb, cfg)
+        has_valid_cost = cost_val is not None and cost_conf >= cfg.ocr_min_confidence
+        if pause_hit and has_valid_cost:
+            # 战斗 HUD 双重铁证（右上角高亮暂停按钮 + 右下角高置信度 DP 数字）同时成立时，
+            # 真实结算页不可能同时具备这两项，强制屏蔽左侧暖黄沙地/地形触发的伪结算星级。
+            settlement_hit = False
+            stars = None
 
         # 顶栏漏怪胶囊或红色防卫点警示检测
         badge_leak, badge_red_px = detect_top_leak_badge(
@@ -885,10 +891,7 @@ class HudRecognizer:
             )
         frame_leak = bool(badge_leak or hp_red_px >= 90)
 
-        in_battle = bool(
-            not settlement_hit
-            and (pause_hit or (cost_val is not None and cost_conf >= cfg.ocr_min_confidence))
-        )
+        in_battle = bool(not settlement_hit and (pause_hit or has_valid_cost))
         if in_battle and frame_leak:
             self.leak_detected = True
 

@@ -1217,7 +1217,11 @@ def _detect_pause_white_diamond_roi(
     if h_img < 360 or w_img < 640:
         return None
     ex, ey = float(exp_frame_xy[0]), float(exp_frame_xy[1])
-    left_bound = int(round(min(float(exclude_left_panel_ratio), 0.33) * w_img))
+    is_left_col = ex < 0.40 * w_img
+    if is_left_col:
+        left_bound = max(int(round(0.11 * w_img)), int(round(ex - 175.0 * sx)))
+    else:
+        left_bound = int(round(min(float(exclude_left_panel_ratio), 0.33) * w_img))
     bot_bound = int(round(max(float(exclude_bottom_cards_ratio), 0.85) * h_img))
     x1 = max(left_bound, int(round(ex - 290.0 * sx)))
     x2 = min(int(round(0.99 * w_img)), int(round(ex + 290.0 * sx)))
@@ -1236,6 +1240,8 @@ def _detect_pause_white_diamond_roi(
     bx1, bx2 = int(wx.min() + x1), int(wx.max() + x1)
     by1, by2 = int(wy.min() + y1), int(wy.max() + y1)
     if (bx2 - bx1) < int(round(160.0 * sx)) or (by2 - by1) < int(round(135.0 * sy)):
+        return None
+    if is_left_col and abs(0.5 * float(bx1 + bx2) - ex) > 145.0 * sx:
         return None
     cx = 0.5 * (float(wx.mean() + x1) + 0.5 * float(bx1 + bx2))
     cy = 0.5 * (float(wy.mean() + y1) + 0.5 * float(by1 + by2))
@@ -1293,19 +1299,30 @@ def detect_deploy_diamond_center(
     hud_y = int(round(0.13 * h_img))
     valid_mask[:hud_y, hud_x:] = False
 
-    search_windows: list[tuple[int, int, int, int]] = []
+    search_windows: list[tuple[int, int, int, int, np.ndarray]] = []
     if exp_frame_xy is not None:
         ex, ey = exp_frame_xy
-        lx1 = max(left_cut, int(round(ex - 140.0 * sx)))
+        if ex < (float(exclude_left_panel_ratio) + 0.08) * w_img:
+            local_left = max(int(round(0.11 * w_img)), int(round(ex - 155.0 * sx)))
+            lx1 = min(left_cut, local_left)
+        else:
+            lx1 = max(left_cut, int(round(ex - 140.0 * sx)))
         lx2 = min(w_img, int(round(ex + 380.0 * sx)))
         ly1 = max(0, int(round(ey - 180.0 * sy)))
         ly2 = min(bottom_cut, int(round(ey + 180.0 * sy)))
         if lx2 > lx1 and ly2 > ly1:
-            search_windows.append((lx1, ly1, lx2, ly2))
-    search_windows.append((left_cut, 0, w_img, bottom_cut))
+            if lx1 < left_cut:
+                local_valid_mask = np.zeros((h_img, w_img), dtype=bool)
+                local_valid_mask[ly1:ly2, lx1:lx2] = True
+                local_valid_mask[:hud_y, hud_x:] = False
+                win_mask = local_valid_mask
+            else:
+                win_mask = valid_mask
+            search_windows.append((lx1, ly1, lx2, ly2, win_mask))
+    search_windows.append((left_cut, 0, w_img, bottom_cut, valid_mask))
 
     # Stage A: 优先全窗口排查四向白箭头轮盘
-    for wx1, wy1, wx2, wy2 in search_windows:
+    for wx1, wy1, wx2, wy2, _ in search_windows:
         wheel = _detect_direction_wheel_roi(
             rgb,
             wx1,
@@ -1320,10 +1337,10 @@ def detect_deploy_diamond_center(
             return wheel
 
     # Stage B: 回退至橙黑高亮主簇中心
-    for wx1, wy1, wx2, wy2 in search_windows:
+    for wx1, wy1, wx2, wy2, win_mask in search_windows:
         cluster = _detect_orange_cluster_roi(
             rgb,
-            valid_mask,
+            win_mask,
             wx1,
             wy1,
             wx2,

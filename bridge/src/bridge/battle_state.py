@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import math
 import numbers
+from collections.abc import Mapping
 from typing import Any
 
 from bridge.visual_tactical_perception import (
@@ -46,7 +47,7 @@ from bridge.visual_tactical_perception import (
 STATE_PROTOCOL_VERSION = "0.2.0-battlestate-v9"
 """battle_states.jsonl 的结构版本（字段变更必须升版）。"""
 
-# 免占部署位（slot_cost == 0）的已知关卡道具 / 陷阱标识与行为类别
+# 免占部署位（slot_cost == 0）的已知关卡道具/陷阱标识（官方 character_table 核实）
 FREE_SLOT_TOKEN_IDS: frozenset[str] = frozenset(
     {
         "trap_001_crate",
@@ -56,20 +57,38 @@ FREE_SLOT_TOKEN_IDS: frozenset[str] = frozenset(
         "trap_008_farm",
         "trap_009_battery",
         "trap_012_mine",
+        "trap_013_blower",
         "trap_016_peon",
         "trap_018_bomb",
         "trap_019_electric",
+        "trap_020_roadblock",
         "trap_025_prison",
+        "trap_032_mound",
+        "trap_034_machst",
         "trap_040_canoe",
+        "trap_043_dupilr",
+        "trap_044_duruin",
         "trap_045_dublst",
+        "trap_046_oxygen",
+        "trap_069_buffcard",
+        "trap_071_recyclecard",
+        "trap_084_aidkit",
         "trap_087_allady",
+        "trap_099_mhflsb",
+        "trap_143_rnfcar",
+        "trap_145_edd",
         "trap_161_lrcage",
-        "token_10012_shamare_doll",
+        "trap_417_shielder",
+        "trap_419_enhancer",
+        "trap_421_repairman",
+        "trap_478_xbcanoe",
+        "token_10006_vodfox_doll",
         "token_10013_robin_mine",
-        "token_10015_rfrost_trap",
-        "token_10019_robrta_mach",
+        "token_10016_rfrost_mine",
+        "token_10018_robrta_mach",
         "token_10025_doroth_recttp",
-        "token_10042_ela_grzmot",
+        "token_10033_ela_grzmot",
+        "token_10044_wulfen_mine",
     }
 )
 
@@ -92,13 +111,256 @@ FREE_SLOT_BEHAVIORS: frozenset[str] = frozenset(
     }
 )
 
+# 具有单向攻击范围 / 面前作用格 / 推进方向的关卡道具（需二段朝向滑动）
 DIRECTIONAL_TOKEN_IDS: frozenset[str] = frozenset(
     {
         "trap_009_battery",
-        "trap_045_dublst",
+        "trap_013_blower",
         "trap_016_peon",
+        "trap_025_prison",
+        "trap_031_sleep",
+        "trap_034_machst",
+        "trap_045_dublst",
+        "trap_046_oxygen",
+        "trap_069_buffcard",
+        "trap_071_recyclecard",
+        "trap_084_aidkit",
+        "trap_087_allady",
+        "trap_099_mhflsb",
+        "trap_143_rnfcar",
+        "trap_145_edd",
+        "trap_166_muwork",
+        "trap_202_muworkg",
+        "trap_417_shielder",
+        "trap_419_enhancer",
+        "trap_421_repairman",
     }
 )
+
+# 基础攻击范围为空或 (0,0)，但技能射程或机制具有单向方向性的召唤物 / 炮台排除集
+_EXPLICIT_DIRECTIONAL_SKILL_OR_TURRET_IDS: frozenset[str] = frozenset(
+    {
+        "token_10043_necras_skeltn",
+        "token_10069_mcnist_mcgraf",
+        "trap_007_ballis",
+        "trap_041_fcanon",
+        "trap_043_dupilr",
+        "trap_112_crsbow",
+        "trap_147_spblls",
+        "trap_148_amblls",
+        "trap_1509_lhbot",
+        "trap_1644_akbowf",
+        "trap_214_dqballis",
+        "trap_215_dqcrsbow",
+        "trap_338_almytw",
+        "trap_423_bondtw",
+        "trap_440_xbalis",
+        "trap_449_xbspgun",
+        "trap_630_xb2als",
+        "trap_742_gasbot",
+        "trap_743_gasbota",
+        "trap_744_gasbotb",
+        "trap_771_bqrnge",
+        "trap_772_bqrngea",
+        "trap_773_bqrngeb",
+        "trap_786_fxdtwr",
+        *DIRECTIONAL_TOKEN_IDS,
+    }
+)
+
+_DIRECTIONAL_TEXT_HINTS: tuple[str, ...] = (
+    "前方",
+    "身前",
+    "面前",
+    "弩炮",
+    "弩台",
+    "炮台",
+    "发射台",
+)
+
+# 官方 2.7.91 character_table + range_table 解析得到的全向/免朝向召唤物与关卡道具集合
+NON_FACING_SUMMON_TOKEN_IDS: frozenset[str] = frozenset(
+    {
+        "token_10000_silent_healrb",
+        "token_10001_deepcl_tentac",
+        "token_10003_cgbird_bird",
+        "token_10004_otter_motter",
+        "token_10005_mgllan_drone1",
+        "token_10005_mgllan_drone2",
+        "token_10006_vodfox_doll",
+        "token_10008_cqbw_box",
+        "token_10011_beewax_oblisk",
+        "token_10012_rosmon_shield",
+        "token_10013_robin_mine",
+        "token_10014_bstalk_crab",
+        "token_10015_dusk_drgn",
+        "token_10016_rfrost_mine",
+        "token_10017_skadi2_dedant",
+        "token_10019_nearl2_sword",
+        "token_10021_blkngt_hypnos",
+        "token_10022_kazema_shadow",
+        "token_10024_ebnhlz_rcube",
+        "token_10025_doroth_recttp",
+        "token_10028_vigil_wolf",
+        "token_10029_slent2_protrb",
+        "token_10030_mlyss_wtrman",
+        "token_10031_swire2_gdtrap",
+        "token_10032_jesca2_jckshd",
+        "token_10033_ela_grzmot",
+        "token_10034_ray_sndbst",
+        "token_10035_wisdel_wward",
+        "token_10037_mitm_trshrb",
+        "token_10039_ulpia_block",
+        "token_10040_siege2_vlion",
+        "token_10042_tecno_puppet",
+        "token_10044_wulfen_mine",
+        "token_10050_monstr_prosts",
+        "token_10051_radian_tower1",
+        "token_10054_phatm2_encdool",
+        "token_10055_phatm2_mndclv",
+        "token_10056_angel2_target",
+        "token_10057_svash2_eagle1",
+        "token_10057_svash2_eagle2",
+        "token_10058_sbell2_icetgt",
+        "token_10063_buddy_bddg",
+        "token_10064_wang_stone1",
+        "token_10065_demetr_dmtpos",
+        "token_10066_closur_ourbase",
+        "token_10067_toledo_tldptm",
+        "token_10070_aphris_pc",
+        "token_10071_aglna2_agairp",
+        "trap_001_crate",
+        "trap_002_emp",
+        "trap_005_sensor",
+        "trap_006_antidr",
+        "trap_008_farm",
+        "trap_012_mine",
+        "trap_018_bomb",
+        "trap_019_electric",
+        "trap_020_roadblock",
+        "trap_032_mound",
+        "trap_040_canoe",
+        "trap_044_duruin",
+        "trap_161_lrcage",
+        "trap_478_xbcanoe",
+    }
+)
+
+# 释放后立即触发/附着并消失（不持久化占用地图格）的瞬发道具集
+INSTANT_CONSUME_TOKEN_IDS: frozenset[str] = frozenset(
+    {
+        "trap_018_bomb",
+        "trap_045_dublst",
+        "trap_069_buffcard",
+        "trap_071_recyclecard",
+        "trap_084_aidkit",
+        "trap_087_allady",
+        "trap_099_mhflsb",
+        "trap_143_rnfcar",
+        "trap_419_enhancer",
+    }
+)
+
+# 部署后不可手动撤退的关卡道具集
+NON_RETREATABLE_TOKEN_IDS: frozenset[str] = frozenset(
+    {
+        "trap_012_mine",
+        "trap_040_canoe",
+        "trap_044_duruin",
+        "trap_161_lrcage",
+        "trap_478_xbcanoe",
+    }
+)
+
+# 允许干员上船部署的水上平台道具集
+WATER_PLATFORM_TOKEN_IDS: frozenset[str] = frozenset(
+    {
+        "trap_040_canoe",
+        "trap_478_xbcanoe",
+    }
+)
+
+# 局内通过击杀/阶段动态发牌进手牌栏右侧的典型关卡道具集
+DYNAMIC_GRANT_TOKEN_IDS: frozenset[str] = frozenset(
+    {
+        "trap_006_antidr",
+        "trap_012_mine",
+        "trap_018_bomb",
+        "trap_019_electric",
+        "trap_087_allady",
+    }
+)
+
+
+def _is_range_rot90_symmetric(
+    range_id: str | None,
+    range_table: Mapping[str, Any],
+) -> bool:
+    """判断 `range_id` 攻击范围是否为空、仅自身 `(0,0)` 或 90° 四向旋转对称。"""
+    if not range_id:
+        return True
+    r_entry = range_table.get(range_id)
+    if not isinstance(r_entry, Mapping):
+        return False
+    raw_grids = r_entry.get("grids")
+    if not isinstance(raw_grids, list) or not raw_grids:
+        return True
+    grids: set[tuple[int, int]] = set()
+    for g in raw_grids:
+        if isinstance(g, Mapping):
+            gr = g.get("row")
+            gc = g.get("col")
+            if (
+                isinstance(gr, numbers.Integral)
+                and not isinstance(gr, bool)
+                and isinstance(gc, numbers.Integral)
+                and not isinstance(gc, bool)
+            ):
+                grids.add((int(gr), int(gc)))
+    if not grids or grids == {(0, 0)}:
+        return True
+    rot1 = {(-c, r) for (r, c) in grids}
+    rot2 = {(-r, -c) for (r, c) in grids}
+    rot3 = {(c, -r) for (r, c) in grids}
+    return grids == rot1 == rot2 == rot3
+
+
+def derive_non_facing_token_ids(
+    character_table: Mapping[str, Any],
+    range_table: Mapping[str, Any],
+) -> frozenset[str]:
+    """从官方 `character_table` 与 `range_table` 推导全向/免朝向召唤物与装置集合。"""
+    derived: set[str] = set()
+    for cid_raw, info in character_table.items():
+        if not isinstance(info, Mapping):
+            continue
+        cid = str(cid_raw).strip()
+        if not cid or cid in _EXPLICIT_DIRECTIONAL_SKILL_OR_TURRET_IDS:
+            continue
+        prof = str(info.get("profession") or "").strip().upper()
+        if prof not in ("TOKEN", "TRAP"):
+            continue
+        desc = str(info.get("description") or "")
+        name = str(info.get("name") or "")
+        if any(kw in desc or kw in name for kw in _DIRECTIONAL_TEXT_HINTS):
+            continue
+        phases = info.get("phases")
+        if (
+            isinstance(phases, list)
+            and phases
+            and not all(
+                _is_range_rot90_symmetric(
+                    str(ph["rangeId"]) if ph.get("rangeId") else None,
+                    range_table,
+                )
+                for ph in phases
+                if isinstance(ph, Mapping)
+            )
+        ):
+            continue
+        derived.add(cid)
+    return frozenset(derived)
+
 
 # 落盘字段白名单：上游 BattleState.details / 可见状态里保留的标量键
 _KEEP_SCALARS = (
@@ -174,6 +436,16 @@ _STAGE_TOKEN_FIELDS = (
     "choose_facing",
     "obstacle",
     "retreatable",
+    "targets_ally",
+    "valid_cells",
+    "adjacent_to_host",
+    "limit_by_host_range",
+    "instant_consume",
+    "is_water_platform",
+    "dynamic_grant",
+    "max_uses",
+    "used_cnt",
+    "remaining_uses",
     "slot_cost",
     "rect",
     "index",
@@ -193,6 +465,7 @@ _DEPLOYED_TOKEN_FIELDS = (
     "maxHp",
     "obstacle",
     "retreatable",
+    "is_water_platform",
     "behavior",
     "slot_cost",
 )
@@ -216,6 +489,17 @@ _SUMMON_CARD_FIELDS = (
     "deployment_slot_cost",
     "slot_cost",
     "position",
+    "targets_ally",
+    "valid_cells",
+    "adjacent_to_host",
+    "limit_by_host_range",
+    "instant_consume",
+    "retreatable",
+    "is_water_platform",
+    "dynamic_grant",
+    "max_uses",
+    "used_cnt",
+    "remaining_uses",
     "rect",
     "index",
     "slot_index",
@@ -254,6 +538,10 @@ _STAGE_DEVICE_FIELDS = (
     "charging",
     "skill_ready",
     "skill_type",
+    "is_auto_skill",
+    "max_uses",
+    "used_cnt",
+    "remaining_uses",
     "kind",
 )
 
@@ -339,9 +627,61 @@ def infer_default_choose_facing(
     name = str(entry.get("name") or "").strip().lower()
     if is_stage_token or v9_kind in ("token", "stage_token") or eid.startswith("trap_"):
         return eid in DIRECTIONAL_TOKEN_IDS
+    if v9_kind == "summon" or eid.startswith("token_"):
+        return eid not in NON_FACING_SUMMON_TOKEN_IDS
     if name in ("roadblock", "障碍物") or beh in FREE_SLOT_BEHAVIORS:
         return eid in DIRECTIONAL_TOKEN_IDS
     return True
+
+
+_VIRTUAL_CARD_BOOL_FIELDS = (
+    "available",
+    "cooling",
+    "targets_ally",
+    "adjacent_to_host",
+    "limit_by_host_range",
+    "instant_consume",
+    "retreatable",
+    "is_water_platform",
+    "dynamic_grant",
+)
+
+_VIRTUAL_CARD_NONNEG_INT_FIELDS = (
+    "max_uses",
+    "used_cnt",
+    "remaining_uses",
+)
+
+
+def _sanitize_virtual_card_mechanics(out: dict[str, Any]) -> None:
+    """规范化虚拟道具/召唤卡的结构化机制约束字段（保留存在字段，绝不静默丢弃）。"""
+    for b_key in _VIRTUAL_CARD_BOOL_FIELDS:
+        if b_key in out and out[b_key] is not None:
+            out[b_key] = bool(out[b_key])
+    for i_key in _VIRTUAL_CARD_NONNEG_INT_FIELDS:
+        if i_key in out and out[i_key] is not None:
+            norm_v = _normalize_nonneg_int(out[i_key])
+            if norm_v is not None:
+                out[i_key] = norm_v
+            else:
+                out.pop(i_key, None)
+    if "valid_cells" in out and out["valid_cells"] is not None:
+        raw_vc = out["valid_cells"]
+        if isinstance(raw_vc, (list, tuple)):
+            norm_cells: list[list[int]] = []
+            for pair in raw_vc:
+                if (
+                    isinstance(pair, (list, tuple))
+                    and len(pair) == 2
+                    and isinstance(pair[0], numbers.Integral)
+                    and not isinstance(pair[0], bool)
+                    and isinstance(pair[1], numbers.Integral)
+                    and not isinstance(pair[1], bool)
+                ):
+                    norm_cells.append([int(pair[0]), int(pair[1])])
+            out["valid_cells"] = norm_cells
+        else:
+            out.pop("valid_cells", None)
 
 
 def _sanitize_optional_box_and_slot(out: dict[str, Any], src: dict[str, Any]) -> None:
@@ -380,10 +720,7 @@ def normalize_stage_token_entry(src: dict[str, Any]) -> dict[str, Any]:
     _sanitize_optional_box_and_slot(out, src)
     out["slot_cost"] = infer_default_slot_cost(src, default_for_operator=0)
     out["choose_facing"] = infer_default_choose_facing(src, is_stage_token=True)
-    if "available" in out:
-        out["available"] = bool(out["available"])
-    if "cooling" in out:
-        out["cooling"] = bool(out["cooling"])
+    _sanitize_virtual_card_mechanics(out)
     return out
 
 
@@ -396,10 +733,7 @@ def normalize_summon_card_entry(src: dict[str, Any]) -> dict[str, Any]:
     if "deployment_slot_cost" in out:
         out["deployment_slot_cost"] = sc
     out["choose_facing"] = infer_default_choose_facing(src, is_stage_token=False)
-    if "available" in out:
-        out["available"] = bool(out["available"])
-    if "cooling" in out:
-        out["cooling"] = bool(out["cooling"])
+    _sanitize_virtual_card_mechanics(out)
     return out
 
 
@@ -433,9 +767,18 @@ def _normalize_coord_entity(
         "obstacle",
         "retreatable",
         "destructible",
+        "is_water_platform",
+        "is_auto_skill",
     ):
         if bool_key in out and out[bool_key] is not None:
             out[bool_key] = bool(out[bool_key])
+    for int_key in ("max_uses", "used_cnt", "remaining_uses"):
+        if int_key in out and out[int_key] is not None:
+            norm_iv = _normalize_nonneg_int(out[int_key])
+            if norm_iv is not None:
+                out[int_key] = norm_iv
+            else:
+                out.pop(int_key, None)
     if "hp_ratio_coarse" in out:
         raw_hp = out["hp_ratio_coarse"]
         if (
@@ -443,7 +786,10 @@ def _normalize_coord_entity(
             and not isinstance(raw_hp, bool)
             and math.isfinite(float(raw_hp))
         ):
-            out["hp_ratio_coarse"] = quantize_ally_hp_ratio(float(raw_hp))
+            f_hp = float(raw_hp)
+            out["hp_ratio_coarse"] = (
+                0.0 if f_hp <= 0.0 else quantize_ally_hp_ratio(f_hp)
+            )
         else:
             out.pop("hp_ratio_coarse", None)
     if "under_pressure" in out:

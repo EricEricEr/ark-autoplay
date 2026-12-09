@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import numbers
 from collections.abc import Callable
@@ -20,6 +21,13 @@ from bridge.battle_state import (
     DIRECTIONAL_TOKEN_IDS,
     FREE_SLOT_BEHAVIORS,
     FREE_SLOT_TOKEN_IDS,
+    INSTANT_CONSUME_TOKEN_IDS,
+    NON_FACING_SUMMON_TOKEN_IDS,
+    NON_RETREATABLE_TOKEN_IDS,
+    WATER_PLATFORM_TOKEN_IDS,
+)
+from bridge.battle_state import (
+    derive_non_facing_token_ids as derive_non_facing_token_ids,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -36,15 +44,7 @@ _TOUCH_ACTION_TYPES = (
     "SpeedUp",
 )
 
-_NON_FACING_SUMMON_TOKEN_IDS: frozenset[str] = frozenset(
-    {
-        "token_10012_shamare_doll",
-        "token_10013_robin_mine",
-        "token_10015_rfrost_trap",
-        "token_10025_doroth_recttp",
-        "token_10042_ela_grzmot",
-    }
-)
+_NON_FACING_SUMMON_TOKEN_IDS: frozenset[str] = NON_FACING_SUMMON_TOKEN_IDS
 
 
 def assert_non_official_package(package_name: str | None) -> None:
@@ -236,6 +236,92 @@ def _card_match_keys(card: dict[str, Any]) -> set[str]:
     return out
 
 
+HAND_BAR_RIGHT_X_720P: float = 1280.0
+HAND_BAR_TOP_Y_720P: int = 598
+HAND_BAR_HEIGHT_720P: int = 118
+HAND_CARD_FIXED_STEP_720P: float = 178.0 / 1.5
+"""2.7.91 实测 <=10 卡固定单卡水平步长（1080p 精确 178.0 px -> 720p 118.6667 px）。"""
+HAND_DEFAULT_MAX_VISIBLE_SLOTS: int = 12
+
+
+def compute_hand_slot_step_720p(
+    total_cards: int,
+    *,
+    max_visible_slots: int = HAND_DEFAULT_MAX_VISIBLE_SLOTS,
+) -> float:
+    """计算 720p 底部手牌栏单卡水平步长（像素）。
+
+    - ``1 <= eff_vis <= 10``：使用固定步长 ``178.0 / 1.5 = 118.6667 px``
+      （若 ``max_visible_slots`` 显式小于 10 且超出屏幕宽则按视口上限收敛）；
+    - ``11 <= eff_vis <= max_visible_slots``（如 ``1-11`` 11/12 卡满屏）：
+      按 ``1280.0 / eff_vis`` 等分视口（11 卡 ``116.36 px``，12 卡 ``106.67 px``）；
+    - ``total_cards > max_visible_slots``：锁死在最小单卡步长，
+      绝不假无限压缩，超出左屏界的槽位通过 ScrollRect 右拖左滚取卡。
+    """
+    n_tot = max(1, int(total_cards))
+    max_vis = max(1, int(max_visible_slots))
+    eff_vis = min(n_tot, max_vis)
+    if eff_vis <= 10:
+        if eff_vis * HAND_CARD_FIXED_STEP_720P > HAND_BAR_RIGHT_X_720P + 1e-6:
+            return HAND_BAR_RIGHT_X_720P / float(eff_vis)
+        return HAND_CARD_FIXED_STEP_720P
+    return HAND_BAR_RIGHT_X_720P / float(eff_vis)
+
+
+def compute_hand_slot_center_720p(
+    slot_idx: int,
+    total_cards: int,
+    *,
+    scroll_offset_720p: float = 0.0,
+    max_visible_slots: int = HAND_DEFAULT_MAX_VISIBLE_SLOTS,
+) -> tuple[float, float]:
+    """计算右起第 ``slot_idx`` 槽在滚动偏移下的未钳位 720p 中心 ``(cx, cy)``。"""
+    idx = max(0, int(slot_idx))
+    step = compute_hand_slot_step_720p(total_cards, max_visible_slots=max_visible_slots)
+    cx = HAND_BAR_RIGHT_X_720P - (idx + 0.5) * step + float(scroll_offset_720p)
+    cy = float(HAND_BAR_TOP_Y_720P) + 0.5 * float(HAND_BAR_HEIGHT_720P)
+    return (float(cx), float(cy))
+
+
+def compute_hand_slot_rect_720p(
+    slot_idx: int,
+    total_cards: int,
+    *,
+    scroll_offset_720p: float = 0.0,
+    max_visible_slots: int = HAND_DEFAULT_MAX_VISIBLE_SLOTS,
+    clamp_to_screen: bool = True,
+) -> tuple[int, int, int, int]:
+    """计算明日方舟 720p 底部手牌栏从右向左第 ``slot_idx`` 槽的像素框 ``(x, y, w, h)``。
+
+    - 当 ``clamp_to_screen=True`` 时返回屏幕可见裁剪框；若该槽完全位于左/右滚动视口外，
+      返回 ``w == 0`` 以明确指示需先滚动手牌栏；
+    - 当 ``clamp_to_screen=False`` 时返回含负坐标的原始物理框。
+    """
+    idx = max(0, int(slot_idx))
+    step = compute_hand_slot_step_720p(total_cards, max_visible_slots=max_visible_slots)
+    raw_x1 = HAND_BAR_RIGHT_X_720P - (idx + 1) * step + float(scroll_offset_720p)
+    raw_x2 = raw_x1 + step
+    if not clamp_to_screen:
+        return (
+            int(round(raw_x1)),
+            HAND_BAR_TOP_Y_720P,
+            max(1, int(round(step))),
+            HAND_BAR_HEIGHT_720P,
+        )
+    if raw_x2 <= 0.5:
+        return (0, HAND_BAR_TOP_Y_720P, 0, HAND_BAR_HEIGHT_720P)
+    if raw_x1 >= HAND_BAR_RIGHT_X_720P - 0.5:
+        return (
+            int(HAND_BAR_RIGHT_X_720P),
+            HAND_BAR_TOP_Y_720P,
+            0,
+            HAND_BAR_HEIGHT_720P,
+        )
+    x1 = max(0, int(round(raw_x1)))
+    x2 = min(int(HAND_BAR_RIGHT_X_720P), int(round(raw_x2)))
+    return (x1, HAND_BAR_TOP_Y_720P, max(1, x2 - x1), HAND_BAR_HEIGHT_720P)
+
+
 def _extract_rect_center(rect: Any) -> tuple[float, float] | None:
     if (
         isinstance(rect, (list, tuple))
@@ -274,6 +360,10 @@ class PurePythonActionChannel:
         require_diamond_detection: bool = True,
         use_pause_for_deploy: bool = True,
         has_multi_stages: bool = False,
+        hand_max_visible_slots: int = HAND_DEFAULT_MAX_VISIBLE_SLOTS,
+        enable_hand_scroll: bool = True,
+        reset_hand_scroll_after_deploy: bool = True,
+        hand_scroll_min_visible_width_720p: float = 52.0,
     ) -> None:
         drv_cfg = getattr(driver, "_cfg", None) if driver is not None else None
         cfg_dict = drv_cfg if isinstance(drv_cfg, dict) else {}
@@ -349,7 +439,90 @@ class PurePythonActionChannel:
         self._context_deployed_summons: list[dict[str, Any]] = []
         self._context_stage_devices: list[dict[str, Any]] = []
         self._context_in_speedup: bool = False
+        self._hand_max_visible_slots: int = max(1, int(hand_max_visible_slots))
+        self._enable_hand_scroll: bool = bool(enable_hand_scroll)
+        self._reset_hand_scroll_after_deploy: bool = bool(
+            reset_hand_scroll_after_deploy
+        )
+        self._hand_scroll_min_visible_w: float = max(
+            16.0, float(hand_scroll_min_visible_width_720p)
+        )
+        self._hand_scroll_offset_720p: float = 0.0
+        self.hand_scroll_events: int = 0
         self.opens: int = 0
+
+    @property
+    def hand_scroll_offset_720p(self) -> float:
+        """当前底部手牌 ScrollRect 向右滚动的 720p 偏移（``0.0`` 为默认右端）。"""
+        return self._hand_scroll_offset_720p
+
+    def scroll_hand_bar_720p(
+        self,
+        target_offset_720p: float,
+        *,
+        total_cards: int,
+    ) -> float:
+        """在底部手牌栏执行水平拖拽滚动，使 ScrollRect 到达 ``target_offset_720p``。"""
+        step = compute_hand_slot_step_720p(
+            total_cards, max_visible_slots=self._hand_max_visible_slots
+        )
+        max_scroll = max(
+            0.0, float(max(1, int(total_cards))) * step - HAND_BAR_RIGHT_X_720P
+        )
+        clamped_target = max(0.0, min(max_scroll, float(target_offset_720p)))
+        delta = clamped_target - self._hand_scroll_offset_720p
+        if abs(delta) < 4.0:
+            return self._hand_scroll_offset_720p
+
+        ctrl = self._ensure_controller()
+        cy = float(HAND_BAR_TOP_Y_720P) + 0.5 * float(HAND_BAR_HEIGHT_720P)
+        remaining = delta
+        while abs(remaining) >= 4.0:
+            chunk = max(-860.0, min(860.0, remaining))
+            if chunk > 0.0:
+                # 向右拖动：将左侧隐藏的低费卡向右拉入可见区
+                x_start = 180.0
+                x_end = min(1100.0, x_start + chunk)
+                actual = x_end - x_start
+            else:
+                # 向左拖动：复位回右侧高费默认端
+                x_start = 1080.0
+                x_end = max(160.0, x_start + chunk)
+                actual = x_end - x_start
+            ctrl.swipe_logical(
+                x_start,
+                cy,
+                x_end,
+                cy,
+                duration_ms=220,
+                steps=14,
+                hold_end_ms=60,
+            )
+            sleep_fn = getattr(ctrl, "_sleep", None)
+            if callable(sleep_fn):
+                sleep_fn(0.08)
+            self._hand_scroll_offset_720p = max(
+                0.0, min(max_scroll, self._hand_scroll_offset_720p + actual)
+            )
+            self.hand_scroll_events += 1
+            if abs(actual) < 1e-3:
+                break
+            remaining = clamped_target - self._hand_scroll_offset_720p
+        return self._hand_scroll_offset_720p
+
+    def reset_hand_scroll(self, *, total_cards: int | None = None) -> float:
+        """将底部手牌栏向左滑回默认右端原点（``offset == 0.0``）。"""
+        if self._hand_scroll_offset_720p <= 1e-3:
+            self._hand_scroll_offset_720p = 0.0
+            return 0.0
+        est_cards = max(
+            int(total_cards or 0),
+            len(self._build_merged_visible_hand()),
+            self._hand_max_visible_slots + 2,
+        )
+        self.scroll_hand_bar_720p(0.0, total_cards=est_cards)
+        self._hand_scroll_offset_720p = 0.0
+        return 0.0
 
     def adapt_resolution_from_frame(self, frame: Any) -> bool:
         """若未显式指定或自适应，根据真实帧尺寸自适应设备宽高并同步 mapper（幂等）。"""
@@ -785,24 +958,108 @@ class PurePythonActionChannel:
 
             cap_fn = _wrapped_capture
 
+        n_cards = max(int(total_cards or 0), int(slot_idx) + 1, 1)
+        scrolled_this_deploy = False
+        if card_xy is None:
+            vis_rect = compute_hand_slot_rect_720p(
+                slot_idx,
+                n_cards,
+                scroll_offset_720p=self._hand_scroll_offset_720p,
+                max_visible_slots=self._hand_max_visible_slots,
+                clamp_to_screen=True,
+            )
+            raw_rect = compute_hand_slot_rect_720p(
+                slot_idx,
+                n_cards,
+                scroll_offset_720p=self._hand_scroll_offset_720p,
+                max_visible_slots=self._hand_max_visible_slots,
+                clamp_to_screen=False,
+            )
+            need_scroll = self._enable_hand_scroll and (
+                vis_rect[2] < self._hand_scroll_min_visible_w
+                or raw_rect[0] < 4.0
+                or (raw_rect[0] + raw_rect[2]) > HAND_BAR_RIGHT_X_720P + 4.0
+            )
+            if need_scroll and n_cards > self._hand_max_visible_slots:
+                step = compute_hand_slot_step_720p(
+                    n_cards, max_visible_slots=self._hand_max_visible_slots
+                )
+                unscrolled_x1 = HAND_BAR_RIGHT_X_720P - (int(slot_idx) + 1) * step
+                desired_offset = 36.0 - unscrolled_x1 if unscrolled_x1 < 36.0 else 0.0
+                prev_off = self._hand_scroll_offset_720p
+                self.scroll_hand_bar_720p(desired_offset, total_cards=n_cards)
+                scrolled_this_deploy = (
+                    abs(self._hand_scroll_offset_720p - prev_off) >= 1.0
+                )
+                # 若配置了抓帧函数，滚动后采一帧以同步设备分辨率（并供真机留痕）
+                if cap_fn is not None and not choose_facing:
+                    with contextlib.suppress(Exception):
+                        _ = cap_fn()
+                vis_rect = compute_hand_slot_rect_720p(
+                    slot_idx,
+                    n_cards,
+                    scroll_offset_720p=self._hand_scroll_offset_720p,
+                    max_visible_slots=self._hand_max_visible_slots,
+                    clamp_to_screen=True,
+                )
+                raw_rect = compute_hand_slot_rect_720p(
+                    slot_idx,
+                    n_cards,
+                    scroll_offset_720p=self._hand_scroll_offset_720p,
+                    max_visible_slots=self._hand_max_visible_slots,
+                    clamp_to_screen=False,
+                )
+            full_inside = raw_rect[0] >= 0 and (raw_rect[0] + raw_rect[2]) <= int(
+                HAND_BAR_RIGHT_X_720P
+            )
+            if full_inside:
+                card_xy = compute_hand_slot_center_720p(
+                    slot_idx,
+                    n_cards,
+                    scroll_offset_720p=self._hand_scroll_offset_720p,
+                    max_visible_slots=self._hand_max_visible_slots,
+                )
+            elif vis_rect[2] > 0:
+                card_xy = (
+                    float(vis_rect[0]) + 0.5 * float(vis_rect[2]),
+                    float(vis_rect[1]) + 0.5 * float(vis_rect[3]),
+                )
+            else:
+                card_xy = compute_hand_slot_center_720p(
+                    slot_idx,
+                    n_cards,
+                    scroll_offset_720p=self._hand_scroll_offset_720p,
+                    max_visible_slots=self._hand_max_visible_slots,
+                )
+
         direction = act.get("direction")
-        res = ctrl.deploy_operator_pure(
-            slot_idx,
-            row,
-            col,
-            direction if choose_facing else "NONE",
-            proj,
-            choose_facing=choose_facing,
-            capture_fn=cap_fn if choose_facing else None,
-            total_hand_cards=total_cards,
-            card_xy_720p=card_xy,
-            use_pause=self._use_pause_for_deploy,
-            already_paused=self._paused_hint,
-            resume_after_deploy=True,
-            abort_if_diamond_missing=bool(
-                choose_facing and cap_fn is not None and self._require_diamond_detection
-            ),
-        )
+        try:
+            res = ctrl.deploy_operator_pure(
+                slot_idx,
+                row,
+                col,
+                direction if choose_facing else "NONE",
+                proj,
+                choose_facing=choose_facing,
+                capture_fn=cap_fn if choose_facing else None,
+                total_hand_cards=total_cards,
+                card_xy_720p=card_xy,
+                use_pause=self._use_pause_for_deploy,
+                already_paused=self._paused_hint,
+                resume_after_deploy=True,
+                abort_if_diamond_missing=bool(
+                    choose_facing
+                    and cap_fn is not None
+                    and self._require_diamond_detection
+                ),
+            )
+        finally:
+            if (
+                self._hand_scroll_offset_720p > 1e-3
+                and self._reset_hand_scroll_after_deploy
+                and (scrolled_this_deploy or self._enable_hand_scroll)
+            ):
+                self.reset_hand_scroll(total_cards=n_cards)
         if res.get("aborted"):
             return False
 
@@ -823,8 +1080,17 @@ class PurePythonActionChannel:
             or v9_kind in ("token", "stage_token")
             or src_kind == "stage_token"
         ):
-            self._context_deployed_tokens.append(dep_record)
+            is_instant = bool(
+                act.get("instant_consume")
+                or (matched_card or {}).get("instant_consume")
+                or ent_id in INSTANT_CONSUME_TOKEN_IDS
+            )
+            if not is_instant:
+                self._context_deployed_tokens.append(dep_record)
             if matched_card is not None:
+                matched_card["used_cnt"] = (
+                    _valid_int(matched_card.get("used_cnt")) or 0
+                ) + 1
                 cur_cnt = _valid_int(matched_card.get("count"))
                 if cur_cnt is not None:
                     matched_card["count"] = max(0, cur_cnt - 1)
@@ -872,6 +1138,12 @@ class PurePythonActionChannel:
     ) -> None:
         """精确移除已撤退的单个在场实体，绝不误清空其他格子上的同名障碍箱/召唤物。"""
         if has_explicit_coords:
+            atype_r = str(act.get("type") or "")
+            v9_r = str(act.get("v9_kind") or "").strip().lower()
+            is_token_retreat = atype_r == "RetreatToken" or v9_r in (
+                "token",
+                "stage_token",
+            )
             removed_any = False
             for pool in (
                 self._context_deployed,
@@ -883,8 +1155,22 @@ class PurePythonActionChannel:
                     ir = _valid_int(item.get("row"))
                     ic = _valid_int(item.get("col"))
                     if ir is not None and ic is not None and ir == row and ic == col:
-                        removed_any = True
-                        continue
+                        item_id = str(
+                            item.get("token_id") or item.get("id") or ""
+                        ).strip()
+                        is_protected_plat = (
+                            pool is self._context_deployed_tokens
+                            and not is_token_retreat
+                            and (
+                                bool(item.get("is_water_platform"))
+                                or item.get("retreatable") is False
+                                or item_id in WATER_PLATFORM_TOKEN_IDS
+                                or item_id in NON_RETREATABLE_TOKEN_IDS
+                            )
+                        )
+                        if not is_protected_plat:
+                            removed_any = True
+                            continue
                     keep.append(item)
                 pool[:] = keep
             # 向后兼容：若台账中是无 row/col 的旧式干员条目，仅移除首个同名项

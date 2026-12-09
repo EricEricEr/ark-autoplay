@@ -12,7 +12,12 @@ from ark_core.perception import BattleCameraModel, TilePosLevel, TilePosProjecto
 from client.input import ArknightsTouchController, CoordinateMapper
 
 from bridge.loop_runner import HEARTBEAT_ACTION, make_channel
-from bridge.pure_action_channel import PurePythonActionChannel, parse_resolution_value
+from bridge.pure_action_channel import (
+    PurePythonActionChannel,
+    compute_hand_slot_center_720p,
+    compute_hand_slot_rect_720p,
+    parse_resolution_value,
+)
 
 
 class _SpyTouchBackend:
@@ -423,9 +428,7 @@ def test_pure_channel_resolution_cfg_and_720p_first_tick_no_split() -> None:
 
     proj = _make_projector_1_12()
     proj_720 = proj.scale_to_resolution(1280, 720)
-    exp_x, exp_y = proj_720.tile_to_pixel(
-        5, 7, side=True, calibrate_highland_drop=True
-    )
+    exp_x, exp_y = proj_720.tile_to_pixel(5, 7, side=True, calibrate_highland_drop=True)
     cx, cy = int(round(exp_x)), int(round(exp_y))
     wheel_720 = np.full((720, 1280, 3), 38, dtype=np.uint8)
     yy, xx = np.mgrid[cy - 40 : cy + 40, cx - 40 : cx + 40]
@@ -475,7 +478,12 @@ def test_pure_channel_resolution_cfg_and_720p_first_tick_no_split() -> None:
     # 4. 无显式分辨率的 720p 设备首拍 SpeedUp / Skill / Retreat 先自适应再下发
     drv_speed = _Drv720(f720_plain)
     ch_speed = make_channel(
-        "pure_touch", drv_speed, "1-12", 10.0, 10.0, projector=proj  # type: ignore[arg-type]
+        "pure_touch",
+        drv_speed,
+        "1-12",
+        10.0,
+        10.0,
+        projector=proj,  # type: ignore[arg-type]
     )
     assert isinstance(ch_speed, PurePythonActionChannel)
     assert ch_speed.push_actions([{"type": "SpeedUp"}]) is True
@@ -485,7 +493,12 @@ def test_pure_channel_resolution_cfg_and_720p_first_tick_no_split() -> None:
 
     drv_skill = _Drv720(f720_plain)
     ch_skill = make_channel(
-        "pure_touch", drv_skill, "1-12", 10.0, 10.0, projector=proj  # type: ignore[arg-type]
+        "pure_touch",
+        drv_skill,
+        "1-12",
+        10.0,
+        10.0,
+        projector=proj,  # type: ignore[arg-type]
     )
     assert isinstance(ch_skill, PurePythonActionChannel)
     assert (
@@ -500,7 +513,12 @@ def test_pure_channel_resolution_cfg_and_720p_first_tick_no_split() -> None:
 
     drv_retreat = _Drv720(f720_plain)
     ch_retreat = make_channel(
-        "pure_touch", drv_retreat, "1-12", 10.0, 10.0, projector=proj  # type: ignore[arg-type]
+        "pure_touch",
+        drv_retreat,
+        "1-12",
+        10.0,
+        10.0,
+        projector=proj,  # type: ignore[arg-type]
     )
     assert isinstance(ch_retreat, PurePythonActionChannel)
     assert (
@@ -570,9 +588,7 @@ def test_pure_channel_screencap_probe_failure_does_not_lock_adaptation() -> None
     # 3. Deploy 中首拍探针返回 None，二段抓帧获得 720p 轮盘帧后立即切换至 720p
     proj = _make_projector_1_12()
     proj_720 = proj.scale_to_resolution(1280, 720)
-    exp_x, exp_y = proj_720.tile_to_pixel(
-        5, 7, side=True, calibrate_highland_drop=True
-    )
+    exp_x, exp_y = proj_720.tile_to_pixel(5, 7, side=True, calibrate_highland_drop=True)
     cx, cy = int(round(exp_x)), int(round(exp_y))
     wheel_720 = np.full((720, 1280, 3), 38, dtype=np.uint8)
     yy, xx = np.mgrid[cy - 40 : cy + 40, cx - 40 : cx + 40]
@@ -696,3 +712,123 @@ def test_pure_channel_external_controller_inherits_mapper_and_parse_isascii() ->
         is False
     )
     assert cap_count["n"] == 3
+
+
+def test_compute_hand_slot_rect_720p_12_cards_and_left_scroll_deploy() -> None:
+    """校准 10/11/12 卡 720p 槽位坐标，并验证 ScrollRect 左滚取卡与自动复位。"""
+    # 1. 12 卡满屏（1-11 实测标定：单卡 1080p=160px -> 720p=106.67px，12 槽铺满 1280px）
+    expected_12_centers = [1280.0 - (i + 0.5) * (1280.0 / 12.0) for i in range(12)]
+    for slot_i, exp_cx in enumerate(expected_12_centers):
+        rx, ry, rw, rh = compute_hand_slot_rect_720p(slot_i, 12)
+        cx, cy = compute_hand_slot_center_720p(slot_i, 12)
+        assert (ry, rh) == (598, 118)
+        assert 106 <= rw <= 107
+        assert cx == pytest.approx(exp_cx, abs=0.01)
+        assert (rx + 0.5 * rw) == pytest.approx(exp_cx, abs=0.6)
+        assert cy == pytest.approx(657.0)
+
+    # 2. <=10 卡固定步长 178/1.5 = 118.67px，消除旧 102px 步长右偏错位
+    cx_slot9_10, _ = compute_hand_slot_center_720p(9, 10)
+    assert cx_slot9_10 == pytest.approx(1280.0 - 9.5 * (178.0 / 1.5), abs=0.05)
+
+    # 3. ScrollRect 模式 A：10 槽固定步长视口下部署 slot 10（夜刀）与 slot 11（巡林者）
+    spy = _SpyTouchBackend()
+    ctrl = ArknightsTouchController(
+        spy,
+        mapper=CoordinateMapper(1280, 720, 1280, 720),
+        sleep_fn=lambda _s: None,
+    )
+    squad_12 = [
+        "炎熔",
+        "史都华德",
+        "米格鲁",
+        "安赛尔",
+        "芙蓉",
+        "黑角",
+        "玫兰莎",
+        "杰西卡",
+        "芬",
+        "翎羽",
+        "夜刀",
+        "巡林者",
+    ]
+    # 未滚动时 slot 11 在 max_visible_slots=10 下完全位于左视口外 (w == 0)
+    unscrolled_r11 = compute_hand_slot_rect_720p(11, 12, max_visible_slots=10)
+    assert unscrolled_r11[2] == 0
+
+    ch_10 = PurePythonActionChannel(
+        "1-11",
+        controller=ctrl,
+        projector=BattleCameraModel.default_720p(rows=8, cols=11),
+        device_width=1280,
+        device_height=720,
+        use_pause_for_deploy=False,
+        require_diamond_detection=False,
+        hand_max_visible_slots=10,
+        enable_hand_scroll=True,
+        reset_hand_scroll_after_deploy=True,
+    )
+    ch_10.update_context({"hand": [{"name": nm} for nm in squad_12], "deployed": []})
+    assert (
+        ch_10.push_actions(
+            [
+                {
+                    "type": "Deploy",
+                    "name": "夜刀",
+                    "location": [3, 3],
+                    "direction": "Right",
+                }
+            ]
+        )
+        is True
+    )
+    # 顺序：手牌向右滚动 swipe -> 拖拽落格 swipe -> 二段朝向 swipe -> 手牌复位 swipe
+    swipes = [ev[1] for ev in spy.events if ev[0] == "swipe"]
+    assert len(swipes) == 4
+    # 第 1 条 swipe 为底部手牌栏 y≈657 向右水平拖动 (x2 > x1)
+    assert swipes[0][1] == 657 and swipes[0][3] == 657 and swipes[0][2] > swipes[0][0]
+    # 第 2 条 swipe 从滚入屏幕左侧可见区后的卡心拖向地图格
+    assert 40 <= swipes[1][0] <= 320 and swipes[1][1] == 657
+    # 第 4 条 swipe 为自动向左复位 (x2 < x1)，复位后偏移归零
+    assert swipes[3][1] == 657 and swipes[3][3] == 657 and swipes[3][2] < swipes[3][0]
+    assert ch_10.hand_scroll_offset_720p == pytest.approx(0.0)
+
+    # 4. ScrollRect 模式 B：默认 12 槽视口下 14 张混排手牌部署 slot 13 并自动复位
+    spy.events.clear()
+    ch_14 = PurePythonActionChannel(
+        "4-4",
+        controller=ctrl,
+        projector=BattleCameraModel.default_720p(rows=8, cols=11),
+        device_width=1280,
+        device_height=720,
+        use_pause_for_deploy=False,
+        require_diamond_detection=False,
+    )
+    ch_14.update_context(
+        {
+            "stage_tokens": [
+                {"id": "trap_001_crate", "name": "障碍物", "count": 2},
+                {"id": "trap_002_emp", "name": "干扰器", "count": 1},
+            ],
+            "hand": [{"name": nm} for nm in squad_12],
+            "deployed": [],
+        }
+    )
+    assert (
+        ch_14.push_actions(
+            [
+                {
+                    "type": "Deploy",
+                    "name": "巡林者",
+                    "location": [4, 5],
+                    "direction": "Right",
+                }
+            ]
+        )
+        is True
+    )
+    swipes_14 = [ev[1] for ev in spy.events if ev[0] == "swipe"]
+    assert len(swipes_14) == 4
+    assert swipes_14[0][2] > swipes_14[0][0]
+    assert swipes_14[3][2] < swipes_14[3][0]
+    assert ch_14.hand_scroll_offset_720p == pytest.approx(0.0)

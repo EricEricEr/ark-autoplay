@@ -311,6 +311,7 @@ class ArknightsTouchController:
         abort_if_diamond_missing: bool = False,
         diamond_retry_attempts: int = 1,
         diamond_retry_delay_ms: int = 120,
+        is_paused_fn: Callable[[], bool | None] | None = None,
     ) -> dict[str, Any]:
         """纯 Python 路径 A 部署原语（无 MAA 依赖）。
 
@@ -349,7 +350,12 @@ class ArknightsTouchController:
 
         paused_toggled = False
         try:
-            if use_pause and not already_paused:
+            eff_already_paused = bool(already_paused)
+            if use_pause and is_paused_fn is not None:
+                live_paused = is_paused_fn()
+                if isinstance(live_paused, bool):
+                    eff_already_paused = live_paused
+            if use_pause and not eff_already_paused:
                 self.toggle_pause()
                 paused_toggled = True
                 if pause_settle_ms > 0:

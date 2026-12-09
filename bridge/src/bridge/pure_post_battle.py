@@ -1135,9 +1135,11 @@ def run_standalone_pure_combat(
     no_state_timeout_ticks: int = 120,
     max_model_actions: int = 256,
     verify_deploy_dp: bool = True,
-    use_pause_for_deploy: bool = True,
+    use_pause_for_deploy: bool = False,
     require_diamond_detection: bool = True,
     skip_pre_battle_avg: bool = True,
+    hand_bar_recognizer: Any | None = None,
+    avatar_dirs: Sequence[str | Path] | None = None,
     steady_frame_callback: Callable[..., None] | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -1347,6 +1349,13 @@ def run_standalone_pure_combat(
             clock=clock,
             sleep_fn=sleep_fn,
         )
+        eff_hand_bar = hand_bar_recognizer
+        if eff_hand_bar is None and avatar_dirs is not None:
+            from ark_core.perception.hand_bar import (  # noqa: PLC0415
+                VisualHandBarRecognizer,
+            )
+
+            eff_hand_bar = VisualHandBarRecognizer(avatar_dirs=avatar_dirs)
         wrapped_policy = _CallablePolicyWrapper(policy_fn)
         loop_stats = battle_decision_loop(
             channel=channel,
@@ -1357,6 +1366,7 @@ def run_standalone_pure_combat(
             clock=clock,
             stage_meta=norm_meta,
             skill_ready_detector=skill_det,
+            hand_bar_recognizer=eff_hand_bar,
         )
         ticks = loop_stats.ticks
         actions_sent = loop_stats.actions_sent

@@ -11,11 +11,16 @@ import pytest
 import torch
 from ark_core.export import (
     UNIFIED_ONNX_OUTPUT_NAMES,
+    UNIFIED_V10_4_ONNX_INPUT_NAMES,
     build_ort_feed,
+    compute_head_metrics,
     create_ort_session,
+    data_dict_to_v10_4_wrapper_tuple,
     export_unified_policy_to_onnx,
+    export_v10_4_policy_to_onnx,
     quantize_and_evaluate,
 )
+from ark_core.export.to_onnx import _onnx_export_compat
 from ark_core.perception import BattleCameraModel, HudRecognizer
 
 from client.input import ArknightsTouchController, CoordinateMapper, NemuTouchBackend
@@ -299,3 +304,399 @@ def test_client_onnx_runtime_and_controller_offline_loop(tmp_path: Path) -> None
     rec = HudRecognizer()
     rec.reset()
     assert rec.leak_detected is False
+
+
+def test_v10_4_input_contract_and_runtime_standalone(tmp_path: Path) -> None:
+    """无私有仓依赖单元测试：校验 v10_4 输入契约别名/默认值与客户端运行时自动识别。"""
+    assert len(UNIFIED_V10_4_ONNX_INPUT_NAMES) == 52
+    assert UNIFIED_V10_4_ONNX_INPUT_NAMES[:23] != ()
+
+    b, h, w, s_len = 2, 4, 6, 4
+    c_len = h * w
+    rr = torch.arange(c_len) // w
+    cc = torch.arange(c_len) % w
+    sample: dict[str, object] = {
+        "cells": torch.randn(b, c_len, 37),
+        "cell_mask": torch.ones(b, c_len, dtype=torch.bool),
+        "roster": torch.randn(b, s_len, 205),
+        "roster_mask": torch.ones(b, s_len, dtype=torch.bool),
+        "squad_position": torch.zeros(b, s_len, 3),
+        "state": torch.randn(b, 36),
+        "pair": torch.randn(b, c_len, 10),
+        "legal": torch.ones(b, c_len, dtype=torch.bool),
+        "operator": torch.randn(b, 205),
+        "timing_operator": torch.randn(b, 205),
+        "grid_index": torch.arange(c_len)[None, :].expand(b, -1),
+        "grid_hw": (h, w),
+        "cell_rc": torch.stack((rr, cc), dim=-1)[None, :].expand(b, -1, -1),
+        "ray_neighbors": torch.full((b, c_len, 4, 3), c_len, dtype=torch.long),
+        "slot_cell": torch.full((b, s_len), -1, dtype=torch.long),
+        "slot_dir": torch.full((b, s_len), -1, dtype=torch.long),
+        "deploy_recency": torch.zeros(b, c_len),
+        "roster_ids": torch.ones(b, s_len, dtype=torch.long),  # 2D 自动补第 3 维
+        "timing_ids": torch.ones(b, dtype=torch.long),  # 1D 自动补第 2 维
+        "range_id": torch.zeros(b, dtype=torch.long),
+        "roster_range_id": torch.zeros(b, s_len, dtype=torch.long),
+        "chirality": torch.zeros(b, dtype=torch.long),
+        "dyn_state": torch.randn(b, 12),
+        "slot_dyn": torch.randn(b, s_len, 8),
+        "loadout_feats": torch.randn(b, s_len, 293),  # 别名自动映射到 roster_loadout
+        "op_loadout": torch.randn(b, 293),  # 自动回退到 timing_loadout
+        "skill_range_id": torch.zeros(b, dtype=torch.long),
+        "roster_skill_range_id": torch.zeros(b, s_len, dtype=torch.long),
+        "combat_flags": torch.zeros(b, 6),
+        "roster_combat_flags": torch.zeros(b, s_len, 6),
+        "v8_cell_extras": torch.zeros(b, c_len, 20),
+        "v8_stage_vec": torch.zeros(b, 18),
+        "roster_v8_mech": torch.zeros(b, s_len, 16),
+        "op_v8_mech": torch.zeros(b, 16),
+        "roster_v8_matchup": torch.zeros(b, s_len, 14),
+        "op_v8_matchup": torch.zeros(b, 14),
+        "v9_cell_extras": torch.zeros(b, c_len, 14),
+        "v9_stage_vec": torch.zeros(b, 12),
+        "roster_v9_slot": torch.zeros(b, s_len, 36),
+        "op_v9_slot": torch.zeros(b, 36),
+        # 故意省略 coarse_* / episodic_* / has_stage_crates，校验默认张量补齐
+    }
+    tup = data_dict_to_v10_4_wrapper_tuple(sample)
+    assert len(tup) == len(UNIFIED_V10_4_ONNX_INPUT_NAMES)
+    idx_rids = UNIFIED_V10_4_ONNX_INPUT_NAMES.index("roster_ids")
+    idx_tids = UNIFIED_V10_4_ONNX_INPUT_NAMES.index("timing_ids")
+    idx_rec = UNIFIED_V10_4_ONNX_INPUT_NAMES.index("recent_summary")
+    idx_crates = UNIFIED_V10_4_ONNX_INPUT_NAMES.index("has_stage_crates")
+    assert tup[idx_rids].shape == (b, s_len, 1)
+    assert tup[idx_tids].shape == (b, 1)
+    assert float(tup[idx_rec][0, 7].item()) == 1.0
+    assert tup[idx_crates].shape == (b,) and tup[idx_crates].dtype == torch.bool
+
+    # 构造纯 PyTorch stub 导出最小 v10_4 ONNX 模型，验证 OnnxUnifiedPolicyRunner 自动识别 v10_4
+    class _MiniV104Stub(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.act = torch.nn.Linear(37, 4)
+            self.op = torch.nn.Linear(205, 1)
+            self.cell = torch.nn.Linear(4, 1)
+
+        def forward(
+            self,
+            cells: torch.Tensor,
+            roster: torch.Tensor,
+            coarse_vis_grid: torch.Tensor,
+        ) -> tuple[torch.Tensor, ...]:
+            bs = cells.shape[0]
+            act = self.act(cells.mean(dim=1))
+            op = self.op(roster).squeeze(-1)
+            cell = self.cell(coarse_vis_grid).squeeze(-1)
+            return (
+                act,
+                op,
+                cell,
+                cell * 0.5,
+                torch.zeros(bs, 4),
+                torch.zeros(bs, 3),
+                torch.ones(bs, 3),
+            )
+
+    stub_onnx = tmp_path / "mini_v10_4.onnx"
+    with torch.inference_mode(), _onnx_export_compat():
+        torch.onnx.export(
+            _MiniV104Stub().eval(),
+            (sample["cells"], sample["roster"], torch.zeros(b, c_len, 4)),
+            str(stub_onnx),
+            opset_version=17,
+            input_names=["cells", "roster", "coarse_vis_grid"],
+            output_names=list(UNIFIED_ONNX_OUTPUT_NAMES),
+            dynamic_axes={"cells": {0: "batch"}, "roster": {0: "batch", 1: "squad"}},
+            dynamo=False,
+        )
+    runner = OnnxUnifiedPolicyRunner(stub_onnx, intra_op_num_threads=2, inter_op_num_threads=1)
+    assert runner.is_v10_4 is True
+    assert runner.model_variant == "v10_4"
+    np_sample = {
+        "cells": sample["cells"].numpy(),  # type: ignore[union-attr]
+        "roster": sample["roster"].numpy(),  # type: ignore[union-attr]
+    }
+    raw_out = runner.infer_raw(np_sample)
+    assert raw_out["action"].shape == (b, 4)
+    assert raw_out["operator"].shape == (b, s_len)
+    dec = runner.infer(np_sample)
+    assert dec.action_type in ("deploy", "skill", "retreat", "wait")
+
+
+def _load_v10_4_policy_and_regimes(
+    *, seed: int = 123
+) -> tuple[torch.nn.Module, dict[str, dict[str, object]]]:
+    private_dir = _resolve_optional_path("ARK_PRIVATE_DIR")
+    battle_data = _resolve_optional_path("ARK_BATTLE_DATA")
+    if (
+        private_dir is None
+        or battle_data is None
+        or not private_dir.is_dir()
+        or not battle_data.is_file()
+    ):
+        pytest.skip(
+            "未配置 ARK_PRIVATE_DIR / ARK_BATTLE_DATA，跳过 UnifiedTacticalPolicyV10_4 跨仓导出测试"
+        )
+    if str(private_dir) not in sys.path:
+        sys.path.insert(0, str(private_dir))
+
+    up_features = pytest.importorskip("unified_policy.features")
+    up_v10 = pytest.importorskip("unified_policy.v10_model")
+    offsets, valid, char_ranges, _ = up_features.build_elite_chirality_range_tables(battle_data)
+    rid_yuki = int(char_ranges["char_118_yuki"][2])
+
+    torch.manual_seed(seed)
+    model = up_v10.UnifiedTacticalPolicyV10_4(
+        num_ranges=int(offsets.shape[0]),
+        width=96,
+        heads=6,
+        map_layers=2,
+        cross_layers=1,
+        legal_layers=2,
+        squad_layers=(1, 1, 1),
+        dropout=0.0,
+        eval_max_legal=24,
+        include_aux_heads=False,
+        range_offsets=torch.from_numpy(offsets),
+        range_valid=torch.from_numpy(valid),
+    ).eval()
+    # 让零初始化适配器有非零权重以实际检出任何分支固化缺陷
+    with torch.no_grad():
+        adapters = (
+            model.v10_mech_adapter,
+            model.dual_timescale_memory,
+            model.universal_vision_adapter,
+        )
+        for p_mod in adapters:
+            if p_mod is not None:
+                for p in p_mod.parameters():
+                    p.add_(torch.randn_like(p) * 0.05)
+
+    h, w = 8, 12
+    c_len = h * w
+    rr = torch.arange(c_len) // w
+    cc = torch.arange(c_len) % w
+    ray = torch.full((1, c_len, 4, 3), c_len, dtype=torch.long)
+    for d_idx, (dr, dc) in enumerate(((0, 1), (1, 0), (0, -1), (-1, 0))):
+        for step in range(1, 4):
+            nr, nc = rr + dr * step, cc + dc * step
+            ok = (nr >= 0) & (nr < h) & (nc >= 0) & (nc < w)
+            ray[0, :, d_idx, step - 1] = torch.where(ok, nr * w + nc, c_len)
+
+    def _build_regime(
+        s: int,
+        *,
+        s_len: int = 12,
+        deployed_cnt: int = 3,
+        virt_cnt: int = 0,
+        with_memory: bool = False,
+        legal_cnt: int = 40,
+        mask_last_row: bool = False,
+    ) -> dict[str, object]:
+        g = torch.Generator().manual_seed(s)
+        tot_s = s_len + virt_cnt
+        cell_mask = torch.ones(1, c_len, dtype=torch.bool)
+        if mask_last_row:
+            cell_mask[0, -w:] = False
+        cells = torch.randn(1, c_len, 37, generator=g) * 0.25
+        cells[0, :, 10] = ((rr >= 2) & (rr <= 5)).float()
+        cells[0, :, 11] = ((rr == 3) | (rr == 4)).float()
+        cells[0, :, 23] = 0.0
+        legal = torch.zeros(1, c_len, dtype=torch.bool)
+        if legal_cnt > 0:
+            legal[0, :legal_cnt] = True
+        legal = legal & cell_mask
+
+        roster = torch.randn(1, tot_s, 205, generator=g) * 0.2
+        roster[:, :6, 8] = 1.0
+        roster[:, 6:s_len, 9] = 1.0
+        roster[:, :6, 11] = 1.0
+        slot_cell = torch.full((1, tot_s), -1, dtype=torch.long)
+        slot_dir = torch.full((1, tot_s), -1, dtype=torch.long)
+        sq_pos = torch.zeros(1, tot_s, 3)
+        for idx_d in range(deployed_cnt):
+            dc = [12, 25, 38, 41][idx_d]
+            slot_cell[0, idx_d] = dc
+            slot_dir[0, idx_d] = idx_d % 4
+            cells[0, dc, 23] = 1.0
+            sq_pos[0, idx_d, 0] = 1.0
+            sq_pos[0, idx_d, 1] = float(dc // w) / max(1, h - 1)
+            sq_pos[0, idx_d, 2] = float(dc % w) / max(1, w - 1)
+
+        r_v9 = torch.zeros(1, tot_s, 36)
+        v9_ce = torch.zeros(1, c_len, 14)
+        v9_sv = torch.zeros(1, 12)
+        if virt_cnt > 0:
+            r_v9[:, s_len:, 0] = 1.0
+            r_v9[:, s_len:, 19] = 1.0
+            v9_ce = torch.rand(1, c_len, 14, generator=g) * 0.4
+            v9_sv = torch.rand(1, 12, generator=g) * 0.4
+
+        ep_tok = torch.zeros(1, 16, 16)
+        ep_msk = torch.zeros(1, 16, dtype=torch.bool)
+        rec_sum = torch.zeros(1, 8)
+        rec_sum[:, 7] = 1.0
+        if with_memory:
+            ep_tok[0, :4] = torch.rand(4, 16, generator=g)
+            ep_msk[0, :4] = True
+            rec_sum[0] = torch.tensor([0.3, 0.2, 0.4, 0.1, 0.2, 0.25, 0.5, 0.5])
+
+        sel_idx = s_len if virt_cnt > 0 else 2
+        r_lo = torch.randn(1, tot_s, 293, generator=g) * 0.1
+        r_lo[:, :, 290:292] = 0.0
+        r_cf = torch.zeros(1, tot_s, 6)
+        r_v8_m = torch.zeros(1, tot_s, 16)
+        r_v8_mat = torch.zeros(1, tot_s, 14)
+        c_hp = torch.zeros(1, tot_s, 2)
+        c_hp[..., 0] = 1.0
+        sk_act = torch.zeros(1, tot_s, 1)
+        if deployed_cnt > 0:
+            c_hp[0, 0, 0] = 0.5
+            sk_act[0, 0, 0] = 1.0
+
+        return {
+            "cells": cells,
+            "cell_mask": cell_mask,
+            "roster": roster,
+            "roster_mask": torch.ones(1, tot_s, dtype=torch.bool),
+            "squad_position": sq_pos,
+            "state": torch.randn(1, 36, generator=g) * 0.15,
+            "pair": torch.rand(1, c_len, 10, generator=g),
+            "legal": legal,
+            "operator": roster[:, sel_idx, :],
+            "timing_operator": roster[:, sel_idx, :],
+            "grid_index": torch.arange(c_len)[None, :],
+            "grid_hw": (h, w),
+            "cell_rc": torch.stack((rr, cc), dim=-1)[None, :],
+            "ray_neighbors": ray,
+            "slot_cell": slot_cell,
+            "slot_dir": slot_dir,
+            "deploy_recency": torch.zeros(1, c_len),
+            "roster_ids": torch.arange(1, tot_s + 1)[None, :, None],
+            "timing_ids": torch.tensor([[1]]),
+            "range_id": torch.tensor([0 if virt_cnt > 0 else rid_yuki]),
+            "roster_range_id": torch.full((1, tot_s), rid_yuki, dtype=torch.long),
+            "chirality": torch.tensor([0]),
+            "dyn_state": torch.randn(1, 12, generator=g) * 0.2,
+            "slot_dyn": torch.rand(1, tot_s, 8, generator=g),
+            "roster_loadout": r_lo,
+            "op_loadout": r_lo[:, sel_idx, :],
+            "timing_loadout": r_lo[:, sel_idx, :],
+            "skill_range_id": torch.tensor([0 if virt_cnt > 0 else rid_yuki]),
+            "roster_skill_range_id": torch.full((1, tot_s), rid_yuki, dtype=torch.long),
+            "combat_flags": r_cf[:, sel_idx, :],
+            "roster_combat_flags": r_cf,
+            "v8_cell_extras": torch.randn(1, c_len, 20, generator=g) * 0.1,
+            "v8_stage_vec": torch.randn(1, 18, generator=g) * 0.1,
+            "roster_v8_mech": r_v8_m,
+            "op_v8_mech": r_v8_m[:, sel_idx, :],
+            "timing_v8_mech": r_v8_m[:, sel_idx, :],
+            "roster_v8_matchup": r_v8_mat,
+            "op_v8_matchup": r_v8_mat[:, sel_idx, :],
+            "timing_v8_matchup": r_v8_mat[:, sel_idx, :],
+            "v9_cell_extras": v9_ce,
+            "v9_stage_vec": v9_sv,
+            "roster_v9_slot": r_v9,
+            "op_v9_slot": r_v9[:, sel_idx, :],
+            "timing_v9_slot": r_v9[:, sel_idx, :],
+            "coarse_vis_grid": torch.rand(1, c_len, 4, generator=g) * cell_mask[..., None].float(),
+            "coarse_ally_hp": c_hp,
+            "op_coarse_ally_hp": c_hp[:, sel_idx, :],
+            "ally_skill_active": sk_act,
+            "op_skill_active": sk_act[:, sel_idx, :],
+            "episodic_tokens": ep_tok,
+            "episodic_mask": ep_msk,
+            "recent_summary": rec_sum,
+            "has_stage_crates": torch.tensor([virt_cnt > 0], dtype=torch.bool),
+            "max_legal": 24,
+        }
+
+    s_a = _build_regime(201, deployed_cnt=3, virt_cnt=0, with_memory=False)
+    s_b = _build_regime(202, deployed_cnt=0, virt_cnt=0, with_memory=False)
+    s_c = _build_regime(203, deployed_cnt=2, virt_cnt=2, with_memory=False)
+    s_d = _build_regime(204, deployed_cnt=3, virt_cnt=0, with_memory=True)
+    s_sparse = _build_regime(
+        205, deployed_cnt=2, virt_cnt=0, with_memory=True, legal_cnt=6, mask_last_row=True
+    )
+    s_b2 = {
+        k: (
+            torch.cat((v, s_sparse[k]), dim=0)  # type: ignore[arg-type]
+            if isinstance(v, torch.Tensor)
+            else v
+        )
+        for k, v in s_a.items()
+    }
+    return model, {
+        "regular": s_a,
+        "empty": s_b,
+        "virtual": s_c,
+        "memory": s_d,
+        "sparse_b1": s_sparse,
+        "dynamic_b2": s_b2,
+    }
+
+
+def test_v10_4_cross_regime_onnx_export_and_quantization(tmp_path: Path) -> None:
+    """跨仓集成测试：单份 v10_4 FP32 ONNX 在 5 类工况全通、4 核 CPU 延迟达标并兼容量化。"""
+    torch.set_num_threads(4)
+    model, regimes = _load_v10_4_policy_and_regimes(seed=123)
+    fp32_path = tmp_path / "v10_4_fp32.onnx"
+
+    rep = export_v10_4_policy_to_onnx(
+        model,
+        regimes["regular"],
+        fp32_path,
+        max_legal=24,
+        dynamic_batch=True,
+        dynamic_squad=True,
+        intra_op_num_threads=4,
+        inter_op_num_threads=1,
+        benchmark_runs=40,
+        max_fp32_diff_threshold=1e-4,
+    )
+    assert fp32_path.is_file()
+    assert rep.latency.median_ms < 200.0
+
+    sess = create_ort_session(fp32_path, intra_op_num_threads=4, inter_op_num_threads=1)
+    for r_name, sample in regimes.items():
+        feed = build_ort_feed(sess, sample)
+        ort_out = dict(
+            zip(
+                UNIFIED_ONNX_OUTPUT_NAMES,
+                sess.run(list(UNIFIED_ONNX_OUTPUT_NAMES), feed),
+                strict=True,
+            )
+        )
+        with torch.inference_mode():
+            pt_out = model(sample)
+        metrics = compute_head_metrics(pt_out, ort_out, UNIFIED_ONNX_OUTPUT_NAMES)
+        for h_name, hm in metrics.items():
+            assert hm.max_abs_diff < 1e-4, f"{r_name}/{h_name} max_abs={hm.max_abs_diff}"
+            assert hm.cosine_similarity >= 0.9999, f"{r_name}/{h_name} cos={hm.cosine_similarity}"
+
+    q_path = tmp_path / "v10_4_dyn_int8.onnx"
+    q_rep = quantize_and_evaluate(
+        fp32_path,
+        q_path,
+        regimes["regular"],
+        mode="dynamic_int8",
+        policy=model,
+        intra_op_num_threads=4,
+        inter_op_num_threads=1,
+        benchmark_runs=20,
+    )
+    assert q_path.is_file()
+    assert q_rep.quantized_layers >= 40
+    assert q_rep.pytorch_vs_quantized is not None
+    assert min(v.cosine_similarity for v in q_rep.pytorch_vs_quantized.values()) >= 0.98
+
+    runner = OnnxUnifiedPolicyRunner(fp32_path, intra_op_num_threads=4, inter_op_num_threads=1)
+    assert runner.is_v10_4 is True
+    np_reg = {
+        k: v.detach().cpu().numpy() if isinstance(v, torch.Tensor) else v
+        for k, v in regimes["regular"].items()
+    }
+    runner.warmup(np_reg, runs=2)
+    dec = runner.infer(np_reg, legal_cell_mask=np.asarray(np_reg["legal"])[0])
+    assert dec.action_type in ("deploy", "skill", "retreat", "wait")
+    assert dec.latency_ms < 200.0

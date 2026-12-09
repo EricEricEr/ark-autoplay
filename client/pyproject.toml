@@ -6,14 +6,24 @@ description = "Arknights Autoplay 玩家端客户端（MuMu 模拟器录屏 + �
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "ark-core",
+    "numpy>=2.0",
     "onnxruntime",
+    "pillow>=10.3",
+    "pyyaml>=6.0",
 ]
+
+[project.scripts]
+ark-client = "client.ui.app:main"
 
 [dependency-groups]
 dev = [
     "pytest>=8.0",
     "ruff>=0.8.0",
     "pyright>=1.1.390",
+]
+build = [
+    "pyinstaller>=6.10",
 ]
 
 [build-system]

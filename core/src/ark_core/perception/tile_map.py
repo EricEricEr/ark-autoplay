@@ -615,9 +615,7 @@ class TilePosLevel:
             kr: list[str] = []
             for c in range(cols):
                 item = (
-                    row_items[c]
-                    if c < len(row_items) and isinstance(row_items[c], Mapping)
-                    else {}
+                    row_items[c] if c < len(row_items) and isinstance(row_items[c], Mapping) else {}
                 )
                 hr.append(int(item.get("heightType", 0)))
                 br.append(int(item.get("buildableType", 0)))
@@ -745,6 +743,7 @@ class TilePosProjector:
         self.width = int(width)
         self.height = int(height)
         self.highland_y_offset_720p = float(highland_y_offset_720p)
+        self._cam_mat_cache: dict[tuple[Any, ...], np.ndarray] = {}
 
     def scale_to_resolution(self, width: int, height: int) -> TilePosProjector:
         """返回适配新分辨率的投影器实例。"""
@@ -772,6 +771,10 @@ class TilePosProjector:
         far_c: float = 1000.0,
         near_c: float = 0.3,
     ) -> np.ndarray:
+        cache_key = (pos, side, fov_2_y_deg, far_c, near_c)
+        cached = self._cam_mat_cache.get(cache_key)
+        if cached is not None:
+            return cached
         deg = math.pi / 180.0
         euler_0 = (10.0 * deg) if side else 0.0
         euler_1 = 30.0 * deg
@@ -824,7 +827,9 @@ class TilePosProjector:
             ],
             dtype=np.float64,
         )
-        return proj @ matrix_x @ matrix_y @ translate
+        res = proj @ matrix_x @ matrix_y @ translate
+        self._cam_mat_cache[cache_key] = res
+        return res
 
     def world_to_pixel(
         self,
@@ -843,10 +848,15 @@ class TilePosProjector:
             base_pos[2] + float(offset[2]),
         )
         mat = self._camera_matrix(pos_cam, side=side)
-        clip = mat @ np.array([float(x_w), float(y_w), float(z_w), 1.0], dtype=np.float64)
-        w = float(clip[3]) if abs(float(clip[3])) > 1e-12 else 1e-12
-        ndc_x = float(clip[0]) / w
-        ndc_y = float(clip[1]) / w
+        xw = float(x_w)
+        yw = float(y_w)
+        zw = float(z_w)
+        c0 = float(mat[0, 0] * xw + mat[0, 1] * yw + mat[0, 2] * zw + mat[0, 3])
+        c1 = float(mat[1, 0] * xw + mat[1, 1] * yw + mat[1, 2] * zw + mat[1, 3])
+        c3 = float(mat[3, 0] * xw + mat[3, 1] * yw + mat[3, 2] * zw + mat[3, 3])
+        w = c3 if abs(c3) > 1e-12 else 1e-12
+        ndc_x = c0 / w
+        ndc_y = c1 / w
         u = (ndc_x + 1.0) * 0.5 * float(self.width)
         v = (1.0 - ndc_y) * 0.5 * float(self.height)
         return float(u), float(v)
@@ -920,8 +930,10 @@ def _box_sum_integral(mask: np.ndarray, radius: int) -> np.ndarray:
     """纯 numpy 积分图滑窗求 `[y-r, y+r] x [x-r, x+r]` 区域和。"""
     h, w = mask.shape
     r = max(1, int(radius))
-    ii = np.pad(mask.astype(np.int32), ((1, 0), (1, 0)), mode="constant").cumsum(axis=0).cumsum(
-        axis=1
+    ii = (
+        np.pad(mask.astype(np.int32), ((1, 0), (1, 0)), mode="constant")
+        .cumsum(axis=0)
+        .cumsum(axis=1)
     )
     ys = np.arange(h)
     xs = np.arange(w)
@@ -929,9 +941,12 @@ def _box_sum_integral(mask: np.ndarray, radius: int) -> np.ndarray:
     y2 = np.clip(ys + r + 1, 0, h)
     x1 = np.clip(xs - r, 0, w)
     x2 = np.clip(xs + r + 1, 0, w)
-    return ii[y2[:, None], x2[None, :]] - ii[y1[:, None], x2[None, :]] - ii[
-        y2[:, None], x1[None, :]
-    ] + ii[y1[:, None], x1[None, :]]
+    return (
+        ii[y2[:, None], x2[None, :]]
+        - ii[y1[:, None], x2[None, :]]
+        - ii[y2[:, None], x1[None, :]]
+        + ii[y1[:, None], x1[None, :]]
+    )
 
 
 def _detect_direction_wheel_roi(
@@ -1094,14 +1109,7 @@ def _detect_orange_cluster_roi(
 
     p = sub_rgb.astype(np.int32)
     r, g, b = p[..., 0], p[..., 1], p[..., 2]
-    orange = (
-        sub_valid
-        & (r > 190)
-        & (g >= 75)
-        & (g <= 180)
-        & (b < 60)
-        & ((r - g) >= 40)
-    )
+    orange = sub_valid & (r > 190) & (g >= 75) & (g <= 180) & (b < 60) & ((r - g) >= 40)
     min_cluster_px = max(80, int(round(180 * sx * sy)))
     total_orange = int(orange.sum())
     if total_orange < min_cluster_px:
@@ -1186,9 +1194,7 @@ def _detect_orange_cluster_roi(
         pad_y = min(45.0 * sy, 0.25 * float(bbox_h))
         ax = min(max(float(expected_xy[0]), float(x1) + pad_x), float(x2) - pad_x)
         ay = min(max(float(expected_xy[1]), float(y1) + pad_y), float(y2) - pad_y)
-        local_sel = (np.abs(gx_coords - ax) <= 80.0 * sx) & (
-            np.abs(gy_coords - ay) <= 80.0 * sy
-        )
+        local_sel = (np.abs(gx_coords - ax) <= 80.0 * sx) & (np.abs(gy_coords - ay) <= 80.0 * sy)
         if int(local_sel.sum()) >= max(60, min_cluster_px // 2):
             cx = float(gx_coords[local_sel].mean())
             cy = float(gy_coords[local_sel].mean())
@@ -1294,7 +1300,9 @@ def detect_deploy_diamond_center(
 
     valid_mask = np.zeros((h_img, w_img), dtype=bool)
     valid_mask[:bottom_cut, left_cut:w_img] = True
-    # 屏蔽右上角 1X/2X 倍速与暂停 HUD 按钮干扰（防止橙色 2X 按钮被误认为高亮格）
+    # 屏蔽顶栏 HUD 条（含中央橙色 ENEMY 准星徽标 y≈46@1080p）与右上角 1X/2X 倍速及暂停按钮
+    top_hud_y = int(round(0.085 * h_img))
+    valid_mask[:top_hud_y, :] = False
     hud_x = int(round(0.80 * w_img))
     hud_y = int(round(0.13 * h_img))
     valid_mask[:hud_y, hud_x:] = False
@@ -1308,18 +1316,19 @@ def detect_deploy_diamond_center(
         else:
             lx1 = max(left_cut, int(round(ex - 140.0 * sx)))
         lx2 = min(w_img, int(round(ex + 380.0 * sx)))
-        ly1 = max(0, int(round(ey - 180.0 * sy)))
+        ly1 = max(top_hud_y, int(round(ey - 180.0 * sy)))
         ly2 = min(bottom_cut, int(round(ey + 180.0 * sy)))
         if lx2 > lx1 and ly2 > ly1:
             if lx1 < left_cut:
                 local_valid_mask = np.zeros((h_img, w_img), dtype=bool)
                 local_valid_mask[ly1:ly2, lx1:lx2] = True
+                local_valid_mask[:top_hud_y, :] = False
                 local_valid_mask[:hud_y, hud_x:] = False
                 win_mask = local_valid_mask
             else:
                 win_mask = valid_mask
             search_windows.append((lx1, ly1, lx2, ly2, win_mask))
-    search_windows.append((left_cut, 0, w_img, bottom_cut, valid_mask))
+    search_windows.append((left_cut, top_hud_y, w_img, bottom_cut, valid_mask))
 
     # Stage A: 优先全窗口排查四向白箭头轮盘
     for wx1, wy1, wx2, wy2, _ in search_windows:
@@ -1336,24 +1345,26 @@ def detect_deploy_diamond_center(
         if wheel is not None:
             return wheel
 
-    # Stage B: 回退至橙黑高亮主簇中心
-    for wx1, wy1, wx2, wy2, win_mask in search_windows:
-        cluster = _detect_orange_cluster_roi(
-            rgb,
-            win_mask,
-            wx1,
-            wy1,
-            wx2,
-            wy2,
-            sx=sx,
-            sy=sy,
-            expected_xy=exp_frame_xy,
-        )
-        if cluster is not None:
-            return cluster
-
-    # Stage C: 暂停态纯白 45° 大菱形外框兜底（仅当提供 expected_xy 时启用）
+    # 当提供 expected_xy 时：先在局部窗口排查橙黑高亮主簇，未命中时优先排查暂停态纯白 45° 大菱形，
+    # 防止远处无关角色脚下橙圈抢断真实的暂停白菱形检测。
     if exp_frame_xy is not None:
+        ex, ey = exp_frame_xy
+        if len(search_windows) > 1:
+            lx1, ly1, lx2, ly2, lmask = search_windows[0]
+            local_cluster = _detect_orange_cluster_roi(
+                rgb,
+                lmask,
+                lx1,
+                ly1,
+                lx2,
+                ly2,
+                sx=sx,
+                sy=sy,
+                expected_xy=exp_frame_xy,
+            )
+            if local_cluster is not None:
+                return local_cluster
+
         pause_diamond = _detect_pause_white_diamond_roi(
             rgb,
             sx=sx,
@@ -1364,5 +1375,40 @@ def detect_deploy_diamond_center(
         )
         if pause_diamond is not None:
             return pause_diamond
+
+        gx1, gy1, gx2, gy2, gmask = search_windows[-1]
+        global_cluster = _detect_orange_cluster_roi(
+            rgb,
+            gmask,
+            gx1,
+            gy1,
+            gx2,
+            gy2,
+            sx=sx,
+            sy=sy,
+            expected_xy=exp_frame_xy,
+        )
+        if global_cluster is not None:
+            dx = global_cluster.center_xy[0] - ex
+            dy = global_cluster.center_xy[1] - ey
+            if -220.0 * sx <= dx <= 420.0 * sx and abs(dy) <= 240.0 * sy:
+                return global_cluster
+        return None
+
+    # 未提供 expected_xy 时：回退全窗口橙黑高亮主簇中心
+    for wx1, wy1, wx2, wy2, win_mask in search_windows:
+        cluster = _detect_orange_cluster_roi(
+            rgb,
+            win_mask,
+            wx1,
+            wy1,
+            wx2,
+            wy2,
+            sx=sx,
+            sy=sy,
+            expected_xy=None,
+        )
+        if cluster is not None:
+            return cluster
 
     return None

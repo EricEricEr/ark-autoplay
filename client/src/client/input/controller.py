@@ -128,10 +128,30 @@ class TacticalHudLayout720p:
     direction_drag_distance_px: int = 170
 
     def card_center(self, slot_index: int, total_hand_cards: int | None = None) -> tuple[int, int]:
-        """计算手牌槽位中心（默认从右侧第 0 槽向左递增，>12 张混排卡时自适应压缩步长）。"""
+        """计算手牌槽位中心（从右侧第 0 槽向左递增，默认对齐 2.7.91 实测 1~12 卡几何中心）。"""
         idx = max(0, int(slot_index))
         if total_hand_cards is not None and total_hand_cards > 0:
             idx = min(idx, total_hand_cards - 1)
+        is_default_layout = (
+            self.card_right_x == 1218 and self.card_step_x == 102 and self.card_y == 656
+        )
+        if is_default_layout:
+            if total_hand_cards is not None and total_hand_cards > 0:
+                n_tot = int(total_hand_cards)
+                if n_tot <= 10:
+                    step = 178.0 / 1.5
+                    cx = 1280.0 - (idx + 0.5) * step
+                elif n_tot <= 12:
+                    step = 1280.0 / float(n_tot)
+                    cx = 1280.0 - (idx + 0.5) * step
+                else:
+                    eff_step = (1226.67 - 56.0) / float(n_tot - 1)
+                    cx = max(56.0, 1226.67 - idx * eff_step)
+            else:
+                step = (178.0 / 1.5) if idx < 10 else (1280.0 / 12.0)
+                cx = 1280.0 - (idx + 0.5) * step
+            return max(24, min(1256, int(round(cx)))), 657
+
         max_span = max(1, self.card_right_x - 56)
         if (
             total_hand_cards is not None
@@ -371,6 +391,7 @@ class ArknightsTouchController:
                 float(tile_y_720),
             )
             if capture_fn is not None:
+
                 def _capture_and_detect() -> tuple[Any, Any]:
                     assert capture_fn is not None
                     frm = capture_fn()

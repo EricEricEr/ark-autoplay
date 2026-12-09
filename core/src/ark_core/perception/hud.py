@@ -127,7 +127,7 @@ def _normalize_glyph_canvas(
     pil_crop = Image.fromarray(crop, mode="L").resize(
         (target_w, target_h), Image.Resampling.BILINEAR
     )
-    resized = (np.asarray(pil_crop, dtype=np.float32) / 255.0)
+    resized = np.asarray(pil_crop, dtype=np.float32) / 255.0
     canvas = np.zeros((out_h, out_w), dtype=np.float32)
     ox = (out_w - target_w) // 2
     oy = (out_h - target_h) // 2
@@ -318,14 +318,10 @@ class DigitSegmentOCR:
                 bin_rows.append((flat > 0.35).astype(np.float32))
         self._proto_digits: tuple[str, ...] = tuple(digits_list)
         self._proto_unit: np.ndarray = (
-            np.stack(unit_rows, axis=0)
-            if unit_rows
-            else np.zeros((0, 384), dtype=np.float32)
+            np.stack(unit_rows, axis=0) if unit_rows else np.zeros((0, 384), dtype=np.float32)
         )
         self._proto_bin: np.ndarray = (
-            np.stack(bin_rows, axis=0)
-            if bin_rows
-            else np.zeros((0, 384), dtype=np.float32)
+            np.stack(bin_rows, axis=0) if bin_rows else np.zeros((0, 384), dtype=np.float32)
         )
         self._proto_bin_sum: np.ndarray = self._proto_bin.sum(axis=1)
 
@@ -383,9 +379,7 @@ class DigitSegmentOCR:
             cy0, cy1 = int(ys.min()), int(ys.max()) + 1
             if (cy1 - cy0) < 6 or int(c_sub[cy0:cy1].sum()) < 6:
                 return [box]
-            out.extend(
-                DigitSegmentOCR._split_wide_box(fg, (cx0, cy0, cx1, cy1), depth + 1)
-            )
+            out.extend(DigitSegmentOCR._split_wide_box(fg, (cx0, cy0, cx1, cy1), depth + 1))
         return out
 
     @staticmethod
@@ -520,9 +514,7 @@ class DigitSegmentOCR:
         boxes = self._segment_columns(fg)
         return self._recognize_boxes(fg, boxes)
 
-    def recognize_slash_pair(
-        self, patch_rgb: np.ndarray
-    ) -> tuple[int | None, int | None, float]:
+    def recognize_slash_pair(self, patch_rgb: np.ndarray) -> tuple[int | None, int | None, float]:
         """识别 `<kills>/<total_kills>` 斜杠整数对并校验 `0 <= kills <= total_kills`。"""
         fg = self._extract_foreground(patch_rgb)
         boxes = self._segment_columns(fg)
@@ -621,17 +613,39 @@ def detect_top_leak_badge(
     min_red_pixels: int = 40,
     min_white_pixels: int = 8,
 ) -> tuple[bool, int]:
-    """检测 720p 局内顶栏防卫点旁红色扣血胶囊气泡（红底 + 白字 `-1`）。"""
+    """检测 720p 局内顶栏防卫点旁红色扣血胶囊气泡（紧凑红底包裹内嵌白字 `-1`）。"""
     patch = _crop_roi(rgb_720p, roi)
     if patch.size == 0:
         return False, 0
     p = patch.astype(np.int32)
     r, g, b = p[..., 0], p[..., 1], p[..., 2]
     red_mask = (r > 155) & (g < 45) & (b < 45) & ((r - g) > 110)
-    white_mask = (r > 210) & (g > 210) & (b > 210)
     red_px = int(red_mask.sum())
-    white_px = int(white_mask.sum())
-    hit = red_px >= min_red_pixels and white_px >= min_white_pixels
+    if red_px < min_red_pixels:
+        return False, red_px
+
+    white_mask = (r > 210) & (g > 210) & (b > 210)
+    if int(white_mask.sum()) < min_white_pixels:
+        return False, red_px
+
+    # 结构约束：白色 `-1` 字形必须被同一红色胶囊在水平与垂直两侧同时包裹，
+    # 杜绝左侧白色生命数字 + 右侧远端红色屋顶/地形异地拼凑造成的伪阳性（如 2-7）。
+    red_i = red_mask.astype(np.int32)
+    row_csum = np.pad(red_i, ((0, 0), (1, 0)), mode="constant").cumsum(axis=1)
+    col_csum = np.pad(red_i, ((1, 0), (0, 0)), mode="constant").cumsum(axis=0)
+    ph, pw = red_mask.shape
+    xs = np.arange(pw)
+    ys = np.arange(ph)
+    left_red = row_csum[:, xs] - row_csum[:, np.maximum(0, xs - 22)]
+    right_red = row_csum[:, np.minimum(pw, xs + 23)] - row_csum[:, xs + 1]
+    up_red = col_csum[ys, :] - col_csum[np.maximum(0, ys - 14), :]
+    down_red = col_csum[np.minimum(ph, ys + 15), :] - col_csum[ys + 1, :]
+
+    enclosed_white = (
+        white_mask & (left_red >= 2) & (right_red >= 2) & (up_red >= 1) & (down_red >= 1)
+    )
+    enclosed_cnt = int(enclosed_white.sum())
+    hit = red_px >= min_red_pixels and enclosed_cnt >= min_white_pixels
     return hit, red_px
 
 
@@ -696,10 +710,30 @@ class HudRecognizer:
         self.config = config or HudRoiConfig()
         self.ocr = DigitSegmentOCR(min_confidence=self.config.ocr_min_confidence)
         self.leak_detected: bool = False
+        self.life_drop_confirmed: bool = False
+        self._hp_red_baseline: float | None = None
+        self._badge_red_baseline: float | None = None
+        self._banner_pulse_streak: int = 0
+        self._banner_latched_by_pulse: bool = False
+        self._initial_steady_life: int | None = None
+        self._init_life_cand: int | None = None
+        self._init_life_streak: int = 0
+        self._life_drop_cand: int | None = None
+        self._life_drop_streak: int = 0
 
     def reset(self) -> None:
-        """重置跨帧累积漏怪标记（新对局开始时调用）。"""
+        """重置跨帧累积漏怪标记与顶栏背景红基线（新对局开始时调用）。"""
         self.leak_detected = False
+        self.life_drop_confirmed = False
+        self._hp_red_baseline = None
+        self._badge_red_baseline = None
+        self._banner_pulse_streak = 0
+        self._banner_latched_by_pulse = False
+        self._initial_steady_life = None
+        self._init_life_cand = None
+        self._init_life_streak = 0
+        self._life_drop_cand = None
+        self._life_drop_streak = 0
 
     def _detect_pause(self, rgb: np.ndarray) -> tuple[bool, int, bool]:
         """检测右上角暂停/继续按钮是否存在及形态（双竖线 `||` 进行中 vs 实心三角 `▶` 已暂停）。"""
@@ -746,11 +780,7 @@ class HudRecognizer:
         mid_mean = float(mid_band.mean())
 
         # 双竖线 `||`：左右双峰均高且中央竖缝暗色低谷
-        if (
-            left_peak >= 8
-            and right_peak >= 8
-            and mid_min <= int(0.22 * min(left_peak, right_peak))
-        ):
+        if left_peak >= 8 and right_peak >= 8 and mid_min <= int(0.22 * min(left_peak, right_peak)):
             return True, bright_px, False
 
         # 实心三角 `▶`：中央无竖缝、连续高亮填充，且左翼厚于右尖端
@@ -765,9 +795,7 @@ class HudRecognizer:
         )
         return True, bright_px, is_triangle_paused
 
-    def recognize_slash_pair(
-        self, patch_rgb: np.ndarray
-    ) -> tuple[int | None, int | None, float]:
+    def recognize_slash_pair(self, patch_rgb: np.ndarray) -> tuple[int | None, int | None, float]:
         """识别裁剪区域中的 `<kills>/<total_kills>` 整数对。"""
         return self.ocr.recognize_slash_pair(patch_rgb)
 
@@ -779,50 +807,63 @@ class HudRecognizer:
             top_line = rgb[488:494, 1180:1218]
             left_icon = rgb[495:536, 1172:1184]
             has_top_border = (
-                top_line.size > 0
-                and float((top_line.max(axis=-1) > 175).mean()) >= 0.25
+                top_line.size > 0 and float((top_line.max(axis=-1) > 175).mean()) >= 0.25
             )
-            has_left_icon = (
-                left_icon.size > 0
-                and int((left_icon.max(axis=-1) > 165).sum()) >= 18
-            )
+            has_left_icon = left_icon.size > 0 and int((left_icon.max(axis=-1) > 165).sum()) >= 18
             if has_top_border or has_left_icon:
-                val, conf = self.ocr.recognize_int(
-                    _crop_roi(rgb, cfg.cost_live_digit_roi)
-                )
+                val, conf = self.ocr.recognize_int(_crop_roi(rgb, cfg.cost_live_digit_roi))
                 if val is not None:
                     return val, conf
         val_main, conf_main = self.ocr.recognize_int(_crop_roi(rgb, cfg.cost_digit_roi))
         if val_main is not None:
             return val_main, conf_main
         if cfg.cost_live_digit_roi != cfg.cost_digit_roi:
-            val_live, conf_live = self.ocr.recognize_int(
-                _crop_roi(rgb, cfg.cost_live_digit_roi)
-            )
+            val_live, conf_live = self.ocr.recognize_int(_crop_roi(rgb, cfg.cost_live_digit_roi))
             if val_live is not None:
                 return val_live, conf_live
         return val_main, conf_main
 
     def _recognize_life_adaptive(self, rgb: np.ndarray) -> tuple[int | None, float]:
-        """兼容合成测试图 `life_roi` 与真机裁除左侧蓝盾/红盾图标后的 `life_live_roi`。"""
+        """按 `life_roi` 宽度比例通用裁除左侧盾标，兼容任意缩放/自定义 ROI 与合成图。"""
         cfg = self.config
-        if cfg.life_roi == (715, 6, 85, 40):
-            shield_probe = _crop_roi(rgb, cfg.life_shield_probe_roi)
-            has_shield_icon = (
-                shield_probe.size > 0
-                and int((shield_probe.max(axis=-1) > 130).sum()) >= 35
-            )
-            if has_shield_icon:
-                val, conf = self.ocr.recognize_int(_crop_roi(rgb, cfg.life_live_roi))
+        lx, ly, lw, lh = cfg.life_roi
+        if lw <= 0 or lh <= 0:
+            return None, 0.0
+
+        # 按 life_roi 宽高比例通用推导左侧盾牌图标探测区与右侧纯数字区（零字面量坐标硬编码）
+        probe_roi = (
+            max(0, int(round(lx - 0.34 * lw))),
+            max(0, int(round(ly + 0.20 * lh))),
+            max(8, int(round(0.45 * lw))),
+            max(8, int(round(0.70 * lh))),
+        )
+        prop_trimmed_roi = (
+            lx + int(round(0.20 * lw)),
+            ly + int(round(0.225 * lh)),
+            max(12, int(round(0.74 * lw))),
+            max(10, int(round(0.725 * lh))),
+        )
+        # 若用户显式配置了不同于 life_roi 且落在其内部的 life_live_roi，亦保留作为次选候选
+        trimmed_candidates: list[tuple[int, int, int, int]] = [prop_trimmed_roi]
+        if cfg.life_live_roi != cfg.life_roi and cfg.life_live_roi not in trimmed_candidates:
+            trimmed_candidates.append(cfg.life_live_roi)
+
+        shield_probe = _crop_roi(rgb, probe_roi)
+        min_shield_px = max(8, int(round(0.033 * float(probe_roi[2] * probe_roi[3]))))
+        has_shield_icon = (
+            shield_probe.size > 0 and int((shield_probe.max(axis=-1) > 130).sum()) >= min_shield_px
+        )
+        if has_shield_icon:
+            for t_roi in trimmed_candidates:
+                val, conf = self.ocr.recognize_int(_crop_roi(rgb, t_roi))
                 if val is not None:
                     return val, conf
+
         val_main, conf_main = self.ocr.recognize_int(_crop_roi(rgb, cfg.life_roi))
         if val_main is not None:
             return val_main, conf_main
-        if cfg.life_live_roi != cfg.life_roi:
-            val_live, conf_live = self.ocr.recognize_int(
-                _crop_roi(rgb, cfg.life_live_roi)
-            )
+        for t_roi in trimmed_candidates:
+            val_live, conf_live = self.ocr.recognize_int(_crop_roi(rgb, t_roi))
             if val_live is not None:
                 return val_live, conf_live
         return val_main, conf_main
@@ -875,7 +916,7 @@ class HudRecognizer:
             settlement_hit = False
             stars = None
 
-        # 顶栏漏怪胶囊或红色防卫点警示检测
+        # 顶栏漏怪红底白字胶囊脉冲与稳态生命净扣减检测（彻底废除静态单帧 hp_red_px>=90 永久锁死！）
         badge_leak, badge_red_px = detect_top_leak_badge(
             rgb,
             cfg.leak_badge_roi,
@@ -889,11 +930,79 @@ class HudRecognizer:
             hp_red_px = int(
                 ((hp_i[..., 0] > 165) & (hp_i[..., 1] < 45) & (hp_i[..., 2] < 45)).sum()
             )
-        frame_leak = bool(badge_leak or hp_red_px >= 90)
 
         in_battle = bool(not settlement_hit and (pause_hit or has_valid_cost))
-        if in_battle and frame_leak:
-            self.leak_detected = True
+        paused = bool(in_battle and pause_hit and pause_triangle)
+
+        frame_leak = False
+        if in_battle:
+            # 1) 顶栏静态红背景基线建模 + 显著高于静态基线的瞬态红底白字警示横幅脉冲
+            if not badge_leak:
+                if self._hp_red_baseline is None:
+                    self._hp_red_baseline = float(hp_red_px)
+                    self._badge_red_baseline = float(badge_red_px)
+                else:
+                    # 脉冲回落确认：此前数帧出现显著高于静态基线的红底白字横幅脉冲，现回落回基线
+                    if 1 <= self._banner_pulse_streak <= 24:
+                        self.leak_detected = True
+                        self._banner_latched_by_pulse = True
+                    self._hp_red_baseline = 0.88 * self._hp_red_baseline + 0.12 * float(hp_red_px)
+                    self._badge_red_baseline = 0.88 * float(
+                        self._badge_red_baseline or 0.0
+                    ) + 0.12 * float(badge_red_px)
+                self._banner_pulse_streak = 0
+            else:
+                # 检出内嵌白字红胶囊：核验是否显著高于本局已建立的静态背景基线
+                above_baseline = (
+                    self._hp_red_baseline is None
+                    or (float(hp_red_px) - self._hp_red_baseline) >= 30.0
+                    or (float(badge_red_px) - float(self._badge_red_baseline or 0.0)) >= 25.0
+                )
+                if above_baseline:
+                    self._banner_pulse_streak += 1
+                    if self._banner_pulse_streak <= 24:
+                        frame_leak = True
+                        self.leak_detected = True
+                        self._banner_latched_by_pulse = True
+                    elif (
+                        self._banner_pulse_streak > 24
+                        and self._banner_latched_by_pulse
+                        and not self.life_drop_confirmed
+                    ):
+                        # 连续 >24 帧静止不回落属于常驻静态贴图而非瞬态脉冲，解除误锁并纳入基线
+                        self.leak_detected = False
+                        self._banner_latched_by_pulse = False
+                        self._hp_red_baseline = float(hp_red_px)
+                        self._badge_red_baseline = float(badge_red_px)
+
+            # 2) 连续 >= 3 帧非暂停稳态确认顶栏 life 较开局初始稳态生命值真实净扣减
+            steady_conf_thr = max(float(cfg.ocr_min_confidence), 0.52)
+            if (
+                not paused
+                and life_val is not None
+                and int(life_val) >= 0
+                and float(life_conf) >= steady_conf_thr
+            ):
+                lv_i = int(life_val)
+                if self._initial_steady_life is None:
+                    if lv_i > 0:
+                        if self._init_life_cand == lv_i:
+                            self._init_life_streak += 1
+                        else:
+                            self._init_life_cand = lv_i
+                            self._init_life_streak = 1
+                        if self._init_life_streak >= 2:
+                            self._initial_steady_life = lv_i
+                elif lv_i < self._initial_steady_life:
+                    self._life_drop_streak += 1
+                    self._life_drop_cand = lv_i
+                    if self._life_drop_streak >= 3:
+                        self.life_drop_confirmed = True
+                        self.leak_detected = True
+                        frame_leak = True
+                else:
+                    self._life_drop_streak = 0
+                    self._life_drop_cand = None
 
         kills_val: int | None = None
         total_kills_val: int | None = None
@@ -911,7 +1020,6 @@ class HudRecognizer:
             and not self.leak_detected
         )
         speed_2x = self._detect_speed_2x(rgb) if in_battle else None
-        paused = bool(in_battle and pause_hit and pause_triangle)
         latency_ms = (time.perf_counter() - t0) * 1000.0
 
         return HudObservation(
@@ -935,6 +1043,10 @@ class HudRecognizer:
                 "pause_bright_pixels": pause_px,
                 "pause_triangle": pause_triangle,
                 "hp_bar_red_pixels": hp_red_px,
+                "hp_red_baseline": (
+                    round(self._hp_red_baseline, 2) if self._hp_red_baseline is not None else None
+                ),
+                "life_drop_confirmed": self.life_drop_confirmed,
             },
             kills=kills_val,
             total_kills=total_kills_val,
@@ -1209,7 +1321,13 @@ class PureVisualHudTracker:
         self._last_retreat_ts: float | None = None
 
         self.life: int | None = None
+        self._initial_steady_life: int | None = None
+        self._init_life_cand: int | None = None
+        self._init_life_streak: int = 0
         self._pending_life_val: int | None = None
+        self._pending_life_streak: int = 0
+        self._life_drop_streak: int = 0
+        self.life_drop_confirmed: bool = False
         self.leak_detected: bool = False
 
         self.reset(
@@ -1241,11 +1359,17 @@ class PureVisualHudTracker:
         self._last_retreat_ts = None
 
         self.life = (
-            int(initial_life)
-            if initial_life is not None and int(initial_life) >= 0
-            else None
+            int(initial_life) if initial_life is not None and int(initial_life) >= 0 else None
         )
+        self._initial_steady_life = (
+            int(initial_life) if initial_life is not None and int(initial_life) > 0 else None
+        )
+        self._init_life_cand = None
+        self._init_life_streak = 0
         self._pending_life_val = None
+        self._pending_life_streak = 0
+        self._life_drop_streak = 0
+        self.life_drop_confirmed = False
         self.leak_detected = False
 
     def notify_retreat(self, *, now_s: float | None = None) -> None:
@@ -1294,10 +1418,7 @@ class PureVisualHudTracker:
 
         delta = k_i - self.kills
         if delta >= self.kills_jump_confirm_delta:
-            if (
-                self._pending_kills_jump is not None
-                and abs(k_i - self._pending_kills_jump) <= 3
-            ):
+            if self._pending_kills_jump is not None and abs(k_i - self._pending_kills_jump) <= 3:
                 self.kills = k_i
                 self._pending_kills_jump = None
             else:
@@ -1344,10 +1465,7 @@ class PureVisualHudTracker:
             and delta_dp > self.dp_spike_threshold
             and conf < self.dp_spike_high_conf
         ):
-            if (
-                self._pending_cost_spike is not None
-                and abs(c_i - self._pending_cost_spike) <= 4
-            ):
+            if self._pending_cost_spike is not None and abs(c_i - self._pending_cost_spike) <= 4:
                 self.cost = c_i
                 self._last_cost_ts = t
                 self._pending_cost_spike = None
@@ -1363,33 +1481,65 @@ class PureVisualHudTracker:
     def _update_life(self, obs: HudObservation) -> int | None:
         raw_l = obs.life
         conf = float(obs.life_confidence)
-        if raw_l is None or conf < self.min_confidence or int(raw_l) < 0:
+        # 暂停遮挡帧或低置信度帧不更新生命值、不计入扣血确认连拍
+        if obs.paused or raw_l is None or conf < max(self.min_confidence, 0.52) or int(raw_l) < 0:
             return self.life
 
         l_i = int(raw_l)
+        if self._initial_steady_life is None and l_i > 0:
+            if self._init_life_cand == l_i:
+                self._init_life_streak += 1
+            else:
+                self._init_life_cand = l_i
+                self._init_life_streak = 1
+            if self._init_life_streak >= 2:
+                self._initial_steady_life = l_i
+
+        if self._initial_steady_life is not None:
+            if l_i < self._initial_steady_life:
+                self._life_drop_streak += 1
+                if self._life_drop_streak >= 3:
+                    self.life_drop_confirmed = True
+                    self.leak_detected = True
+            else:
+                self._life_drop_streak = 0
+
         if self.life is None:
             self.life = l_i
             self._pending_life_val = None
+            self._pending_life_streak = 0
             return self.life
 
         if l_i == self.life:
             self._pending_life_val = None
+            self._pending_life_streak = 0
             return self.life
 
-        # 生命值一般不凭空突增，且扣血变化要求连续 2 帧一致（或伴随帧内漏怪红标立即采信）
-        if l_i < self.life and obs.frame_leak_detected:
-            self.life = l_i
-            self._pending_life_val = None
-            self.leak_detected = True
+        # 扣血变化要求连续 >= 3 帧一致（或伴随帧内经基线核验的红底白字胶囊脉冲连续 2 帧确认）
+        if l_i < self.life:
+            if self._pending_life_val == l_i:
+                self._pending_life_streak += 1
+            else:
+                self._pending_life_val = l_i
+                self._pending_life_streak = 1
+            need_frames = 2 if obs.frame_leak_detected else 3
+            if self._pending_life_streak >= need_frames:
+                self.life = l_i
+                self._pending_life_val = None
+                self._pending_life_streak = 0
+                if self._life_drop_streak >= 3 or obs.frame_leak_detected:
+                    self.life_drop_confirmed = True
+                    self.leak_detected = True
             return self.life
 
+        # 上跳恢复（如首帧误读较低值后回到真实初始生命值）：连续 2 帧一致即修正
         if self._pending_life_val == l_i:
-            if l_i < self.life:
-                self.leak_detected = True
             self.life = l_i
             self._pending_life_val = None
+            self._pending_life_streak = 0
         else:
             self._pending_life_val = l_i
+            self._pending_life_streak = 1
         return self.life
 
     def update(
@@ -1401,18 +1551,41 @@ class PureVisualHudTracker:
     ) -> HudObservation:
         """输入单帧原始 `HudObservation`，返回物理滤波后的 `HudObservation`。"""
         t = time.monotonic() if now_s is None else float(now_s)
-        if obs.leak_detected or obs.frame_leak_detected:
+        if bool(obs.details.get("life_drop_confirmed")):
+            self.life_drop_confirmed = True
+            self.leak_detected = True
+        elif obs.leak_detected or obs.frame_leak_detected:
             self.leak_detected = True
 
         if not obs.in_battle:
+            if (
+                obs.settlement_detected
+                and obs.stars == 3
+                and not self.life_drop_confirmed
+                and not obs.frame_leak_detected
+            ):
+                # 战后结算页明确点亮 3 星且全程无稳态 life 净扣减时，防止单帧红背景噪声污判
+                three_star_ok = bool(
+                    obs.third_star_cyan_ratio >= HudRoiConfig.third_star_cyan_threshold
+                    or obs.three_star_confirmed
+                )
+                if three_star_ok and not self.leak_detected:
+                    return replace(
+                        obs,
+                        life=obs.life if obs.life is not None else self.life,
+                        kills=self.kills if obs.kills is None else obs.kills,
+                        total_kills=(
+                            self.total_kills if obs.total_kills is None else obs.total_kills
+                        ),
+                        leak_detected=False,
+                        three_star_confirmed=True,
+                    )
             three_star_ok = bool(obs.three_star_confirmed and not self.leak_detected)
             return replace(
                 obs,
                 life=obs.life if obs.life is not None else self.life,
                 kills=self.kills if obs.kills is None else obs.kills,
-                total_kills=(
-                    self.total_kills if obs.total_kills is None else obs.total_kills
-                ),
+                total_kills=(self.total_kills if obs.total_kills is None else obs.total_kills),
                 leak_detected=self.leak_detected,
                 three_star_confirmed=three_star_ok,
             )
@@ -1421,6 +1594,8 @@ class PureVisualHudTracker:
         eff_k = self._update_kills(obs, eff_tk)
         eff_c = self._update_cost(obs, t, retreated_recently=retreated_recently)
         eff_l = self._update_life(obs)
+        new_details = dict(obs.details)
+        new_details["life_drop_confirmed"] = self.life_drop_confirmed
 
         return replace(
             obs,
@@ -1429,6 +1604,7 @@ class PureVisualHudTracker:
             cost=eff_c,
             kills=eff_k,
             total_kills=eff_tk,
+            details=new_details,
         )
 
     def observe(

@@ -526,7 +526,7 @@ def test_synthesize_battle_state_full_pop_free_tokens_and_stock_deduction() -> N
             {
                 "key": "summon:otter",
                 "id": "summon:otter",
-                "token_id": "token_10005_otter",
+                "token_id": "token_10004_otter_motter",
                 "name": "机械水獭",
                 "cost": 5,
                 "stock": 2,
@@ -605,7 +605,7 @@ def test_synthesize_battle_state_full_pop_free_tokens_and_stock_deduction() -> N
             "type": "Deploy",
             "v9_kind": "summon",
             "card_key": "summon:otter",
-            "token_id": "token_10005_otter",
+            "token_id": "token_10004_otter_motter",
             "name": "机械水獭",
             "location": [7, 2],
             "direction": "Left",

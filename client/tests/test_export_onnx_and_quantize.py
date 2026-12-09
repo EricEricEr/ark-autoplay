@@ -45,14 +45,18 @@ def _load_unified_policy_and_samples(
     if str(private_dir) not in sys.path:
         sys.path.insert(0, str(private_dir))
 
-    from unified_policy.features import (  # type: ignore[import-not-found]
-        DYN_STATE_DIM,
-        SLOT_DYN_DIM,
-        SPAWN_CHANNELS,
-        STAGE_OPT_DIM,
-        build_elite_chirality_range_tables,
+    pytest.importorskip(
+        "unified_policy",
+        reason="未安装或未挂载 unified_policy，跳过跨仓 ONNX 导出集成测试",
     )
-    from unified_policy.model import UnifiedTacticalPolicy  # type: ignore[import-not-found]
+    up_features = pytest.importorskip("unified_policy.features")
+    up_model = pytest.importorskip("unified_policy.model")
+    DYN_STATE_DIM = up_features.DYN_STATE_DIM
+    SLOT_DYN_DIM = up_features.SLOT_DYN_DIM
+    SPAWN_CHANNELS = up_features.SPAWN_CHANNELS
+    STAGE_OPT_DIM = up_features.STAGE_OPT_DIM
+    build_elite_chirality_range_tables = up_features.build_elite_chirality_range_tables
+    UnifiedTacticalPolicy = up_model.UnifiedTacticalPolicy
 
     offsets, valid, char_ranges, _ = build_elite_chirality_range_tables(battle_data)
     e2 = char_ranges["char_118_yuki"][2]

@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -74,8 +75,7 @@ def _extract_visual_metrics(
                         isinstance(item, (list, tuple))
                         and len(item) >= 2
                         and (
-                            _safe_float(item[0]) >= 0.22
-                            or _safe_float(item[1]) >= 0.5
+                            _safe_float(item[0]) >= 0.22 or _safe_float(item[1]) >= 0.5
                         )
                     ):
                         active_tiles += 1
@@ -103,50 +103,124 @@ def _extract_visual_metrics(
     return active_tiles, max_near_goal, under_pressure, min_ally_hp
 
 
+def _is_card_blocked_or_cooling(
+    card: Mapping[str, Any],
+    *,
+    stock_keys: tuple[str, ...] = (),
+) -> bool:
+    """判断手牌/道具/召唤卡是否处于冷却遮罩、视觉不可用或零库存状态。"""
+    if (
+        bool(card.get("cooling"))
+        or bool(card.get("cooldown"))
+        or bool(card.get("on_cooldown"))
+    ):
+        return True
+    if card.get("available") is False or card.get("deployable") is False:
+        return True
+    for sk in stock_keys:
+        raw_stk = card.get(sk)
+        if raw_stk is not None and not isinstance(raw_stk, bool):
+            try:
+                if int(raw_stk) <= 0:
+                    return True
+            except (TypeError, ValueError):
+                pass
+    return False
+
+
+def _extract_explicit_cost(card: Mapping[str, Any]) -> float | None:
+    """提取手牌明确数值费用；缺失（`None`）或非法值返回 `None`，严禁静默回退 `0.0`。"""
+    raw = card.get("cost")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
 def _extract_affordable_hand_keys(synth_state: Mapping[str, Any]) -> frozenset[str]:
-    """提取当前费用可负担且未在冷却中的手牌/道具键集合。"""
-    costs = _safe_float(synth_state.get("costs"), 0.0)
+    """提取当前费用可负担、未冷却且库存可用的手牌/关卡道具/召唤物键集合。"""
+    raw_costs = synth_state.get("costs")
+    if raw_costs is None or isinstance(raw_costs, bool):
+        return frozenset()
+    costs = _safe_float(raw_costs, 0.0)
     remaining_slots = _safe_int(synth_state.get("remaining_slots"), 1)
     keys: set[str] = set()
 
     for card in synth_state.get("hand") or ():
         if not isinstance(card, Mapping):
             continue
-        if card.get("cooldown") or card.get("on_cooldown"):
+        if _is_card_blocked_or_cooling(card, stock_keys=("count", "stock")):
             continue
-        if card.get("deployable") is False:
+        c_cost = _extract_explicit_cost(card)
+        if c_cost is None:
             continue
-        c_cost = _safe_float(card.get("cost"), 0.0)
         slot_cost = _safe_int(card.get("slot_cost"), 1)
         if costs + 1e-6 >= c_cost and (slot_cost <= 0 or remaining_slots >= slot_cost):
             key = str(card.get("id") or card.get("name") or "")
             if key:
                 keys.add(f"hand:{key}")
 
+    for tcard in synth_state.get("stage_tokens") or ():
+        if not isinstance(tcard, Mapping):
+            continue
+        if _is_card_blocked_or_cooling(tcard, stock_keys=("count", "stock")):
+            continue
+        c_cost = _extract_explicit_cost(tcard)
+        if c_cost is None:
+            continue
+        slot_cost = _safe_int(tcard.get("slot_cost"), 0)
+        if costs + 1e-6 >= c_cost and (slot_cost <= 0 or remaining_slots >= slot_cost):
+            key = str(
+                tcard.get("id") or tcard.get("token_id") or tcard.get("name") or ""
+            )
+            if key:
+                keys.add(f"token:{key}")
+
     for scard in synth_state.get("summon_cards") or ():
         if not isinstance(scard, Mapping):
             continue
-        if scard.get("cooldown") or scard.get("on_cooldown"):
+        if _is_card_blocked_or_cooling(scard, stock_keys=("stock", "count")):
             continue
-        c_cost = _safe_float(scard.get("cost"), 0.0)
+        c_cost = _extract_explicit_cost(scard)
+        if c_cost is None:
+            continue
         slot_cost = _safe_int(scard.get("slot_cost"), 0)
         if costs + 1e-6 >= c_cost and (slot_cost <= 0 or remaining_slots >= slot_cost):
-            key = str(scard.get("id") or scard.get("name") or "")
+            key = str(scard.get("id") or scard.get("key") or scard.get("name") or "")
             if key:
                 keys.add(f"summon:{key}")
 
     return frozenset(keys)
 
 
-def _has_any_skill_or_device_ready(synth_state: Mapping[str, Any]) -> bool:
-    """检查是否有任何在场手动技能干员、召唤物或场地机关技能就绪。"""
-    for group_key in ("deployed", "deployed_summons", "stage_devices"):
-        for ent in synth_state.get(group_key) or ():
+def _extract_ready_skill_keys(synth_state: Mapping[str, Any]) -> frozenset[str]:
+    """提取当前所有技能/机关已就绪的在场实体标识集合。"""
+    ready: set[str] = set()
+    for idx_g, group_key in enumerate(
+        ("deployed", "deployed_summons", "stage_devices")
+    ):
+        for idx_e, ent in enumerate(synth_state.get(group_key) or ()):
             if not isinstance(ent, Mapping):
                 continue
             if ent.get("skill_ready") is True:
-                return True
-    return False
+                ent_id = str(
+                    ent.get("runtime_id")
+                    or ent.get("id")
+                    or ent.get("name")
+                    or f"{idx_g}:{idx_e}"
+                )
+                row = ent.get("row")
+                col = ent.get("col")
+                ready.add(f"{group_key}:{ent_id}@{row},{col}")
+    return frozenset(ready)
+
+
+def _has_any_skill_or_device_ready(synth_state: Mapping[str, Any]) -> bool:
+    """检查是否有任何在场手动技能干员、召唤物或场地机关技能就绪。"""
+    return bool(_extract_ready_skill_keys(synth_state))
 
 
 @dataclass
@@ -162,9 +236,11 @@ class AdaptiveDecisionGate:
     _total_invocations: int = field(default=0, init=False)
     _total_skips: int = field(default=0, init=False)
     _last_affordable: frozenset[str] = field(default_factory=frozenset, init=False)
+    _last_ready_skills: frozenset[str] = field(default_factory=frozenset, init=False)
     _last_kills: int = field(default=0, init=False)
     _last_life: int | None = field(default=None, init=False)
     _last_active_enemy_tiles: int = field(default=0, init=False)
+    _last_under_pressure: int = field(default=0, init=False)
     _last_min_ally_hp: float = field(default=1.0, init=False)
     _last_deployed_count: int = field(default=0, init=False)
 
@@ -201,7 +277,8 @@ class AdaptiveDecisionGate:
             _extract_visual_metrics(synth_state)
         )
         deployed_count = len(synth_state.get("deployed") or ())
-        skill_ready = _has_any_skill_or_device_ready(synth_state)
+        ready_skills = _extract_ready_skill_keys(synth_state)
+        skill_ready = bool(ready_skills)
         in_speedup = bool(synth_state.get("in_speedup", False))
 
         reason: str | None = None
@@ -214,35 +291,36 @@ class AdaptiveDecisionGate:
         elif self.require_speedup_wakeup and not in_speedup and deployed_count == 0:
             reason = "opening_not_in_speedup"
         elif (
-            life is not None
-            and self._last_life is not None
-            and life != self._last_life
+            life is not None and self._last_life is not None and life != self._last_life
         ):
             reason = "life_changed"
-        elif skill_ready:
+        elif skill_ready or bool(ready_skills - self._last_ready_skills):
             reason = "skill_or_device_ready"
         elif max_near_goal > 0.0:
             reason = "near_goal_alert"
         elif under_pressure > 0 and min_ally_hp < self._last_min_ally_hp - 1e-6:
             reason = "ally_hp_dropped"
+        elif under_pressure > self._last_under_pressure:
+            reason = "ally_under_pressure"
         elif affordable - self._last_affordable:
             reason = "new_affordable_card"
         elif kills != self._last_kills:
             reason = "kills_progressed"
         elif deployed_count != self._last_deployed_count:
             reason = "deployed_count_changed"
-        elif (
-            abs(active_tiles - self._last_active_enemy_tiles)
-            >= max(1, int(self.enemy_tile_delta_threshold))
+        elif abs(active_tiles - self._last_active_enemy_tiles) >= max(
+            1, int(self.enemy_tile_delta_threshold)
         ):
             reason = "enemy_visual_delta"
 
         # 刷新内部观测锚点
         self._initialized = True
         self._last_affordable = affordable
+        self._last_ready_skills = ready_skills
         self._last_kills = kills
         self._last_life = life
         self._last_active_enemy_tiles = active_tiles
+        self._last_under_pressure = under_pressure
         self._last_min_ally_hp = min_ally_hp
         self._last_deployed_count = deployed_count
 
@@ -426,8 +504,8 @@ class EpisodicMilestoneTracker:
             dt = max(0.2, dt_raw)
             dp_rate = (float(last["costs"]) - float(first["costs"])) / dt
             kill_rate = (int(last["kills"]) - int(first["kills"])) / dt
-            enemy_delta = (
-                int(last["active_enemy_tiles"]) - int(first["active_enemy_tiles"])
+            enemy_delta = int(last["active_enemy_tiles"]) - int(
+                first["active_enemy_tiles"]
             )
             pressure_delta = int(last["under_pressure"]) - int(first["under_pressure"])
         else:

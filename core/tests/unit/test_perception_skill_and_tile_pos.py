@@ -331,9 +331,7 @@ def test_detect_deploy_diamond_center_wheel_and_orange_cluster() -> None:
     draw_p = ImageDraw.Draw(pil_p)
     dcx, dcy = 1120, 560
     # 模拟暂停拖放态格子中心半透明干员立绘遮挡（无 <60 暗圆盘核）与外围纯白 45° 大菱形线框
-    draw_p.ellipse(
-        [dcx - 52, dcy - 52, dcx + 52, dcy + 52], fill=(108, 114, 126)
-    )
+    draw_p.ellipse([dcx - 52, dcy - 52, dcx + 52, dcy + 52], fill=(108, 114, 126))
     pts = [(dcx, dcy - 110), (dcx + 140, dcy), (dcx, dcy + 110), (dcx - 140, dcy)]
     draw_p.line([*pts, pts[0]], fill=(248, 248, 250), width=8)
     pause_arr = np.asarray(pil_p, dtype=np.uint8)
@@ -466,3 +464,36 @@ def test_hud_warm_terrain_in_settlement_roi_suppressed_by_dual_battle_hud() -> N
     assert obs.cost == 24
     assert obs.kills == 12
     assert obs.total_kills == 45
+
+
+def test_detect_deploy_diamond_ignores_top_hud_enemy_badge_and_distant_orange() -> None:
+    """回归单测：顶栏中央橙色 ENEMY 准星徽标与远处角色橙圈不得抢断目标格暂停纯白菱形。"""
+    from PIL import ImageDraw
+
+    frame_1080 = np.full((1080, 1920, 3), 62, dtype=np.uint8)
+    # 1. 顶栏中央 ENEMY 橙色准星图标 @(x=740..784, y=26..66) (>300 橙色像素)
+    frame_1080[26:66, 740:784] = (238, 122, 22)
+    # 2. 远处无关角色脚下橙色高亮圈 @(x=940..990, y=450..495)
+    frame_1080[450:495, 940:990] = (235, 118, 25)
+
+    # 目标格在右侧 (1640, 500) 尚未弹出任何菱形时，必须诚实返回 None（不误指顶栏 (761, 46)）
+    assert (
+        detect_deploy_diamond_center(frame_1080, expected_xy=(1640.0, 500.0), coord_space="frame")
+        is None
+    )
+
+    # 目标格在右侧 (1640, 500) 弹出暂停态纯白 45° 大菱形线框时，精准命中 pause_white_diamond
+    pil_img = Image.fromarray(frame_1080, mode="RGB")
+    draw = ImageDraw.Draw(pil_img)
+    dcx, dcy = 1640, 500
+    pts = [(dcx, dcy - 110), (dcx + 140, dcy), (dcx, dcy + 110), (dcx - 140, dcy)]
+    draw.line([*pts, pts[0]], fill=(248, 248, 250), width=8)
+    arr_with_diamond = np.asarray(pil_img, dtype=np.uint8)
+
+    det = detect_deploy_diamond_center(
+        arr_with_diamond, expected_xy=(1640.0, 500.0), coord_space="frame"
+    )
+    assert det is not None
+    assert det.mode == "pause_white_diamond"
+    assert abs(det.center_xy[0] - dcx) < 12.0
+    assert abs(det.center_xy[1] - dcy) < 12.0

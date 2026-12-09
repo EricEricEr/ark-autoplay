@@ -28,6 +28,11 @@ from typing import Any, Literal
 
 import numpy as np
 
+try:
+    import cv2 as _cv2  # type: ignore[import-not-found]
+except ImportError:
+    _cv2 = None
+
 HUD_LOGICAL_WIDTH = 1280
 HUD_LOGICAL_HEIGHT = 720
 
@@ -375,15 +380,42 @@ class EnemyHpBarDetection:
     strength: float
 
 
+def _dilate_bool_3x3(mask: np.ndarray, out: np.ndarray | None = None) -> np.ndarray:
+    """对 2D 布尔掩码执行零分配/单缓冲极速 3×3 邻域膨胀（抑制 1px 抗锯齿抖动）。"""
+    dst = np.zeros_like(mask, dtype=bool) if out is None else out
+    np.copyto(dst, mask)
+    dst[:-1, :] |= mask[1:, :]
+    dst[1:, :] |= mask[:-1, :]
+    horiz = dst.copy()
+    dst[:, :-1] |= horiz[:, 1:]
+    dst[:, 1:] |= horiz[:, :-1]
+    return dst
+
+
+def _extract_static_red_mask_u8(
+    rgb: np.ndarray, out: np.ndarray | None = None
+) -> np.ndarray:
+    """提取图像中的静态红/暖红背景像素掩码（略宽于血条颜色阈值以覆盖红门框边缘过渡带）。"""
+    r_u8 = rgb[..., 0]
+    g_u8 = rgb[..., 1]
+    b_u8 = rgb[..., 2]
+    cand = (r_u8 >= 152) & (g_u8 <= 142) & (b_u8 <= 105)
+    red_bg = cand & ((r_u8 - g_u8) >= 38) & ((r_u8 - b_u8) >= 65)
+    return _dilate_bool_3x3(red_bg, out=out)
+
+
 def detect_enemy_hp_bar_in_roi(
     rgb: np.ndarray,
     valid_mask: np.ndarray,
     tile_rect: Sequence[int],
+    *,
+    static_red_mask: np.ndarray | None = None,
 ) -> EnemyHpBarDetection:
     """在单格及其上方头顶窗口检测敌方红/橙色横向生命条像素簇。
 
-    明日方舟敌方受伤后在头顶渲染细长红/橙色水平血条（带深黑底槽/描边）。
-    通过横向连续运行段（水平细条跨度 + 邻近暗色槽底对比）过滤零星红色特效噪点。
+    明日方舟敌方受伤后在头顶渲染细长红/橙色水平血条（2~6px 窄垂直厚度、>=10px 水平跨度、
+    紧邻上下深色底框或左红右黑未满血槽结构），并支持传入开局空场 `static_red_mask`
+    做静态红门/暖红地板背景差分抑制。
     """
     fh, fw = rgb.shape[:2]
     tx, ty, tw, th = (
@@ -414,17 +446,20 @@ def detect_enemy_hp_bar_in_roi(
     g_u8 = patch_u8[..., 1]
     b_u8 = patch_u8[..., 2]
     cand_red = sub_valid & (r_u8 >= 175) & (g_u8 <= 128) & (b_u8 <= 88)
+    if static_red_mask is not None and static_red_mask.shape == (fh, fw):
+        cand_red = cand_red & (~static_red_mask[ry1:ry2, rx1:rx2])
     if not cand_red.any():
         return EnemyHpBarDetection(False, 0, 0, 0.0)
 
     red_px = cand_red & ((r_u8 - g_u8) >= 58) & ((r_u8 - b_u8) >= 95)
     total_red = int(np.count_nonzero(red_px))
     sx = float(fw) / float(HUD_LOGICAL_WIDTH)
-    min_bar_len = max(5, int(round(9.0 * sx)))
+    sy = float(fh) / float(HUD_LOGICAL_HEIGHT)
+    min_bar_len = max(6, int(round(10.0 * sx)))
     if total_red < min_bar_len:
         return EnemyHpBarDetection(False, 0, total_red, 0.0)
 
-    # 逐行统计红色像素，要求存在横向细血条且周边有暗色槽底或非红背景对比
+    # 逐行统计红色像素，要求存在细长横向血条且紧邻上下有深色槽底或左红右黑未满血槽结构
     row_counts = red_px.sum(axis=1)
     candidate_rows = np.flatnonzero(row_counts >= min_bar_len)
     if candidate_rows.size == 0:
@@ -435,7 +470,15 @@ def detect_enemy_hp_bar_in_roi(
         + 587 * g_u8.astype(np.uint32)
         + 114 * b_u8.astype(np.uint32)
     )
-    dark_trough = sub_valid & (lum_scaled < 72000)
+    max_c = np.maximum(np.maximum(r_u8, g_u8), b_u8)
+    min_c = np.minimum(np.minimum(r_u8, g_u8), b_u8)
+    low_chroma = (max_c - min_c) <= 28
+    # 血槽黑底框/右侧空槽为低色度纯黑（lum<=36）或显著暗于邻近地面（lum<=54）
+    abs_black_trough = sub_valid & low_chroma & (lum_scaled <= 36000)
+
+    # 真实血条在 720p/1080p 下垂直厚度为 2~6px（540p 降采样平面下为 1~4px）
+    max_bar_thickness = max(4, int(round(5.0 * sy)))
+    half_vert_win = max(3, max_bar_thickness)
 
     valid_bar_bands = 0
     last_band_y = -10
@@ -447,32 +490,80 @@ def detect_enemy_hp_bar_in_roi(
         xs = np.flatnonzero(row_mask)
         if xs.size < min_bar_len:
             continue
-        # 计算最长近似连续水平段（允许 1px 抗锯齿断口）
+        # 取血条上方/下方 5~7px 处的局部地面参考亮度，排除灰暗柏油路面与路线红流光伪触发
+        bg_y_up = max(0, ry - max(4, int(round(6.0 * sy))))
+        bg_y_dn = min(ph - 1, ry + max(4, int(round(6.0 * sy))))
+        bg_ref_lum = (lum_scaled[bg_y_up, :] + lum_scaled[bg_y_dn, :]) // 2
+        rel_dark_row = (
+            sub_valid
+            & low_chroma
+            & (lum_scaled <= 54000)
+            & (lum_scaled + 10000 <= bg_ref_lum[None, :])
+        )
+        trough_mask = abs_black_trough | rel_dark_row
+
+        # 计算近似连续水平段（允许 1px 抗锯齿断口）
         gaps = np.diff(xs)
         split_pts = np.flatnonzero(gaps > 2) + 1
         runs = np.split(xs, split_pts)
-        max_run = max(
-            (int(seg[-1] - seg[0] + 1) for seg in runs if seg.size > 0), default=0
+
+        best_seg_len = 0
+        for seg in runs:
+            if seg.size == 0:
+                continue
+            x0 = int(seg[0])
+            x1 = int(seg[-1]) + 1
+            seg_len = x1 - x0
+            if seg_len < min_bar_len:
+                continue
+
+            # 1. 列向窄垂直厚度约束：淘汰大块匀质红地板、火山熔岩与红门粗竖框
+            v_lo = max(0, ry - half_vert_win)
+            v_hi = min(ph, ry + half_vert_win + 1)
+            col_thick = red_px[v_lo:v_hi, x0:x1].sum(axis=0)
+            thin_col_ratio = float(
+                np.count_nonzero((col_thick >= 1) & (col_thick <= max_bar_thickness))
+            ) / float(max(1, seg_len))
+            if thin_col_ratio < 0.76:
+                continue
+
+            # 2. 上下紧邻外沿必须迅速截断为非红像素（水平独立横条而非竖向连通块）
+            y_up_edge = max(0, ry - max_bar_thickness)
+            y_dn_edge = min(ph - 1, ry + max_bar_thickness)
+            if (
+                float(red_px[y_up_edge, x0:x1].mean()) > 0.24
+                or float(red_px[y_dn_edge, x0:x1].mean()) > 0.24
+            ):
+                continue
+
+            # 3. 紧邻上下黑色血槽底框或同行右侧连续纯黑空血槽校验（剔除无黑框红流光）
+            dx0 = max(0, x0 - 1)
+            dx1 = min(pw, x1 + max(4, int(round(10.0 * sx))))
+            dy0 = max(0, ry - max(2, int(round(2.5 * sy))))
+            dy1 = min(ph, ry + max(3, int(round(3.5 * sy))))
+            local_dark = int(trough_mask[dy0:dy1, dx0:dx1].sum())
+            right_trough_dark = int(
+                trough_mask[
+                    max(0, ry - 1) : min(ph, ry + 2),
+                    x1 : min(pw, x1 + max(5, int(round(12.0 * sx)))),
+                ].sum()
+            )
+            min_need_dark = max(4, seg_len // 2)
+            if local_dark < min_need_dark and right_trough_dark < max(
+                3, int(round(4.0 * sx))
+            ):
+                continue
+
+            if seg_len > best_seg_len:
+                best_seg_len = seg_len
+
+        if best_seg_len < min_bar_len:
+            continue
+
+        peak_span_ratio = max(
+            peak_span_ratio, float(best_seg_len) / max(float(pw), 1.0)
         )
-        if max_run < min_bar_len:
-            continue
-
-        # 检查血条上下紧邻 3 行内的垂直厚度（真实血条细扁，避免大块红色地面贴图误触发）
-        y_lo = max(0, ry - 4)
-        y_hi = min(ph, ry + 5)
-        band_red_density = float(red_px[y_lo:y_hi, :].mean())
-        if band_red_density > 0.62:
-            # 整块大面积纯红底色而非细条
-            continue
-
-        # 检查血条周边是否存在深色边框/空血底槽或非红背景对比
-        band_dark = int(dark_trough[max(0, ry - 2) : min(ph, ry + 3), :].sum())
-        band_non_red = float((~red_px[y_lo:y_hi, :]).mean())
-        if band_dark < 2 and band_non_red < 0.45:
-            continue
-
-        peak_span_ratio = max(peak_span_ratio, float(max_run) / max(float(pw), 1.0))
-        if ry - last_band_y >= max(3, int(round(4.0 * float(fh) / HUD_LOGICAL_HEIGHT))):
+        if ry - last_band_y >= max(3, int(round(4.0 * sy))):
             valid_bar_bands += 1
             last_band_y = ry
 
@@ -772,8 +863,18 @@ class VisualTacticalPerceptionTracker:
         self.max_work_width = max(320, int(max_work_width))
 
         self._clean_bg_ema: np.ndarray | None = None
-        self._prev_rgb_f32: np.ndarray | None = None
+        self._clean_bg_u8: np.ndarray | None = None
+        self._prev_rgb_u8: np.ndarray | None = None
         self._prev_camera_sig: tuple[float, ...] | None = None
+        self._obs_ticks: int = 0
+        self._static_red_bg_mask: np.ndarray | None = None
+        self._static_red_tmp: np.ndarray | None = None
+
+        # 每格部署前空地板基准块与部署后干员站场纹理基准（用于纯视觉阵亡与空地板检测）
+        self._empty_floor_patches: dict[tuple[int, int], np.ndarray] = {}
+        self._empty_floors_seeded: bool = False
+        self._ally_sprite_state: dict[tuple[str, int, int], dict[str, Any]] = {}
+
         self._cached_rects_key: tuple[int, int, int, int] | None = None
         self._cached_ground_rects: np.ndarray | None = None
         self._cached_ally_rects: np.ndarray | None = None
@@ -783,18 +884,27 @@ class VisualTacticalPerceptionTracker:
         self._cached_goal_dist_grid: np.ndarray | None = None
         self._cached_ui_masks: dict[tuple[int, int, bool], np.ndarray] = {}
 
-        # 预分配工作分辨率 float32 / bool 缓冲池（避免每帧在堆上重复分配大数组）
-        self._buf_cur_f32: np.ndarray | None = None
+        # 预分配紧凑 uint8 / uint16 / bool 工作缓冲池（装入 L2/L3 缓存，零堆上重复分配）
+        self._buf_work_u8: np.ndarray | None = None
+        self._buf_abs_3c: np.ndarray | None = None
+        self._buf_min_3c: np.ndarray | None = None
+        self._buf_sum_bg_u16: np.ndarray | None = None
+        self._buf_sum_prev_u16: np.ndarray | None = None
         self._buf_tmp_3c: np.ndarray | None = None
-        self._buf_diff_bg: np.ndarray | None = None
-        self._buf_diff_prev: np.ndarray | None = None
         self._buf_static_mask: np.ndarray | None = None
+        self._buf_static_mask2: np.ndarray | None = None
 
     def reset(self) -> None:
-        """新开一局时清空 EMA 背景底图与历史帧缓存。"""
+        """新开一局时清空 EMA 背景底图、静态红背景基线与干员站场基准缓存。"""
         self._clean_bg_ema = None
-        self._prev_rgb_f32 = None
+        self._clean_bg_u8 = None
+        self._prev_rgb_u8 = None
         self._prev_camera_sig = None
+        self._obs_ticks = 0
+        self._static_red_bg_mask = None
+        self._empty_floor_patches.clear()
+        self._empty_floors_seeded = False
+        self._ally_sprite_state.clear()
 
     def _normalize_camera_sig(self, camera_shift: Any) -> tuple[float, ...] | None:
         if isinstance(camera_shift, (list, tuple)):
@@ -940,16 +1050,44 @@ class VisualTacticalPerceptionTracker:
     def _ensure_work_buffers(self, wh_h: int, wh_w: int) -> None:
         shape_3c = (wh_h, wh_w, 3)
         shape_2d = (wh_h, wh_w)
-        if self._buf_cur_f32 is None or self._buf_cur_f32.shape != shape_3c:
-            self._buf_cur_f32 = np.empty(shape_3c, dtype=np.float32)
-        if self._buf_tmp_3c is None or self._buf_tmp_3c.shape != shape_3c:
-            self._buf_tmp_3c = np.empty(shape_3c, dtype=np.float32)
-        if self._buf_diff_bg is None or self._buf_diff_bg.shape != shape_2d:
-            self._buf_diff_bg = np.empty(shape_2d, dtype=np.float32)
-        if self._buf_diff_prev is None or self._buf_diff_prev.shape != shape_2d:
-            self._buf_diff_prev = np.empty(shape_2d, dtype=np.float32)
+        if self._buf_work_u8 is None or self._buf_work_u8.shape != shape_3c:
+            self._buf_work_u8 = np.empty(shape_3c, dtype=np.uint8)
+        if self._buf_abs_3c is None or self._buf_abs_3c.shape != shape_3c:
+            self._buf_abs_3c = np.empty(shape_3c, dtype=np.uint8)
+        if _cv2 is None and (
+            self._buf_min_3c is None or self._buf_min_3c.shape != shape_3c
+        ):
+            self._buf_min_3c = np.empty(shape_3c, dtype=np.uint8)
+        if self._buf_sum_bg_u16 is None or self._buf_sum_bg_u16.shape != shape_2d:
+            self._buf_sum_bg_u16 = np.empty(shape_2d, dtype=np.uint16)
+        if self._buf_sum_prev_u16 is None or self._buf_sum_prev_u16.shape != shape_2d:
+            self._buf_sum_prev_u16 = np.empty(shape_2d, dtype=np.uint16)
         if self._buf_static_mask is None or self._buf_static_mask.shape != shape_2d:
             self._buf_static_mask = np.empty(shape_2d, dtype=bool)
+        if self._buf_static_mask2 is None or self._buf_static_mask2.shape != shape_2d:
+            self._buf_static_mask2 = np.empty(shape_2d, dtype=bool)
+
+    def _compute_absdiff_sum3_u16(
+        self,
+        a_u8: np.ndarray,
+        b_u8: np.ndarray,
+        out_sum_u16: np.ndarray,
+    ) -> None:
+        assert self._buf_abs_3c is not None
+        if _cv2 is not None:
+            _cv2.absdiff(a_u8, b_u8, dst=self._buf_abs_3c)
+        else:
+            assert self._buf_min_3c is not None
+            np.maximum(a_u8, b_u8, out=self._buf_abs_3c)
+            np.minimum(a_u8, b_u8, out=self._buf_min_3c)
+            np.subtract(self._buf_abs_3c, self._buf_min_3c, out=self._buf_abs_3c)
+        np.add(
+            self._buf_abs_3c[..., 0],
+            self._buf_abs_3c[..., 1],
+            out=out_sum_u16,
+            dtype=np.uint16,
+        )
+        np.add(out_sum_u16, self._buf_abs_3c[..., 2], out=out_sum_u16)
 
     def observe(
         self,
@@ -970,16 +1108,27 @@ class VisualTacticalPerceptionTracker:
         rgb_full = _to_rgb_array(frame)
         orig_fh, orig_fw = rgb_full.shape[:2]
 
-        # 对 > max_work_width（如 1920x1080）的高清帧做零拷贝步进降采样（960x540），
+        # 对 > max_work_width 的高清帧做步进降采样并拷入连续 uint8 工作平面，
         # 对 <= 1280x720 保持原分辨率确保全部合成小图单测 100% 像素级不变。
         if orig_fw > self.max_work_width:
             stride = max(2, int(math.ceil(float(orig_fw) / float(self.max_work_width))))
-            rgb = rgb_full[::stride, ::stride]
+            rgb_view = rgb_full[::stride, ::stride]
+            fh, fw = rgb_view.shape[:2]
+            self._ensure_work_buffers(fh, fw)
+            assert self._buf_work_u8 is not None
+            np.copyto(self._buf_work_u8, rgb_view)
+            rgb = self._buf_work_u8
         else:
             stride = 1
-            rgb = rgb_full
+            fh, fw = rgb_full.shape[:2]
+            self._ensure_work_buffers(fh, fw)
+            if rgb_full.flags["C_CONTIGUOUS"]:
+                rgb = rgb_full
+            else:
+                assert self._buf_work_u8 is not None
+                np.copyto(self._buf_work_u8, rgb_full)
+                rgb = self._buf_work_u8
 
-        fh, fw = rgb.shape[:2]
         ground_rects, ally_rects = self._get_tile_rects(
             fw, fh, orig_fw=orig_fw, orig_fh=orig_fh
         )
@@ -999,17 +1148,13 @@ class VisualTacticalPerceptionTracker:
             stride=stride,
         )
 
-        self._ensure_work_buffers(fh, fw)
-        assert self._buf_cur_f32 is not None
-        assert self._buf_tmp_3c is not None
-        assert self._buf_diff_bg is not None
-        assert self._buf_diff_prev is not None
+        assert self._buf_sum_bg_u16 is not None
+        assert self._buf_sum_prev_u16 is not None
         assert self._buf_static_mask is not None
+        assert self._buf_static_mask2 is not None
 
-        np.copyto(self._buf_cur_f32, rgb)
-        rgb_f32 = self._buf_cur_f32
-        diff_bg_map = self._buf_diff_bg
-        diff_prev_map = self._buf_diff_prev
+        sum_bg_map = self._buf_sum_bg_u16
+        sum_prev_map = self._buf_sum_prev_u16
 
         cam_sig = self._normalize_camera_sig(camera_shift)
         camera_shifted = bool(
@@ -1019,51 +1164,41 @@ class VisualTacticalPerceptionTracker:
         )
         self._prev_camera_sig = cam_sig
 
-        # 初始化或重置干净开战底图
+        # 初始化或重置干净开战底图及开局静态红色背景基线掩码
         if (
-            self._clean_bg_ema is None
-            or self._clean_bg_ema.shape != rgb_f32.shape
+            self._clean_bg_u8 is None
+            or self._clean_bg_u8.shape != rgb.shape
             or camera_shifted
         ):
-            self._clean_bg_ema = rgb_f32.copy()
-            if self._prev_rgb_f32 is None or self._prev_rgb_f32.shape != rgb_f32.shape:
-                self._prev_rgb_f32 = rgb_f32.copy()
+            self._clean_bg_u8 = rgb.copy()
+            self._clean_bg_ema = rgb.astype(np.float32)
+            if self._prev_rgb_u8 is None or self._prev_rgb_u8.shape != rgb.shape:
+                self._prev_rgb_u8 = rgb.copy()
             else:
-                np.copyto(self._prev_rgb_f32, rgb_f32)
-            diff_bg_map.fill(0.0)
-            diff_prev_map.fill(0.0)
+                np.copyto(self._prev_rgb_u8, rgb)
+            sum_bg_map.fill(0)
+            sum_prev_map.fill(0)
             motion_suppressed = camera_shifted
             first_or_reset = True
+            self._obs_ticks = 1
+            self._static_red_bg_mask = _extract_static_red_mask_u8(rgb)
+            if camera_shifted:
+                self._empty_floor_patches.clear()
+                self._empty_floors_seeded = False
+                self._ally_sprite_state.clear()
         else:
             first_or_reset = False
-            np.subtract(rgb_f32, self._clean_bg_ema, out=self._buf_tmp_3c)
-            np.abs(self._buf_tmp_3c, out=self._buf_tmp_3c)
-            np.add(
-                self._buf_tmp_3c[..., 0], self._buf_tmp_3c[..., 1], out=diff_bg_map
-            )
-            np.add(diff_bg_map, self._buf_tmp_3c[..., 2], out=diff_bg_map)
-            diff_bg_map *= 1.0 / 3.0
-
-            if (
-                self._prev_rgb_f32 is not None
-                and self._prev_rgb_f32.shape == rgb_f32.shape
-            ):
-                np.subtract(rgb_f32, self._prev_rgb_f32, out=self._buf_tmp_3c)
-                np.abs(self._buf_tmp_3c, out=self._buf_tmp_3c)
-                np.add(
-                    self._buf_tmp_3c[..., 0],
-                    self._buf_tmp_3c[..., 1],
-                    out=diff_prev_map,
-                )
-                np.add(diff_prev_map, self._buf_tmp_3c[..., 2], out=diff_prev_map)
-                diff_prev_map *= 1.0 / 3.0
+            self._obs_ticks += 1
+            self._compute_absdiff_sum3_u16(rgb, self._clean_bg_u8, sum_bg_map)
+            if self._prev_rgb_u8 is not None and self._prev_rgb_u8.shape == rgb.shape:
+                self._compute_absdiff_sum3_u16(rgb, self._prev_rgb_u8, sum_prev_map)
             else:
-                diff_prev_map.fill(0.0)
+                sum_prev_map.fill(0)
 
-            # 全屏镜头晃动 / 慢动作变暗 / 大招闪光抑制（避免花式索引大数组拷贝）
+            # 全屏镜头晃动 / 慢动作变暗 / 大招闪光抑制（26.0 * 3 == 78）
             valid_px_cnt = int(np.count_nonzero(valid_mask))
             if valid_px_cnt > 0:
-                np.greater(diff_prev_map, 26.0, out=self._buf_static_mask)
+                np.greater(sum_prev_map, 78, out=self._buf_static_mask)
                 np.logical_and(
                     self._buf_static_mask, valid_mask, out=self._buf_static_mask
                 )
@@ -1075,6 +1210,31 @@ class VisualTacticalPerceptionTracker:
             motion_suppressed = bool(
                 global_spike_ratio >= self.global_flash_ratio_threshold
             )
+
+            # 开局第 2 拍融合与首拍静止一致的红门呼吸微光背景，绝不把移动新敌人学入背景
+            if (
+                self._obs_ticks == 2
+                and not motion_suppressed
+                and self._static_red_bg_mask is not None
+                and self._static_red_bg_mask.shape == (fh, fw)
+            ):
+                if self._static_red_tmp is None or self._static_red_tmp.shape != (
+                    fh,
+                    fw,
+                ):
+                    self._static_red_tmp = np.empty((fh, fw), dtype=bool)
+                cur_red_bg = _extract_static_red_mask_u8(rgb, out=self._static_red_tmp)
+                np.less(sum_bg_map, 48, out=self._buf_static_mask)
+                np.less(sum_prev_map, 30, out=self._buf_static_mask2)
+                np.logical_and(
+                    self._buf_static_mask,
+                    self._buf_static_mask2,
+                    out=self._buf_static_mask,
+                )
+                np.logical_and(
+                    cur_red_bg, self._buf_static_mask, out=self._buf_static_mask
+                )
+                self._static_red_bg_mask |= self._buf_static_mask
 
         # 收集已知友方部署坐标（衰减其原地呼吸待机动画对敌情前景运动的干扰）
         ally_coords: set[tuple[int, int]] = set()
@@ -1107,7 +1267,12 @@ class VisualTacticalPerceptionTracker:
                     continue
 
                 t_rect = ground_rects[r, c]
-                hp_det = detect_enemy_hp_bar_in_roi(rgb, valid_mask, t_rect)
+                hp_det = detect_enemy_hp_bar_in_roi(
+                    rgb,
+                    valid_mask,
+                    t_rect,
+                    static_red_mask=self._static_red_bg_mask,
+                )
                 hp_flag = 1 if hp_det.detected else 0
 
                 motion_norm = 0.0
@@ -1127,29 +1292,27 @@ class VisualTacticalPerceptionTracker:
                     if sub_v.size >= 16:
                         v_cnt = int(np.count_nonzero(sub_v))
                         if v_cnt * 4 >= sub_v.size:
-                            sub_bg = diff_bg_map[my1:my2, mx1:mx2]
-                            # 静态格若最大底图差分 < 24.0，前景计数恒为零
-                            if float(sub_bg.max()) >= 24.0:
+                            sub_bg = sum_bg_map[my1:my2, mx1:mx2]
+                            # 静态格最大底图三通道绝对差和 < 72 时前景恒为零
+                            if int(sub_bg.max()) >= 72:
                                 bg_d = sub_bg[sub_v]
-                                pr_d = diff_prev_map[my1:my2, mx1:mx2][sub_v]
+                                pr_d = sum_prev_map[my1:my2, mx1:mx2][sub_v]
                                 inv_vcnt = 1.0 / float(v_cnt)
                                 moving_ratio = (
                                     float(
-                                        np.count_nonzero(
-                                            (bg_d >= 24.0) & (pr_d >= 12.0)
-                                        )
+                                        np.count_nonzero((bg_d >= 72) & (pr_d >= 36))
                                     )
                                     * inv_vcnt
                                 )
                                 strong_ratio = (
-                                    float(np.count_nonzero(bg_d >= 38.0)) * inv_vcnt
+                                    float(np.count_nonzero(bg_d >= 114)) * inv_vcnt
                                 )
                                 fg_ratio = max(
                                     moving_ratio,
                                     0.75 * strong_ratio
                                     if (
                                         strong_ratio >= 0.14
-                                        or float(pr_d.mean()) >= 4.0
+                                        or float(pr_d.mean()) >= 12.0
                                     )
                                     else 0.0,
                                 )
@@ -1176,18 +1339,20 @@ class VisualTacticalPerceptionTracker:
                 row_cells.append([pres_lvl, hp_flag, motion_norm])
             cells_out.append(row_cells)
 
-        # 慢速 EMA 原地更新静态干净像素（复用预分配缓冲区，零花式索引内存分配）
+        # 慢速 EMA 每 4 拍更新一次静态干净像素，并同步紧凑 _clean_bg_u8 参考底图
         if (
             self._clean_bg_ema is not None
             and not first_or_reset
             and not motion_suppressed
             and not camera_shifted
             and self.bg_ema_alpha > 0.0
+            and (self._obs_ticks % 4 == 0)
         ):
             static_mask = self._buf_static_mask
-            np.less(diff_prev_map, 8.0, out=static_mask)
+            np.less(sum_prev_map, 24, out=static_mask)
             np.logical_and(static_mask, valid_mask, out=static_mask)
-            np.logical_and(static_mask, diff_bg_map < 22.0, out=static_mask)
+            np.less(sum_bg_map, 66, out=self._buf_static_mask2)
+            np.logical_and(static_mask, self._buf_static_mask2, out=static_mask)
             for r in range(rows):
                 for c in range(cols):
                     if presence_mat[r, c] > 0.0 or (r, c) in ally_coords:
@@ -1198,8 +1363,12 @@ class VisualTacticalPerceptionTracker:
                         x_hi = min(fw, int(tx) + int(tw))
                         static_mask[y_lo:y_hi, x_lo:x_hi] = False
             if static_mask.any():
-                a = self.bg_ema_alpha
-                np.subtract(rgb_f32, self._clean_bg_ema, out=self._buf_tmp_3c)
+                shape_3c = (fh, fw, 3)
+                if self._buf_tmp_3c is None or self._buf_tmp_3c.shape != shape_3c:
+                    self._buf_tmp_3c = np.empty(shape_3c, dtype=np.float32)
+                a = min(0.5, self.bg_ema_alpha * 4.0)
+                np.copyto(self._buf_tmp_3c, rgb)
+                np.subtract(self._buf_tmp_3c, self._clean_bg_ema, out=self._buf_tmp_3c)
                 self._buf_tmp_3c *= a
                 np.multiply(
                     self._buf_tmp_3c,
@@ -1211,19 +1380,17 @@ class VisualTacticalPerceptionTracker:
                     self._buf_tmp_3c,
                     out=self._clean_bg_ema,
                 )
+                assert self._clean_bg_u8 is not None
+                np.rint(self._clean_bg_ema, out=self._buf_tmp_3c)
+                np.clip(self._buf_tmp_3c, 0.0, 255.0, out=self._buf_tmp_3c)
+                np.copyto(self._clean_bg_u8, self._buf_tmp_3c, casting="unsafe")
 
-        # 双缓冲零拷贝交换当前帧至 _prev_rgb_f32
+        # 更新上一帧紧凑 uint8 参考缓冲
         if not first_or_reset:
-            if (
-                self._prev_rgb_f32 is not None
-                and self._prev_rgb_f32.shape == rgb_f32.shape
-            ):
-                self._prev_rgb_f32, self._buf_cur_f32 = (
-                    self._buf_cur_f32,
-                    self._prev_rgb_f32,
-                )
+            if self._prev_rgb_u8 is None or self._prev_rgb_u8.shape != rgb.shape:
+                self._prev_rgb_u8 = rgb.copy()
             else:
-                self._prev_rgb_f32 = rgb_f32.copy()
+                np.copyto(self._prev_rgb_u8, rgb)
 
         # 全局活跃敌情格数与最近蓝门敌距
         active_coords = np.argwhere(presence_mat > 0.0)
@@ -1245,10 +1412,43 @@ class VisualTacticalPerceptionTracker:
                 )
                 near_goal_alert[ri, ci] = round(alert_v, 3)
 
-        # 在场友方干员粗粒度血条检测（直接传入工作平面 uint8 rgb）
-        ally_by_name: dict[str, dict[str, float | int]] = {}
-        ally_by_coord: dict[tuple[int, int], dict[str, float | int]] = {}
+        # 记录部署前尚未站人且无敌情的干净空地板基准块（全部采满后短路跳过双层循环）
+        active_ally_keys: set[tuple[str, int, int]] = set()
+        if (
+            not self._empty_floors_seeded
+            and not panel_open
+            and not motion_suppressed
+        ):
+            missing_any = False
+            for r in range(rows):
+                for c in range(cols):
+                    if (r, c) in self._empty_floor_patches:
+                        continue
+                    if (r, c) in ally_coords or float(presence_mat[r, c]) > 0.0:
+                        missing_any = True
+                        continue
+                    ax, ay, aw, ah = (int(v) for v in ally_rects[r, c])
+                    px1 = max(0, ax + int(round(0.16 * aw)))
+                    px2 = min(fw, ax + int(round(0.84 * aw)))
+                    py1 = max(0, ay + int(round(0.05 * ah)))
+                    py2 = min(fh, ay + int(round(0.86 * ah)))
+                    if px2 - px1 >= 6 and py2 - py1 >= 6:
+                        sub_vm = valid_mask[py1:py2, px1:px2]
+                        if sub_vm.size > 0 and float(sub_vm.mean()) >= 0.75:
+                            self._empty_floor_patches[(r, c)] = rgb[
+                                py1:py2, px1:px2
+                            ].astype(np.float32)
+            if not missing_any:
+                self._empty_floors_seeded = True
+
+        # 在场友方干员粗粒度血条检测 + 空地板退场特征跟踪
+        ally_by_name: dict[str, dict[str, Any]] = {}
+        ally_by_coord: dict[tuple[int, int], dict[str, Any]] = {}
         for dep, ri, ci in valid_deployed:
+            op_name = str(dep.get("name") or "").strip()
+            ally_key = (op_name or f"@{ri},{ci}", ri, ci)
+            active_ally_keys.add(ally_key)
+
             nearby_enemy = bool(presence_mat[ri, ci] > 0.0)
             if not nearby_enemy:
                 for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
@@ -1266,14 +1466,96 @@ class VisualTacticalPerceptionTracker:
                 valid_mask,
                 nearby_enemy,
             )
-            status_entry: dict[str, float | int] = {
-                "hp_ratio_coarse": float(ally_det.hp_ratio_coarse),
-                "under_pressure": int(ally_det.under_pressure),
+            hp_coarse = float(ally_det.hp_ratio_coarse)
+            under_press = int(ally_det.under_pressure)
+
+            # 比对部署前空地板基准与部署后干员站场纹理基准
+            sp_st = self._ally_sprite_state.setdefault(
+                ally_key,
+                {
+                    "peak_floor_mad": 0.0,
+                    "sprite_patch": None,
+                    "min_hp_seen": 1.0,
+                    "saw_bar": False,
+                    "empty_floor_streak": 0,
+                },
+            )
+            if ally_det.bar_visible:
+                sp_st["saw_bar"] = True
+                sp_st["min_hp_seen"] = min(float(sp_st["min_hp_seen"]), hp_coarse)
+
+            empty_floor_hit = False
+            ax, ay, aw, ah = (int(v) for v in ally_rects[ri, ci])
+            px1 = max(0, ax + int(round(0.16 * aw)))
+            px2 = min(fw, ax + int(round(0.84 * aw)))
+            py1 = max(0, ay + int(round(0.05 * ah)))
+            py2 = min(fh, ay + int(round(0.86 * ah)))
+            floor_ref = self._empty_floor_patches.get((ri, ci))
+            if (
+                floor_ref is not None
+                and not panel_open
+                and not motion_suppressed
+                and (px2 - px1) == floor_ref.shape[1]
+                and (py2 - py1) == floor_ref.shape[0]
+            ):
+                sub_vm = valid_mask[py1:py2, px1:px2]
+                if sub_vm.size > 0 and float(sub_vm.mean()) >= 0.75:
+                    cur_patch = rgb[py1:py2, px1:px2].astype(np.float32)
+                    floor_mad = float(np.abs(cur_patch - floor_ref).mean())
+                    if floor_mad >= 14.0:
+                        if floor_mad > float(sp_st["peak_floor_mad"]):
+                            sp_st["peak_floor_mad"] = floor_mad
+                        if sp_st["sprite_patch"] is None:
+                            sp_st["sprite_patch"] = cur_patch.copy()
+                        else:
+                            sp_st["sprite_patch"] = (
+                                0.85 * sp_st["sprite_patch"] + 0.15 * cur_patch
+                            )
+
+                    had_unit_evidence = (
+                        float(sp_st["peak_floor_mad"]) >= 14.0
+                        or bool(sp_st["saw_bar"])
+                        or float(sp_st["min_hp_seen"]) <= 0.75
+                    )
+                    sprite_ref = sp_st["sprite_patch"]
+                    sprite_mad = (
+                        float(np.abs(cur_patch - sprite_ref).mean())
+                        if sprite_ref is not None
+                        else 99.0
+                    )
+                    if (
+                        not ally_det.bar_visible
+                        and had_unit_evidence
+                        and floor_mad <= 9.5
+                        and (sprite_mad >= 10.0 or float(sp_st["min_hp_seen"]) <= 0.50)
+                    ):
+                        empty_floor_hit = True
+
+            if empty_floor_hit:
+                sp_st["empty_floor_streak"] = int(sp_st["empty_floor_streak"]) + 1
+                # 在场格已退回空地板特征：严禁默认回报 hp_ratio_coarse=1.0 满血！
+                hp_coarse = 0.0
+                under_press = 1
+            else:
+                sp_st["empty_floor_streak"] = 0
+
+            status_entry: dict[str, Any] = {
+                "hp_ratio_coarse": hp_coarse,
+                "under_pressure": under_press,
+                "bar_visible": bool(ally_det.bar_visible),
+                "empty_floor_detected": empty_floor_hit,
+                "empty_floor_streak": int(sp_st["empty_floor_streak"]),
+                "min_hp_seen": float(sp_st["min_hp_seen"]),
             }
             ally_by_coord[(ri, ci)] = status_entry
-            op_name = str(dep.get("name") or "").strip()
             if op_name:
                 ally_by_name[op_name] = status_entry
+
+        # 清理已主动撤退或不在场的历史站场缓存键，允许后续再部署重新建模
+        if len(self._ally_sprite_state) > len(active_ally_keys):
+            for stale_k in list(self._ally_sprite_state.keys()):
+                if stale_k not in active_ally_keys:
+                    self._ally_sprite_state.pop(stale_k, None)
 
         coarse_visual_grid: dict[str, Any] = {
             "rows": int(rows),

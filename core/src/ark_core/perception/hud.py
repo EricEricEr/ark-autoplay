@@ -874,11 +874,25 @@ class HudRecognizer:
             return None
         p = patch.astype(np.int32)
         r, g, b = p[..., 0], p[..., 1], p[..., 2]
-        # 2X 激活态通常带有高亮青蓝/橙黄底或亮像素明显偏高
+        # 1. 兼容合成帧/着色主题的青蓝或暖黄高亮态
         cyan_accent = ((b > 170) & (g > 130) & (r < 120)).mean()
         warm_accent = ((r > 190) & (g > 110) & (b < 90)).mean()
         if cyan_accent > 0.08 or warm_accent > 0.08:
             return True
+        # 2. 实机明日方舟原版 1X/2X 均为白字深灰底：
+        #    1X 下方为单三角 ▶（列跨度 ~18px、白像素 ~137），
+        #    2X 下方为双三角 ▶▶（列跨度 ~30px、白像素 ~256）且左上方数字为 "2"
+        ph, pw = patch.shape[:2]
+        if ph >= 50 and pw >= 74:
+            tri_sub = patch[35:51, 16:74].astype(np.float32).mean(axis=2) > 185.0
+            tri_white_px = int(tri_sub.sum())
+            tri_col_span = int(tri_sub.any(axis=0).sum())
+            if tri_col_span >= 24 and tri_white_px >= 195:
+                return True
+            if tri_col_span >= 21 and tri_white_px >= 165:
+                digit_val, digit_conf = self.ocr.recognize_int(patch[4:31, 14:36])
+                if digit_val == 2 and digit_conf >= 0.55:
+                    return True
         bright = ((r > 200) & (g > 200) & (b > 200)).mean()
         if bright > 0.03:
             return False

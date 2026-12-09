@@ -1635,6 +1635,9 @@ def battle_decision_loop(
     skill_ready_detector: Callable[[Any, list[dict[str, Any]]], dict[str, bool | None]]
     | None = None,
     v9_visual_detector: Any | None = None,
+    hand_bar_recognizer: Any | None = None,
+    deploy_abort_backoff_ticks: int = 6,
+    auto_unpause_streak: int = 3,
 ) -> LoopStats:
     """战斗段决策循环状态机（**纯逻辑**，假 policy + 假状态流可全程驱动）。
 
@@ -1797,6 +1800,42 @@ def battle_decision_loop(
     _defeat_empty_streak: dict[str, int] = {}
     _recent_low_hp_seen: dict[str, bool] = {}
     _dynamic_granted_bonus_by_id: dict[str, int] = {}
+    _deploy_backoff_until_tick: dict[str, int] = {}
+    _consecutive_paused_ticks: int = 0
+    _last_hand_bar_snap: Any = None
+
+    _hand_roster_entries: list[dict[str, Any]] = []
+    if isinstance(meta.get("policy_roster"), (list, tuple)) and meta["policy_roster"]:
+        for _op in meta["policy_roster"]:
+            if isinstance(_op, dict) and str(_op.get("name") or "").strip():
+                _nm = str(_op["name"]).strip()
+                _c_v = (
+                    cost_by_name.get(_nm)
+                    if cost_by_name is not None and _nm in cost_by_name
+                    else _op.get("cost")
+                )
+                _hand_roster_entries.append(
+                    {
+                        "name": _nm,
+                        "id": str(_op.get("id") or ""),
+                        "cost": _c_v if _c_v is not None else 99,
+                    }
+                )
+    if not _hand_roster_entries:
+        for _nm in squad_names:
+            _hand_roster_entries.append(
+                {
+                    "name": _nm,
+                    "id": "",
+                    "cost": (
+                        cost_by_name.get(_nm, 99) if cost_by_name is not None else 99
+                    ),
+                }
+            )
+    if hand_bar_recognizer is not None:
+        _reset_hb = getattr(hand_bar_recognizer, "reset", None)
+        if callable(_reset_hb):
+            _reset_hb()
 
     def _respawn_duration_for(op_name: str) -> float:
         return resolve_operator_respawn_seconds(
@@ -2076,26 +2115,77 @@ def battle_decision_loop(
             ]:
                 _cooldown_until_game_s.pop(cd_name, None)
 
-        # 待核验部署机制（Pending Deploy Verification）：若上一拍 Deploy 未扣费落位，
-        # 从 history 与 model_actions 撤销幽灵记录，释放格子并允许后续重部署。
+        # 自动解冻保护：免暂停直拖模式下若连续多拍误入暂停态，
+        # 主动点击一次解除暂停，避免卡死 PAUSE
+        if (
+            auto_unpause_streak > 0
+            and state.get("paused") is True
+            and not bool(getattr(channel, "_use_pause_for_deploy", True))
+        ):
+            _consecutive_paused_ticks += 1
+            if _consecutive_paused_ticks >= int(auto_unpause_streak):
+                _ensure_ctrl = getattr(channel, "_ensure_controller", None)
+                if callable(_ensure_ctrl):
+                    with contextlib.suppress(Exception):
+                        _ctrl_obj = _ensure_ctrl()
+                        if hasattr(_ctrl_obj, "toggle_pause"):
+                            _ctrl_obj.toggle_pause()
+                _consecutive_paused_ticks = 0
+        else:
+            _consecutive_paused_ticks = 0
+
+        # 待核验部署机制（Pending Deploy Verification）：
+        # 优先使用纯视觉手牌离场核验（抗 DP OCR 噪声与误撤回），
+        # 无视觉手牌识别器时回退 DP 扣费判据。
         if pending_deploy is not None:
-            if cfg.verify_deploy_dp and _is_unspent_ghost_deploy(
-                pending_deploy,
-                state,
-                cfg.deploy_dp_margin,
-                cost_overrides=cost_by_name,
-                max_dp=float(meta_max_dp) if meta_max_dp is not None else 99.0,
-                disable_natural_cost_regen=meta_disable_regen,
-                cost_regen_scale=meta_regen_scale,
+            _ghost_act = pending_deploy["action"]
+            _ghost_nm = str(_ghost_act.get("name") or "")
+            _ghost_type = str(_ghost_act.get("type") or "")
+            _ghost_v9 = str(_ghost_act.get("v9_kind") or "").strip().lower()
+            _is_regular_op_dep = (
+                _ghost_type == "Deploy"
+                and _ghost_nm in squad_names
+                and _ghost_v9 not in ("token", "stage_token", "summon", "stage_device")
+            )
+            _should_revert = False
+            _visual_decided = False
+            if (
+                _is_regular_op_dep
+                and hand_bar_recognizer is not None
+                and sample.frame is not None
+                and hasattr(hand_bar_recognizer, "verify_operator_left_hand")
             ):
-                ghost_act = pending_deploy["action"]
-                ghost_nm = str(ghost_act.get("name") or "")
-                _remove_last_identity(history, ghost_act)
-                _remove_last_identity(stats.model_actions, ghost_act)
-                if ghost_nm:
-                    _deployed_since_game_s.pop(ghost_nm, None)
-                    _defeat_empty_streak.pop(ghost_nm, None)
-                    _recent_low_hp_seen.pop(ghost_nm, None)
+                _cur_dep_set = set(_deployed_since_game_s.keys())
+                _left_ok, _v_det = hand_bar_recognizer.verify_operator_left_hand(
+                    sample.frame,
+                    _ghost_nm,
+                    _hand_roster_entries,
+                    pre_snapshot=pending_deploy.get("pre_hand_snap"),
+                    deployed_names=_cur_dep_set,
+                )
+                _visual_decided = True
+                _should_revert = not bool(_left_ok)
+            if not _visual_decided and cfg.verify_deploy_dp:
+                _should_revert = _is_unspent_ghost_deploy(
+                    pending_deploy,
+                    state,
+                    cfg.deploy_dp_margin,
+                    cost_overrides=cost_by_name,
+                    max_dp=float(meta_max_dp) if meta_max_dp is not None else 99.0,
+                    disable_natural_cost_regen=meta_disable_regen,
+                    cost_regen_scale=meta_regen_scale,
+                )
+            if _should_revert:
+                _remove_last_identity(history, _ghost_act)
+                _remove_last_identity(stats.model_actions, _ghost_act)
+                if _ghost_nm:
+                    _deployed_since_game_s.pop(_ghost_nm, None)
+                    _defeat_empty_streak.pop(_ghost_nm, None)
+                    _recent_low_hp_seen.pop(_ghost_nm, None)
+                    if deploy_abort_backoff_ticks > 0:
+                        _deploy_backoff_until_tick[_ghost_nm] = (
+                            stats.ticks + int(deploy_abort_backoff_ticks)
+                        )
                 stats.actions_sent = max(0, stats.actions_sent - 1)
                 stats.actions_lost += 1
                 stats.unverified_deploys_reverted += 1
@@ -2235,6 +2325,95 @@ def battle_decision_loop(
             else base_synth
         )
         synth_state = _apply_v9_hand_perception(sample.frame, synth_state, cur_bsec)
+
+        # 纯视觉手牌身份与冷却/槽位像素对齐
+        # （杜绝静态盲猜槽位导致抓错卡、抓冷却卡、被鸟笼顶偏）
+        _last_hand_bar_snap = None
+        if (
+            hand_bar_recognizer is not None
+            and sample.frame is not None
+            and hasattr(hand_bar_recognizer, "recognize_hand")
+        ):
+            _dep_now_set = {
+                str(d.get("name") or "")
+                for d in (synth_state.get("deployed") or ())
+                if isinstance(d, dict) and d.get("name")
+            }
+            _hb_snap = hand_bar_recognizer.recognize_hand(
+                sample.frame,
+                _hand_roster_entries,
+                deployed_names=_dep_now_set,
+            )
+            _last_hand_bar_snap = _hb_snap
+            _orig_hand = synth_state.get("hand") or []
+            _patched_hand: list[dict[str, Any]] = []
+            for _h_item in _orig_hand:
+                if not isinstance(_h_item, dict):
+                    _patched_hand.append(_h_item)
+                    continue
+                _hc = dict(_h_item)
+                _h_nm = str(_hc.get("name") or "")
+                _vis_sl = _hb_snap.by_name.get(_h_nm) if _h_nm else None
+                if _vis_sl is not None and not _vis_sl.is_token:
+                    _hc["rect"] = _vis_sl.to_rect_720p()
+                    _hc["slot_index"] = int(_vis_sl.slot_index)
+                    _hc["total_visible_cards"] = int(_vis_sl.total_visible_cards)
+                    _hc["visual_match_conf"] = float(_vis_sl.match_confidence)
+                    if _vis_sl.is_cooling:
+                        _hc["cooling"] = True
+                        _hc["available"] = False
+                elif _hb_snap.total_visible_cards >= 12 and _h_nm:
+                    # 13+ 卡溢出到左侧屏外：清旧 rect 并标屏外槽位，防误抓邻卡
+                    _hc.pop("rect", None)
+                    _hc["slot_index"] = int(_hb_snap.total_visible_cards)
+                    _hc["total_visible_cards"] = int(_hb_snap.total_visible_cards) + 1
+                if _h_nm and stats.ticks < _deploy_backoff_until_tick.get(_h_nm, -1):
+                    _hc["available"] = False
+                    _hc["deploy_backoff"] = True
+                _patched_hand.append(_hc)
+            synth_state = dict(synth_state)
+            synth_state["hand"] = _patched_hand
+            # 若最右侧槽位 0 视觉确认为 token 卡（如障碍物），
+            # 同步更新首个 stage_token 真实 rect 与冷却态
+            if (
+                0 in _hb_snap.token_slot_indices
+                and _hb_snap.slots
+                and isinstance(synth_state.get("stage_tokens"), list)
+                and synth_state["stage_tokens"]
+            ):
+                _st_list = [
+                    dict(x) if isinstance(x, dict) else x
+                    for x in synth_state["stage_tokens"]
+                ]
+                if isinstance(_st_list[0], dict):
+                    _tok0 = _hb_snap.slots[0]
+                    _st_list[0]["rect"] = _tok0.to_rect_720p()
+                    _st_list[0]["slot_index"] = 0
+                    if _tok0.is_cooling:
+                        _st_list[0]["cooling"] = True
+                        _st_list[0]["available"] = False
+                    synth_state["stage_tokens"] = _st_list
+        elif _deploy_backoff_until_tick:
+            _orig_hand_bo = synth_state.get("hand") or []
+            _patched_bo: list[dict[str, Any]] = []
+            _bo_changed = False
+            for _h_item in _orig_hand_bo:
+                if isinstance(_h_item, dict):
+                    _h_nm = str(_h_item.get("name") or "")
+                    _in_bo = _h_nm and (
+                        stats.ticks < _deploy_backoff_until_tick.get(_h_nm, -1)
+                    )
+                    if _in_bo:
+                        _hc = dict(_h_item)
+                        _hc["available"] = False
+                        _hc["deploy_backoff"] = True
+                        _patched_bo.append(_hc)
+                        _bo_changed = True
+                        continue
+                _patched_bo.append(_h_item)
+            if _bo_changed:
+                synth_state = dict(synth_state)
+                synth_state["hand"] = _patched_bo
         prev_in_2x = bool(synth_state.get("in_speedup", False))
         if milestone_tracker is not None:
             synth_state = dict(synth_state)
@@ -2322,8 +2501,16 @@ def battle_decision_loop(
             update_ctx(synth_state, list(history))
 
         if not channel.push_actions(batch):
-            # 动作链被拒/回收超时（如 Deploy 等费自等待超窗口）：
-            # 计入丢失、不入台账，循环继续等下一拍
+            # 动作链被拒/回收超时（如 Deploy 拖拽中止或等费超时）：
+            # 计入丢失、不入台账，并对失败 Deploy 施加退避冷却防止高频死磕重试
+            if deploy_abort_backoff_ticks > 0:
+                for _fail_act in batch:
+                    if str(_fail_act.get("type") or "") == "Deploy":
+                        _fnm = str(_fail_act.get("name") or "")
+                        if _fnm:
+                            _deploy_backoff_until_tick[_fnm] = (
+                                stats.ticks + int(deploy_abort_backoff_ticks)
+                            )
             stats.actions_lost += len(batch)
             continue
 
@@ -2434,6 +2621,8 @@ def battle_decision_loop(
                         pend["expected_cost"] = float(v_card["cost"])
                 if meta_max_dp is not None:
                     pend["max_dp"] = meta_max_dp
+                if _last_hand_bar_snap is not None:
+                    pend["pre_hand_snap"] = _last_hand_bar_snap
                 pending_deploy = pend
         prev_tick_sent_action = True
     else:

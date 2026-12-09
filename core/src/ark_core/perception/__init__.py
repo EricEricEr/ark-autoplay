@@ -17,6 +17,16 @@ from ark_core.perception.hud import (
     detect_top_leak_badge,
     normalize_frame_720p,
 )
+from ark_core.perception.roster_visual import (
+    DetailLayoutConfig,
+    GridLayoutConfig,
+    VisualOperatorCard,
+    VisualRosterResult,
+    parse_operator_detail_screenshot,
+    parse_roster_grid_screenshot,
+    recognize_roster_from_screenshots,
+    strip_lv_prefix_for_digit_roi,
+)
 from ark_core.perception.state_builder import PerceptionStateBuilder
 from ark_core.perception.tile_map import (
     BASELINE_720P_HEIGHT,
@@ -48,8 +58,10 @@ __all__ = [
     "BattleCameraModel",
     "CameraExtrinsics",
     "CameraIntrinsics",
+    "DetailLayoutConfig",
     "DeployDiamondResult",
     "DigitSegmentOCR",
+    "GridLayoutConfig",
     "HomographyTileMapper",
     "HudObservation",
     "HudRecognizer",
@@ -61,6 +73,8 @@ __all__ = [
     "TileHit",
     "TilePosLevel",
     "TilePosProjector",
+    "VisualOperatorCard",
+    "VisualRosterResult",
     "compute_third_star_cyan_ratio",
     "core_row_to_gamedata_row",
     "count_lit_settlement_stars",
@@ -70,4 +84,8 @@ __all__ = [
     "gamedata_row_to_core_row",
     "load_tile_pos_level",
     "normalize_frame_720p",
+    "parse_operator_detail_screenshot",
+    "parse_roster_grid_screenshot",
+    "recognize_roster_from_screenshots",
+    "strip_lv_prefix_for_digit_roi",
 ]

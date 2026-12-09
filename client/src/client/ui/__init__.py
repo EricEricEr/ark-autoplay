@@ -1,9 +1,19 @@
-"""最小用户界面（stub）。
+"""玩家端桌面界面：不可跳过风险告知、首次运行公开数据引导、主作战控制与阶段 4.5 辅助面板。"""
 
-职责：
-    - 最小界面：选关 / 启停 / 日志展示；
-    - 承载首次启动风险告知（risk_notice）入口；
-    - 技术选型未定（实现阶段按安装包体积约束评估）。
+from client.ui.app import (
+    ArkClientWindow,
+    BattleSessionConfig,
+    ClientAppController,
+    Stage45State,
+    main,
+    run_self_check,
+)
 
-TODO(M0): 界面框架选型与最小界面骨架实现。
-"""
+__all__ = [
+    "ArkClientWindow",
+    "BattleSessionConfig",
+    "ClientAppController",
+    "Stage45State",
+    "main",
+    "run_self_check",
+]

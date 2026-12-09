@@ -15,6 +15,24 @@ ACTION_NAMES: tuple[str, ...] = ("deploy", "skill", "retreat", "wait")
 TRIGGER_NAMES: tuple[str, ...] = ("none", "kills", "costs")
 FACING_NAMES: tuple[str, ...] = ("RIGHT", "DOWN", "LEFT", "UP")
 
+_V10_4_ALIASES: dict[str, tuple[str, ...]] = {
+    "chosen_operator": ("operator", "chosen_operator"),
+    "roster_loadout": ("roster_loadout", "loadout_feats"),
+    "timing_loadout": ("timing_loadout", "op_loadout"),
+    "timing_v8_mech": ("timing_v8_mech", "op_v8_mech"),
+    "timing_v8_matchup": ("timing_v8_matchup", "op_v8_matchup"),
+    "timing_v9_slot": ("timing_v9_slot", "op_v9_slot"),
+}
+
+_ORT_TYPE_TO_NP: dict[str, np.dtype[Any]] = {
+    "tensor(float)": np.dtype(np.float32),
+    "tensor(float16)": np.dtype(np.float16),
+    "tensor(double)": np.dtype(np.float64),
+    "tensor(int64)": np.dtype(np.int64),
+    "tensor(int32)": np.dtype(np.int32),
+    "tensor(bool)": np.dtype(np.bool_),
+}
+
 
 @dataclass(frozen=True)
 class PolicyDecision:
@@ -58,8 +76,11 @@ class OnnxUnifiedPolicyRunner:
             sess_options=opts,
             providers=["CPUExecutionProvider"],
         )
-        self.input_names = tuple(i.name for i in self.session.get_inputs())
+        self.input_meta = tuple(self.session.get_inputs())
+        self.input_names = tuple(i.name for i in self.input_meta)
         self.output_names = tuple(o.name for o in self.session.get_outputs())
+        self.is_v10_4: bool = "coarse_vis_grid" in self.input_names
+        self.model_variant: str = "v10_4" if self.is_v10_4 else "v1"
 
     def warmup(self, state_tensors: Mapping[str, Any], *, runs: int = 3) -> None:
         """预热 ORT 内存分配器与线程池，消除首帧冷启动毛刺。"""
@@ -67,18 +88,87 @@ class OnnxUnifiedPolicyRunner:
         for _ in range(max(1, int(runs))):
             self.session.run(list(self.output_names), feed)
 
+    def _resolve_v10_4_input(
+        self,
+        name: str,
+        state_tensors: Mapping[str, Any],
+        batch_size: int,
+        c_len: int,
+        s_len: int,
+    ) -> np.ndarray:
+        for cand in _V10_4_ALIASES.get(name, (name,)):
+            if cand in state_tensors and state_tensors[cand] is not None:
+                val = state_tensors[cand]
+                if isinstance(val, bool):
+                    return np.full((batch_size,), val, dtype=np.bool_)
+                return np.asarray(val)
+
+        if name == "has_stage_crates":
+            return np.zeros((batch_size,), dtype=np.bool_)
+        if name == "episodic_tokens":
+            return np.zeros((batch_size, 16, 16), dtype=np.float32)
+        if name == "episodic_mask":
+            return np.zeros((batch_size, 16), dtype=np.bool_)
+        if name == "recent_summary":
+            rec = np.zeros((batch_size, 8), dtype=np.float32)
+            rec[:, 7] = 1.0
+            return rec
+        if name == "coarse_vis_grid":
+            return np.zeros((batch_size, c_len, 4), dtype=np.float32)
+        if name == "coarse_ally_hp":
+            out = np.zeros((batch_size, s_len, 2), dtype=np.float32)
+            out[..., 0] = 1.0
+            return out
+        if name == "op_coarse_ally_hp":
+            out = np.zeros((batch_size, 2), dtype=np.float32)
+            out[:, 0] = 1.0
+            return out
+        if name == "ally_skill_active":
+            return np.zeros((batch_size, s_len, 1), dtype=np.float32)
+        if name == "op_skill_active":
+            return np.zeros((batch_size, 1), dtype=np.float32)
+        raise KeyError(f"缺少 v10_4 ONNX 输入张量: {name}")
+
     def _build_feed(self, state_tensors: Mapping[str, Any]) -> dict[str, np.ndarray]:
-        key_map = {"chosen_operator": "operator"}
+        cells_raw = state_tensors.get("cells")
+        roster_raw = state_tensors.get("roster")
+        b_sz = int(np.asarray(cells_raw).shape[0]) if cells_raw is not None else 1
+        c_len = int(np.asarray(cells_raw).shape[1]) if cells_raw is not None else 1
+        s_len = int(np.asarray(roster_raw).shape[1]) if roster_raw is not None else 1
+
         feed: dict[str, np.ndarray] = {}
-        for name in self.input_names:
-            name_str = str(name)
-            src_key = key_map.get(name_str, name_str)
-            if src_key not in state_tensors:
-                raise KeyError(f"缺少 ONNX 输入张量: {name_str} (mapped={src_key})")
-            val = state_tensors[src_key]
-            arr = np.asarray(val)
+        for inp in self.input_meta:
+            name_str = str(inp.name)
+            if self.is_v10_4:
+                arr = self._resolve_v10_4_input(name_str, state_tensors, b_sz, c_len, s_len)
+            else:
+                src_key = "operator" if name_str == "chosen_operator" else name_str
+                if src_key not in state_tensors:
+                    raise KeyError(f"缺少 ONNX 输入张量: {name_str} (mapped={src_key})")
+                arr = np.asarray(state_tensors[src_key])
+
+            exp_rank = len(inp.shape)
+            if arr.ndim == exp_rank - 1 and name_str in (
+                "roster_ids",
+                "timing_ids",
+                "ally_skill_active",
+                "op_skill_active",
+            ):
+                arr = arr[..., None]
+            elif arr.ndim == 0 and exp_rank == 1 and name_str == "has_stage_crates":
+                arr = np.full((b_sz,), bool(arr.item()), dtype=np.bool_)
+
+            exp_dt = _ORT_TYPE_TO_NP.get(str(inp.type))
+            if exp_dt is not None and arr.dtype != exp_dt:
+                arr = arr.astype(exp_dt, copy=False)
             feed[name_str] = arr
         return feed
+
+    def infer_raw(self, state_tensors: Mapping[str, Any]) -> dict[str, np.ndarray]:
+        """执行批量原始 ONNX 前向推理，返回全部原始输出头字典。"""
+        feed = self._build_feed(state_tensors)
+        raw_outs = self.session.run(list(self.output_names), feed)
+        return {k: np.asarray(v) for k, v in zip(self.output_names, raw_outs, strict=True)}
 
     def infer(
         self,

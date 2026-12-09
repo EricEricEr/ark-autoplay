@@ -36,9 +36,11 @@ from ark_core.export.to_onnx import (
     HeadAccuracyMetrics,
     LatencyMetrics,
     UnifiedPolicyExportWrapper,
+    UnifiedPolicyV10_4ExportWrapper,
     build_ort_feed,
     compute_head_metrics,
     create_ort_session,
+    data_dict_to_v10_4_wrapper_tuple,
     data_dict_to_wrapper_tuple,
     measure_ort_latency,
 )
@@ -431,16 +433,34 @@ def quantize_and_evaluate(
         was_training = policy.training
         policy.eval()
         grid_hw = (int(eval_data["grid_hw"][0]), int(eval_data["grid_hw"][1]))
-        explicit_act = any(i.name == "action_type" for i in q_session.get_inputs())
-        wrapper = UnifiedPolicyExportWrapper(
-            policy,
-            grid_hw=grid_hw,
-            max_legal=int(eval_data.get("max_legal") or 64),
-            explicit_action_type=explicit_act,
-        ).eval()
-        inp_tuple = data_dict_to_wrapper_tuple(
-            eval_data, explicit_action_type=explicit_act
-        )
+        q_inp_names = {str(i.name) for i in q_session.get_inputs()}
+        explicit_act = "action_type" in q_inp_names
+        is_v10_4 = "coarse_vis_grid" in q_inp_names
+        if is_v10_4:
+            eff_ml = (
+                int(eval_data["max_legal"])
+                if eval_data.get("max_legal") is not None
+                else int(getattr(policy, "eval_max_legal", 24))
+            )
+            wrapper: nn.Module = UnifiedPolicyV10_4ExportWrapper(
+                policy,
+                grid_hw=grid_hw,
+                max_legal=eff_ml,
+                explicit_action_type=explicit_act,
+            ).eval()
+            inp_tuple = data_dict_to_v10_4_wrapper_tuple(
+                eval_data, explicit_action_type=explicit_act
+            )
+        else:
+            wrapper = UnifiedPolicyExportWrapper(
+                policy,
+                grid_hw=grid_hw,
+                max_legal=int(eval_data.get("max_legal") or 64),
+                explicit_action_type=explicit_act,
+            ).eval()
+            inp_tuple = data_dict_to_wrapper_tuple(
+                eval_data, explicit_action_type=explicit_act
+            )
         try:
             with torch.inference_mode():
                 pt_tuple = wrapper(*inp_tuple)

@@ -38,6 +38,7 @@ from client.input.base import InputError, TouchBackend
 from client.input.chain import FallbackTouchChain
 from client.input.controller import ArknightsTouchController, CoordinateMapper
 from client.input.nemu_touch import NemuTouchBackend
+from client.perception_encoder import FrameToV10_4ContextEncoder
 from client.risk_notice import (
     RISK_NOTICE_TEXT,
     RISK_NOTICE_VERSION,
@@ -48,7 +49,6 @@ from client.risk_notice import (
 from client.runtime.onnx_policy import OnnxUnifiedPolicyRunner
 from client.runtime.zero_maa import assert_zero_maacore_loaded
 from client.scheduler import (
-    DefaultStaticContextEncoder,
     SchedulerConfig,
     TacticalScheduler,
     TickExecutionResult,
@@ -56,12 +56,13 @@ from client.scheduler import (
 
 
 def _resolve_default_bundled_onnx() -> Path | None:
-    """在打包运行环境（或带默认 models/ 目录）下探测附带的 ONNX 模型文件。"""
+    """在打包运行环境（或带默认 models/ 目录）下探测附带的 ONNX 模型文件（INT8 优先）。"""
     candidates: list[Path] = []
     if getattr(sys, "frozen", False):
         exe_dir = Path(sys.executable).resolve().parent
-        candidates.append(exe_dir / "models" / "retrain_v10_4_fp32.onnx")
-        candidates.append(exe_dir / "_internal" / "models" / "retrain_v10_4_fp32.onnx")
+        for fn in ("retrain_v10_4_int8.onnx", "retrain_v10_4_fp32.onnx"):
+            candidates.append(exe_dir / "models" / fn)
+            candidates.append(exe_dir / "_internal" / "models" / fn)
     for cand in candidates:
         if cand.is_file():
             return cand
@@ -266,7 +267,11 @@ class ClientAppController:
                 capture_backend,
                 policy_runner,
                 controller,
-                config=SchedulerConfig(enable_speedup=cfg.enable_speedup),
+                config=SchedulerConfig(
+                    enable_speedup=cfg.enable_speedup,
+                    stage_code=cfg.stage_code,
+                    data_dir=self.data_dir,
+                ),
             )
             try:
                 log_fn(
@@ -868,10 +873,12 @@ def run_self_check(
             intra_op_num_threads=4,
             inter_op_num_threads=1,
         )
-        encoder = DefaultStaticContextEncoder()
-        blank = np.zeros((720, 1280, 3), dtype=np.uint8)
-        hud = HudRecognizer().recognize(blank)
-        encoded = encoder(blank, hud, {"in_battle": True, "costs": 10.0, "life": 3})
+        encoder = FrameToV10_4ContextEncoder(data_dir=data_dir)
+        probe = np.full((720, 1280, 3), 78, dtype=np.uint8)
+        probe[250:258, 420:470] = (14, 14, 14)
+        probe[252:255, 422:454] = (232, 62, 36)
+        hud = HudRecognizer().recognize(probe)
+        encoded = encoder(probe, hud, {"in_battle": True, "costs": 10.0, "life": 3})
         runner.warmup(encoded.state_tensors, runs=1)
         decision = runner.infer(
             encoded.state_tensors,

@@ -435,3 +435,55 @@ def test_pure_visual_tick_stream_adaptive_gate_tracker_continuity() -> None:
     assert policy.calls[-1]["stage_devices"][0]["skill_ready"] is True
     assert len(policy.calls[-1]["dual_timescale_memory"]["recent_window"]) == 4
     assert stats.three_star_confirmed is True
+
+
+def test_adaptive_gate_sustained_skill_ready_and_near_goal_still_skips() -> None:
+    """干员/机关持续就绪或持续临门（无新增就绪且警报未升级）时，不应每拍持续唤醒。"""
+    gate = AdaptiveDecisionGate(max_skip_ticks=4)
+
+    st_steady = _make_state(
+        costs=10.0,
+        deployed=[{"name": "银灰", "hp_ratio_coarse": 1.0, "skill_ready": True}],
+        coarse_visual_grid={
+            "cells": [[[0.67, 1.0, 0.5]]],
+            "near_goal_alert": [[1.0]],
+        },
+    )
+    ok0, rsn0 = gate.should_invoke_policy(st_steady)
+    assert ok0 is True and rsn0 == "first_tick"
+
+    # 接下来 10 拍完全同态（skill_ready=True 且 near_goal_alert=1.0 持续未变），
+    # 每 5 拍仅保底唤醒 1 次（4 次 skip + 1 次 max_skip_heartbeat），绝非 0% 跳过！
+    reasons: list[str] = []
+    for _ in range(10):
+        ok, rsn = gate.should_invoke_policy(st_steady)
+        reasons.append(rsn if ok else "SKIP")
+
+    assert gate.total_skips == 8
+    assert reasons == [
+        "SKIP",
+        "SKIP",
+        "SKIP",
+        "SKIP",
+        "max_skip_heartbeat",
+        "SKIP",
+        "SKIP",
+        "SKIP",
+        "SKIP",
+        "max_skip_heartbeat",
+    ]
+
+    # 新增第 2 个就绪单位时仍必须立即边缘唤醒
+    st_new_ready = _make_state(
+        costs=10.0,
+        deployed=[
+            {"name": "银灰", "hp_ratio_coarse": 1.0, "skill_ready": True},
+            {"name": "风笛", "hp_ratio_coarse": 1.0, "skill_ready": True},
+        ],
+        coarse_visual_grid={
+            "cells": [[[0.67, 1.0, 0.5]]],
+            "near_goal_alert": [[1.0]],
+        },
+    )
+    ok_new, rsn_new = gate.should_invoke_policy(st_new_ready)
+    assert ok_new is True and rsn_new == "skill_or_device_ready"

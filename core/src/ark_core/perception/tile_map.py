@@ -1450,3 +1450,54 @@ def detect_deploy_diamond_center(
             return cluster
 
     return None
+
+
+def detect_deploy_cancel_button_720p(
+    frame: Image.Image | np.ndarray,
+) -> tuple[float, float] | None:
+    """检测干员朝向选择弹窗顶侧实心红底白字「× 点击取消」按钮的 720p 中心坐标。
+
+    用于在部署取消或异常残余大白菱形子弹时间卡死时精准点击红块关闭弹窗，
+    避免点击空白区无法关闭朝向选择界面导致后续全盘拖拽失效。
+    实心红底占比与白字占比双门限可完全免疫红门空心细框误报（耗时 <1ms）。
+    """
+    from ark_core.perception.hud import normalize_frame_720p  # noqa: PLC0415
+
+    rgb = normalize_frame_720p(frame)
+    arr = rgb.astype(np.int16)
+    r, g, b = arr[..., 0], arr[..., 1], arr[..., 2]
+    red = (r > 120) & (g < 68) & (b < 68) & ((r - g) > 80) & ((r - b) > 80)
+    white = (r > 175) & (g > 175) & (b > 175)
+
+    # 4x 降采样积分图检测 56x72px 实心红底白字按钮（720p 有效区 y∈[10,610], x∈[40,1240]）
+    red_s = red[10:610:4, 40:1240:4]
+    wh_s = white[10:610:4, 40:1240:4]
+    h_s, w_s = red_s.shape
+    kh, kw = 14, 18
+    if h_s <= kh or w_s <= kw:
+        return None
+
+    def _box_sum(mask: np.ndarray) -> np.ndarray:
+        ii = (
+            np.pad(mask.astype(np.int32), ((1, 0), (1, 0)), mode="constant")
+            .cumsum(0)
+            .cumsum(1)
+        )
+        return ii[kh:, kw:] - ii[:-kh, kw:] - ii[kh:, :-kw] + ii[:-kh, :-kw]
+
+    area = float(kh * kw)
+    r_ratio = _box_sum(red_s) / area
+    w_ratio = _box_sum(wh_s) / area
+    valid = (
+        (r_ratio >= 0.42)
+        & (w_ratio >= 0.04)
+        & (w_ratio <= 0.45)
+        & ((r_ratio + w_ratio) >= 0.55)
+    )
+    if not np.any(valid):
+        return None
+    score = np.where(valid, r_ratio + 0.5 * w_ratio, -1.0)
+    by, bx = np.unravel_index(int(np.argmax(score)), score.shape)
+    cx = 40.0 + (float(bx) + kw * 0.5) * 4.0
+    cy = 10.0 + (float(by) + kh * 0.5) * 4.0
+    return (round(cx, 1), round(cy, 1))

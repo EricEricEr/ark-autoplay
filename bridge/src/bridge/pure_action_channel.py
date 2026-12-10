@@ -452,6 +452,8 @@ class PurePythonActionChannel:
         self.opens: int = 0
         self._hand_bar_recognizer: Any | None = None
         self.panel_identity_swaps: list[dict[str, Any]] = []
+        self.last_deploy_reject_reason: str | None = None
+        self.last_deploy_reject_tile: tuple[int, int] | None = None
 
     def attach_hand_bar_recognizer(self, recognizer: Any | None) -> None:
         """挂载运行期视觉手牌识别器，启用同费干员部署面板实名核验与无损自纠。"""
@@ -599,6 +601,33 @@ class PurePythonActionChannel:
             cols=self._map_cols,
         )
         return self._projector
+
+    def compute_offscreen_tiles(self) -> set[tuple[int, int]]:
+        """预先计算 720p 主视口之外的 ``(col, row)`` 地形格集合。"""
+        offscreen: set[tuple[int, int]] = set()
+        try:
+            proj = self._ensure_projector()
+        except Exception:  # noqa: BLE001
+            return offscreen
+        lvl = getattr(proj, "level", None)
+        raw_rows = getattr(lvl, "rows", getattr(proj, "rows", self._map_rows))
+        raw_cols = getattr(lvl, "cols", getattr(proj, "cols", self._map_cols))
+        n_rows = int(raw_rows or self._map_rows)
+        n_cols = int(raw_cols or self._map_cols)
+        for r in range(max(0, n_rows)):
+            for c in range(max(0, n_cols)):
+                try:
+                    tx_chk, ty_chk = proj.tile_to_pixel(r, c, side=False)
+                except Exception:  # noqa: BLE001
+                    continue
+                if (
+                    float(tx_chk) < 16.0
+                    or float(tx_chk) > 1264.0
+                    or float(ty_chk) < 16.0
+                    or float(ty_chk) > 612.0
+                ):
+                    offscreen.add((int(c), int(r)))
+        return offscreen
 
     def update_context(
         self,
@@ -951,8 +980,30 @@ class PurePythonActionChannel:
                 _LOG.warning("PurePythonActionChannel: 手牌中未找到目标卡 %r", op_name)
                 return False
 
+        self.last_deploy_reject_reason = None
+        self.last_deploy_reject_tile = None
         ctrl = self._ensure_controller()
         proj = self._ensure_projector()
+        # 双卷轴/超宽地图视口裁剪：若目标格在 720p 屏幕外（如 16-16 右半未切屏战区），
+        # 直接拒绝拖拽并标记屏外原因，避免白白拖向屏边触发无效重试。
+        try:
+            tile_xy_chk = proj.tile_to_pixel(row, col, side=False)
+            tx_chk, ty_chk = float(tile_xy_chk[0]), float(tile_xy_chk[1])
+            if tx_chk < 16.0 or tx_chk > 1264.0 or ty_chk < 16.0 or ty_chk > 612.0:
+                _LOG.info(
+                    "PurePythonActionChannel: 拦截屏外格 %s@(col=%d,row=%d) "
+                    "-> 720p=(%.1f,%.1f)",
+                    op_name,
+                    col,
+                    row,
+                    tx_chk,
+                    ty_chk,
+                )
+                self.last_deploy_reject_reason = "offscreen_tile_rejected"
+                self.last_deploy_reject_tile = (int(col), int(row))
+                return False
+        except Exception:  # noqa: BLE001
+            pass
         cap_fn: Callable[[], Any] | None = None
         if self._screencap_fn is not None:
 
@@ -1163,6 +1214,10 @@ class PurePythonActionChannel:
             ):
                 self.reset_hand_scroll(total_cards=n_cards)
         if res.get("aborted"):
+            self.last_deploy_reject_reason = str(
+                res.get("diamond_source") or "missing_aborted"
+            )
+            self.last_deploy_reject_tile = (int(col), int(row))
             return False
 
         atype = str(act.get("type") or "")

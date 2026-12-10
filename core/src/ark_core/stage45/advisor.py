@@ -361,13 +361,15 @@ class StageAdvisor:
                         )
                     )
 
-            # 3c) 技能等级不足或未知（skill_level is None 时不猜测，提示核实/升级）
-            if m.req_skill_level > 0 and (
-                op.skill_level is None or op.skill_level < m.req_skill_level
+            # 3c) 技能等级不足或未知（遵守明日方舟精英化技能等级上限：精0<=4 / 精1<=7 / 精2<=10）
+            max_skill_for_elite = 4 if op.elite <= 0 else (7 if op.elite == 1 else 10)
+            target_skill = min(m.req_skill_level, max_skill_for_elite)
+            if target_skill > 0 and (
+                op.skill_level is None or op.skill_level < target_skill
             ):
                 cf = _clone_roster(roster_map)
                 target_op = cf[op_key]
-                target_op.skill_level = m.req_skill_level
+                target_op.skill_level = target_skill
                 target_op.skill_verified = True
                 new_pred, new_logit, new_deficit = self.estimator.score_job_with_diagnostics(
                     job, cf, allow_support=allow_support, stage_meta=stage_meta
@@ -381,15 +383,15 @@ class StageAdvisor:
                     if op.skill_level is None:
                         cost = 1.6
                         reason = (
-                            f"核实并确保「{op.name or op_key}」技能等级达到 Lv.{m.req_skill_level}"
+                            f"核实并确保「{op.name or op_key}」技能等级达到 Lv.{target_skill}"
                             "（当前名册技能等级未知 skill_unknown）"
                         )
                     else:
-                        delta_sk = m.req_skill_level - op.skill_level
+                        delta_sk = target_skill - op.skill_level
                         cost = 1.0 + 0.45 * float(delta_sk)
                         reason = (
                             f"将「{op.name or op_key}」技能从 Lv.{op.skill_level} "
-                            f"提升至 Lv.{m.req_skill_level}"
+                            f"提升至 Lv.{target_skill}"
                         )
                     candidates.append(
                         (
@@ -397,7 +399,7 @@ class StageAdvisor:
                                 kind="upgrade_skill",
                                 operator_name=op.name or op_key,
                                 from_state={"skill_level": op.skill_level},
-                                to_state={"skill_level": m.req_skill_level},
+                                to_state={"skill_level": target_skill},
                                 current_prob=current_best_prob,
                                 projected_prob=new_pred.prob,
                                 prob_gain=gain,

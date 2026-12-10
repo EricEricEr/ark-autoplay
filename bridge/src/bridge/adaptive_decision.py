@@ -243,6 +243,8 @@ class AdaptiveDecisionGate:
     _last_under_pressure: int = field(default=0, init=False)
     _last_min_ally_hp: float = field(default=1.0, init=False)
     _last_deployed_count: int = field(default=0, init=False)
+    _last_max_near_goal: float = field(default=0.0, init=False)
+    _last_skill_ready: bool = field(default=False, init=False)
 
     @property
     def total_invocations(self) -> int:
@@ -294,9 +296,11 @@ class AdaptiveDecisionGate:
             life is not None and self._last_life is not None and life != self._last_life
         ):
             reason = "life_changed"
-        elif skill_ready or bool(ready_skills - self._last_ready_skills):
+        elif bool(ready_skills - self._last_ready_skills) or (
+            skill_ready and not self._last_skill_ready
+        ):
             reason = "skill_or_device_ready"
-        elif max_near_goal > 0.0:
+        elif max_near_goal > self._last_max_near_goal + 1e-6:
             reason = "near_goal_alert"
         elif under_pressure > 0 and min_ally_hp < self._last_min_ally_hp - 1e-6:
             reason = "ally_hp_dropped"
@@ -323,6 +327,8 @@ class AdaptiveDecisionGate:
         self._last_under_pressure = under_pressure
         self._last_min_ally_hp = min_ally_hp
         self._last_deployed_count = deployed_count
+        self._last_max_near_goal = float(max_near_goal)
+        self._last_skill_ready = bool(skill_ready)
 
         if reason is not None:
             self._consecutive_skips = 0

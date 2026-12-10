@@ -1638,6 +1638,9 @@ def battle_decision_loop(
     hand_bar_recognizer: Any | None = None,
     deploy_abort_backoff_ticks: int = 6,
     auto_unpause_streak: int = 3,
+    stalemate_timeout_s: float = 150.0,
+    blocked_tile_cooldown_ticks: int = 35,
+    skill_repeat_window_ticks: int = 10,
 ) -> LoopStats:
     """战斗段决策循环状态机（**纯逻辑**，假 policy + 假状态流可全程驱动）。
 
@@ -1802,6 +1805,23 @@ def battle_decision_loop(
     _dynamic_granted_bonus_by_id: dict[str, int] = {}
     _deploy_backoff_until_tick: dict[str, int] = {}
     _consecutive_paused_ticks: int = 0
+    _orphan_cancel_btn_streak: int = 0
+    _offscreen_tiles: set[tuple[int, int]] = set()
+    _pre_offscreen_fn = getattr(channel, "compute_offscreen_tiles", None)
+    if callable(_pre_offscreen_fn):
+        try:
+            _init_off = _pre_offscreen_fn()
+            if _init_off:
+                _offscreen_tiles.update((int(c), int(r)) for (c, r) in _init_off)
+        except Exception:  # noqa: BLE001
+            pass
+    _blocked_tile_fail_counts: dict[tuple[int, int], int] = {}
+    _blocked_tile_cooldown_until_tick: dict[tuple[int, int], int] = {}
+    _skill_last_sent_tick: dict[str, int] = {}
+    _skill_repeat_streak: dict[str, int] = {}
+    _skill_cooldown_until_tick: dict[str, int] = {}
+    _stalemate_last_sig: tuple[int, int | None] | None = None
+    _stalemate_since_wall: float | None = None
     _last_hand_bar_snap: Any = None
 
     _hand_roster_entries: list[dict[str, Any]] = []
@@ -2115,13 +2135,9 @@ def battle_decision_loop(
             ]:
                 _cooldown_until_game_s.pop(cd_name, None)
 
-        # 自动解冻保护：免暂停直拖模式下若连续多拍误入暂停态，
+        # 自动解冻保护：任何模式下在决策循环顶层若连续多拍误入暂停态，
         # 主动点击一次解除暂停，避免卡死 PAUSE
-        if (
-            auto_unpause_streak > 0
-            and state.get("paused") is True
-            and not bool(getattr(channel, "_use_pause_for_deploy", True))
-        ):
+        if auto_unpause_streak > 0 and state.get("paused") is True:
             _consecutive_paused_ticks += 1
             if _consecutive_paused_ticks >= int(auto_unpause_streak):
                 _ensure_ctrl = getattr(channel, "_ensure_controller", None)
@@ -2134,62 +2150,177 @@ def battle_decision_loop(
         else:
             _consecutive_paused_ticks = 0
 
+        # 孤儿部署朝向弹窗自愈：若连续 2 拍画面挂着未关闭的红色「× 点击取消」按钮
+        # （如 7-18 朝向白菱形卡死子弹时间），主动点击红块强制解除
+        if sample.frame is not None:
+            _red_cancel_xy: tuple[float, float] | None = None
+            with contextlib.suppress(Exception):
+                from ark_core.perception.tile_map import (  # noqa: PLC0415
+                    detect_deploy_cancel_button_720p,
+                )
+
+                _red_cancel_xy = detect_deploy_cancel_button_720p(sample.frame)
+            if _red_cancel_xy is not None:
+                _orphan_cancel_btn_streak += 1
+                if _orphan_cancel_btn_streak >= 2:
+                    _ensure_ctrl = getattr(channel, "_ensure_controller", None)
+                    if callable(_ensure_ctrl):
+                        with contextlib.suppress(Exception):
+                            _ctrl_obj = _ensure_ctrl()
+                            if hasattr(_ctrl_obj, "tap_logical"):
+                                _ctrl_obj.tap_logical(
+                                    _red_cancel_xy[0], _red_cancel_xy[1]
+                                )
+                    _orphan_cancel_btn_streak = 0
+                    prev_tick_sent_action = False
+                    continue
+            else:
+                _orphan_cancel_btn_streak = 0
+
+        # 永动机僵局早停保护（如 13-21 / MB-EX-8 满费对耗互打不死）：
+        # kills 有效、cost >= 90、未暂停且连续 >= stalemate_timeout_s 无变化时早停
+        _cur_kills_raw = state.get("kills")
+        _cur_cost_raw = state.get("costs")
+        if (
+            stalemate_timeout_s > 0.0
+            and state.get("paused") is not True
+            and isinstance(_cur_kills_raw, int)
+            and not isinstance(_cur_kills_raw, bool)
+            and isinstance(_cur_cost_raw, (int, float))
+            and float(_cur_cost_raw) >= 90.0
+        ):
+            _cur_st_sig = (
+                int(_cur_kills_raw),
+                int(cur_life) if isinstance(cur_life, int) else None,
+            )
+            _now_st_wall = float(clock())
+            if _stalemate_last_sig != _cur_st_sig or _stalemate_since_wall is None:
+                _stalemate_last_sig = _cur_st_sig
+                _stalemate_since_wall = _now_st_wall
+            elif (_now_st_wall - _stalemate_since_wall) >= float(stalemate_timeout_s):
+                stats.terminal_cause = "battle_stalemate_timeout"
+                break
+        else:
+            _stalemate_since_wall = None
+
         # 待核验部署机制（Pending Deploy Verification）：
         # 优先使用纯视觉手牌离场核验（抗 DP OCR 噪声与误撤回），
+        # 若恰逢部署淡入淡出过渡模糊帧（costs>max_dp 或 life 瞬时丢失）先延迟 1 拍再审，
         # 无视觉手牌识别器时回退 DP 扣费判据。
         if pending_deploy is not None:
-            _ghost_act = pending_deploy["action"]
-            _ghost_nm = str(_ghost_act.get("name") or "")
-            _ghost_type = str(_ghost_act.get("type") or "")
-            _ghost_v9 = str(_ghost_act.get("v9_kind") or "").strip().lower()
-            _is_regular_op_dep = (
-                _ghost_type == "Deploy"
-                and _ghost_nm in squad_names
-                and _ghost_v9 not in ("token", "stage_token", "summon", "stage_device")
+            _cur_c_raw = state.get("costs")
+            _cur_c_chk = (
+                float(_cur_c_raw)
+                if isinstance(_cur_c_raw, numbers.Real)
+                and not isinstance(_cur_c_raw, bool)
+                else None
             )
-            _should_revert = False
-            _visual_decided = False
-            if (
-                _is_regular_op_dep
-                and hand_bar_recognizer is not None
-                and sample.frame is not None
-                and hasattr(hand_bar_recognizer, "verify_operator_left_hand")
-            ):
-                _cur_dep_set = set(_deployed_since_game_s.keys())
-                _left_ok, _v_det = hand_bar_recognizer.verify_operator_left_hand(
-                    sample.frame,
-                    _ghost_nm,
-                    _hand_roster_entries,
-                    pre_snapshot=pending_deploy.get("pre_hand_snap"),
-                    deployed_names=_cur_dep_set,
+            _hud_max_dp = float(meta_max_dp) if meta_max_dp is not None else 99.0
+            _is_fade_frame = (
+                (_cur_c_chk is None and cur_life is None)
+                or (_cur_c_chk is not None and _cur_c_chk > _hud_max_dp + 0.5)
+                or (
+                    cur_life is None
+                    and bool(pending_deploy.get("had_valid_life", False))
                 )
-                _visual_decided = True
-                _should_revert = not bool(_left_ok)
-            if not _visual_decided and cfg.verify_deploy_dp:
-                _should_revert = _is_unspent_ghost_deploy(
-                    pending_deploy,
-                    state,
-                    cfg.deploy_dp_margin,
-                    cost_overrides=cost_by_name,
-                    max_dp=float(meta_max_dp) if meta_max_dp is not None else 99.0,
-                    disable_natural_cost_regen=meta_disable_regen,
-                    cost_regen_scale=meta_regen_scale,
+            )
+            if _is_fade_frame and int(pending_deploy.get("_fade_deferred", 0)) < 1:
+                pending_deploy["_fade_deferred"] = (
+                    int(pending_deploy.get("_fade_deferred", 0)) + 1
                 )
-            if _should_revert:
-                _remove_last_identity(history, _ghost_act)
-                _remove_last_identity(stats.model_actions, _ghost_act)
-                if _ghost_nm:
-                    _deployed_since_game_s.pop(_ghost_nm, None)
-                    _defeat_empty_streak.pop(_ghost_nm, None)
-                    _recent_low_hp_seen.pop(_ghost_nm, None)
-                    if deploy_abort_backoff_ticks > 0:
-                        _deploy_backoff_until_tick[_ghost_nm] = (
-                            stats.ticks + int(deploy_abort_backoff_ticks)
-                        )
-                stats.actions_sent = max(0, stats.actions_sent - 1)
-                stats.actions_lost += 1
-                stats.unverified_deploys_reverted += 1
-            pending_deploy = None
+            else:
+                _ghost_act = pending_deploy["action"]
+                _ghost_nm = str(_ghost_act.get("name") or "")
+                _ghost_type = str(_ghost_act.get("type") or "")
+                _ghost_v9 = str(_ghost_act.get("v9_kind") or "").strip().lower()
+                _is_regular_op_dep = (
+                    _ghost_type == "Deploy"
+                    and _ghost_nm in squad_names
+                    and _ghost_v9
+                    not in ("token", "stage_token", "summon", "stage_device")
+                )
+                _prev_c_raw = pending_deploy.get("prev_costs")
+                _prev_c_chk = (
+                    float(_prev_c_raw)
+                    if isinstance(_prev_c_raw, numbers.Real)
+                    and not isinstance(_prev_c_raw, bool)
+                    else None
+                )
+                _exp_c_raw = pending_deploy.get("expected_cost")
+                _exp_c_chk = (
+                    float(_exp_c_raw)
+                    if isinstance(_exp_c_raw, numbers.Real)
+                    and not isinstance(_exp_c_raw, bool)
+                    else None
+                )
+                _cost_dropped_ok = (
+                    _prev_c_chk is not None
+                    and _cur_c_chk is not None
+                    and _exp_c_chk is not None
+                    and _exp_c_chk >= 4.0
+                    and (_prev_c_chk - _cur_c_chk) >= max(2.0, _exp_c_chk - 4.0)
+                    and not _is_unspent_ghost_deploy(
+                        pending_deploy,
+                        state,
+                        cfg.deploy_dp_margin,
+                        cost_overrides=cost_by_name,
+                        max_dp=_hud_max_dp,
+                        disable_natural_cost_regen=meta_disable_regen,
+                        cost_regen_scale=meta_regen_scale,
+                    )
+                )
+                _should_revert = False
+                _visual_decided = False
+                if (
+                    _is_regular_op_dep
+                    and hand_bar_recognizer is not None
+                    and sample.frame is not None
+                    and hasattr(hand_bar_recognizer, "verify_operator_left_hand")
+                ):
+                    _cur_dep_set = set(_deployed_since_game_s.keys())
+                    _left_ok, _v_det = hand_bar_recognizer.verify_operator_left_hand(
+                        sample.frame,
+                        _ghost_nm,
+                        _hand_roster_entries,
+                        pre_snapshot=pending_deploy.get("pre_hand_snap"),
+                        deployed_names=_cur_dep_set,
+                        cost_dropped_verified=(True if _cost_dropped_ok else None),
+                    )
+                    _visual_decided = True
+                    _should_revert = not bool(_left_ok)
+                if not _visual_decided and cfg.verify_deploy_dp:
+                    _should_revert = _is_unspent_ghost_deploy(
+                        pending_deploy,
+                        state,
+                        cfg.deploy_dp_margin,
+                        cost_overrides=cost_by_name,
+                        max_dp=_hud_max_dp,
+                        disable_natural_cost_regen=meta_disable_regen,
+                        cost_regen_scale=meta_regen_scale,
+                    )
+                _notify_fn = getattr(policy, "notify_action_result", None)
+                if _should_revert:
+                    _remove_last_identity(history, _ghost_act)
+                    _remove_last_identity(stats.model_actions, _ghost_act)
+                    if _ghost_nm:
+                        _deployed_since_game_s.pop(_ghost_nm, None)
+                        _defeat_empty_streak.pop(_ghost_nm, None)
+                        _recent_low_hp_seen.pop(_ghost_nm, None)
+                        if deploy_abort_backoff_ticks > 0:
+                            _deploy_backoff_until_tick[_ghost_nm] = (
+                                stats.ticks + int(deploy_abort_backoff_ticks)
+                            )
+                    stats.actions_sent = max(0, stats.actions_sent - 1)
+                    stats.actions_lost += 1
+                    stats.unverified_deploys_reverted += 1
+                    if callable(_notify_fn):
+                        with contextlib.suppress(Exception):
+                            _notify_fn(False)
+                else:
+                    if callable(_notify_fn):
+                        with contextlib.suppress(Exception):
+                            _notify_fn(True)
+                pending_deploy = None
 
         if (
             cfg.max_model_actions > 0
@@ -2445,6 +2576,24 @@ def battle_decision_loop(
                 synth_state = dict(synth_state)
                 synth_state["hand"] = _patched_bo
         prev_in_2x = bool(synth_state.get("in_speedup", False))
+        _active_blocked_tiles = (
+            [
+                [c, r]
+                for (c, r), exp_tk in sorted(_blocked_tile_cooldown_until_tick.items())
+                if stats.ticks < exp_tk
+            ]
+            if _blocked_tile_cooldown_until_tick
+            else []
+        )
+        _offscreen_list = (
+            [[c, r] for (c, r) in sorted(_offscreen_tiles)] if _offscreen_tiles else []
+        )
+        if _offscreen_list or _active_blocked_tiles:
+            synth_state = dict(synth_state)
+            if _offscreen_list:
+                synth_state["offscreen_tiles"] = _offscreen_list
+            if _active_blocked_tiles:
+                synth_state["blocked_tiles"] = _active_blocked_tiles
         if milestone_tracker is not None:
             synth_state = dict(synth_state)
             synth_state["dual_timescale_memory"] = milestone_tracker.observe_tick(
@@ -2492,6 +2641,12 @@ def battle_decision_loop(
                 next_synth = _apply_v9_hand_perception(
                     sample.frame, next_synth, cur_bsec
                 )
+                if _offscreen_list or _active_blocked_tiles:
+                    next_synth = dict(next_synth)
+                    if _offscreen_list:
+                        next_synth["offscreen_tiles"] = _offscreen_list
+                    if _active_blocked_tiles:
+                        next_synth["blocked_tiles"] = _active_blocked_tiles
                 if (
                     isinstance(state.get("hud_speed_2x"), bool)
                     and "in_speedup" not in state
@@ -2526,13 +2681,63 @@ def battle_decision_loop(
                 continue
             batch = [prepared]
 
+        # 屏外格永久屏蔽 / 动态封锁格冷却跳过 / 暖机自动技能防狂点退避
+        _filtered_batch: list[dict[str, Any]] = []
+        for _cand_act in batch:
+            _cand_type = str(_cand_act.get("type") or "")
+            if _cand_type in ("Deploy", "DeployToken", "DeploySummon"):
+                _loc_raw = _cand_act.get("location")
+                if isinstance(_loc_raw, (list, tuple)) and len(_loc_raw) >= 2:
+                    _tile_key = (int(_loc_raw[0]), int(_loc_raw[1]))
+                    if _tile_key in _offscreen_tiles:
+                        continue
+                    if stats.ticks < _blocked_tile_cooldown_until_tick.get(
+                        _tile_key, -1
+                    ):
+                        continue
+            elif _cand_type in _SKILL_ACTION_TYPES:
+                _sk_key = str(_cand_act.get("name") or _cand_act.get("id") or "")
+                if _sk_key and stats.ticks < _skill_cooldown_until_tick.get(
+                    _sk_key, -1
+                ):
+                    continue
+            _filtered_batch.append(_cand_act)
+        if not _filtered_batch:
+            prev_tick_sent_action = False
+            continue
+        batch = _filtered_batch
+
         update_ctx = getattr(channel, "update_context", None)
         if callable(update_ctx):
             update_ctx(synth_state, list(history))
 
         if not channel.push_actions(batch):
-            # 动作链被拒/回收超时（如 Deploy 拖拽中止或等费超时）：
-            # 计入丢失、不入台账，并对失败 Deploy 施加退避冷却防止高频死磕重试
+            # 动作链被拒/回收超时（如 Deploy 拖拽中止、屏外格拦截或动态封锁格）：
+            # 计入丢失、不入台账，并按原因精准施加屏外屏蔽 / 封锁格分级冷却 / 干员短退避
+            _rej_reason = getattr(channel, "last_deploy_reject_reason", None)
+            _rej_tile = getattr(channel, "last_deploy_reject_tile", None)
+            if _rej_reason == "offscreen_tile_rejected" and isinstance(
+                _rej_tile, tuple
+            ):
+                _offscreen_tiles.add((int(_rej_tile[0]), int(_rej_tile[1])))
+            elif (
+                _rej_reason == "missing_aborted"
+                and isinstance(_rej_tile, tuple)
+                and blocked_tile_cooldown_ticks > 0
+            ):
+                _tk = (int(_rej_tile[0]), int(_rej_tile[1]))
+                _fc = _blocked_tile_fail_counts.get(_tk, 0) + 1
+                _blocked_tile_fail_counts[_tk] = _fc
+                _cd_span = (
+                    int(blocked_tile_cooldown_ticks)
+                    if _fc == 1
+                    else (
+                        int(blocked_tile_cooldown_ticks) * 2 + 5
+                        if _fc == 2
+                        else int(blocked_tile_cooldown_ticks) * 4 + 10
+                    )
+                )
+                _blocked_tile_cooldown_until_tick[_tk] = stats.ticks + _cd_span
             if deploy_abort_backoff_ticks > 0:
                 for _fail_act in batch:
                     if str(_fail_act.get("type") or "") == "Deploy":
@@ -2542,6 +2747,10 @@ def battle_decision_loop(
                                 stats.ticks + int(deploy_abort_backoff_ticks)
                             )
             stats.actions_lost += len(batch)
+            _notify_fail_fn = getattr(policy, "notify_action_result", None)
+            if callable(_notify_fail_fn):
+                with contextlib.suppress(Exception):
+                    _notify_fail_fn(False)
             continue
 
         # 仅统计本次 Deploy 前已在场的先锋自动回费窗口，禁止计入新下场干员自身首拍
@@ -2564,6 +2773,20 @@ def battle_decision_loop(
             if atype == "SpeedUp":
                 prev_in_2x = not prev_in_2x
             elif atype in _SKILL_ACTION_TYPES:
+                _sk_nm = str(act.get("name") or act.get("id") or "")
+                if _sk_nm and skill_repeat_window_ticks > 0:
+                    _prev_sk_t = _skill_last_sent_tick.get(_sk_nm)
+                    if (
+                        _prev_sk_t is not None
+                        and (stats.ticks - _prev_sk_t) <= int(skill_repeat_window_ticks)
+                    ):
+                        _rep = _skill_repeat_streak.get(_sk_nm, 1) + 1
+                        _skill_repeat_streak[_sk_nm] = _rep
+                        _sk_cd = 15 if _rep == 2 else (40 if _rep == 3 else 80)
+                        _skill_cooldown_until_tick[_sk_nm] = stats.ticks + _sk_cd
+                    else:
+                        _skill_repeat_streak[_sk_nm] = 1
+                    _skill_last_sent_tick[_sk_nm] = stats.ticks
                 for det_target in (skill_ready_detector, v9_det):
                     if det_target is None:
                         continue
@@ -2596,6 +2819,9 @@ def battle_decision_loop(
                     _deployed_since_game_s.pop(ret_name, None)
                     _defeat_empty_streak.pop(ret_name, None)
                     _recent_low_hp_seen.pop(ret_name, None)
+                    _skill_last_sent_tick.pop(ret_name, None)
+                    _skill_repeat_streak.pop(ret_name, None)
+                    _skill_cooldown_until_tick.pop(ret_name, None)
             elif atype in ("Deploy", "DeployToken", "DeploySummon"):
                 dep_name = str(act.get("name") or "")
                 dep_v9 = str(act.get("v9_kind") or "").strip().lower()
@@ -2651,9 +2877,15 @@ def battle_decision_loop(
                         pend["expected_cost"] = float(v_card["cost"])
                 if meta_max_dp is not None:
                     pend["max_dp"] = meta_max_dp
+                pend["had_valid_life"] = cur_life is not None
                 if _last_hand_bar_snap is not None:
                     pend["pre_hand_snap"] = _last_hand_bar_snap
                 pending_deploy = pend
+        if pending_deploy is None:
+            _notify_ok_fn = getattr(policy, "notify_action_result", None)
+            if callable(_notify_ok_fn):
+                with contextlib.suppress(Exception):
+                    _notify_ok_fn(True)
         prev_tick_sent_action = True
     else:
         stats.terminal_cause = "stream_end"

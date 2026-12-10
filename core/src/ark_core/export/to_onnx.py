@@ -92,6 +92,50 @@ UNIFIED_V10_4_ONNX_INPUT_NAMES: tuple[str, ...] = (
     "has_stage_crates",
 )
 
+# 无因果倒置 38 路契约：剔除全量预选占位输入，仅保留世界+全阵容状态及显式条件控制位；
+# ``action_type / chosen_slot`` 传 ``< 0`` 表示在 ONNX 图内按 argmax 自动汇聚，``>= 0``
+# 则支持运行时 Stage 2 掩码后重汇聚。
+UNIFIED_V10_4_CAUSAL_ONNX_INPUT_NAMES: tuple[str, ...] = (
+    "cells",
+    "cell_mask",
+    "roster",
+    "roster_mask",
+    "squad_position",
+    "state",
+    "pair",
+    "legal",
+    "grid_index",
+    "cell_rc",
+    "ray_neighbors",
+    "slot_cell",
+    "slot_dir",
+    "deploy_recency",
+    "roster_ids",
+    "roster_range_id",
+    "chirality",
+    "dyn_state",
+    "slot_dyn",
+    "roster_loadout",
+    "roster_skill_range_id",
+    "roster_combat_flags",
+    "v8_cell_extras",
+    "v8_stage_vec",
+    "roster_v8_mech",
+    "roster_v8_matchup",
+    "v9_cell_extras",
+    "v9_stage_vec",
+    "roster_v9_slot",
+    "coarse_vis_grid",
+    "coarse_ally_hp",
+    "ally_skill_active",
+    "episodic_tokens",
+    "episodic_mask",
+    "recent_summary",
+    "has_stage_crates",
+    "action_type",
+    "chosen_slot",
+)
+
 UNIFIED_ONNX_OUTPUT_NAMES: tuple[str, ...] = (
     "action",
     "operator",
@@ -399,6 +443,8 @@ def _resolve_v10_4_field_raw(data: Mapping[str, Any], name: str) -> Any:
         return _zeros((b_sz, s_len, 1))
     if name == "op_skill_active":
         return _zeros((b_sz, 1))
+    if name in ("action_type", "chosen_slot"):
+        return torch.full((b_sz,), -1, dtype=torch.long, device=dev)
     raise KeyError(f"输入字典缺少 v10_4 ONNX 模型所需字段: {name}")
 
 
@@ -417,6 +463,12 @@ def _normalize_v10_4_tensor(
         if t.ndim == 0:
             t = t.view(1).expand(batch_size)
         return t.to(torch.bool)
+    if name in ("action_type", "chosen_slot"):
+        if t.ndim == 0:
+            t = t.view(1).expand(batch_size)
+        elif t.ndim > 1:
+            t = t.reshape(batch_size, -1)[:, 0]
+        return t.long()
     if name == "roster_ids" and t.ndim == 2:
         return t.unsqueeze(-1).long()
     if name == "timing_ids" and t.ndim == 1:
@@ -432,11 +484,29 @@ def data_dict_to_v10_4_wrapper_tuple(
     data: Mapping[str, Any],
     *,
     explicit_action_type: bool = False,
+    causal_roster_gather: bool = False,
 ) -> tuple[Tensor, ...]:
     """将 `UnifiedTacticalPolicyV10_4` 字典输入转换为位置张量元组。"""
     cells = data["cells"]
     b_sz = int(cells.shape[0])
     ref_dev = cells.device if isinstance(cells, Tensor) else None
+    if causal_roster_gather:
+        return tuple(
+            _normalize_v10_4_tensor(
+                name,
+                _resolve_v10_4_field_raw(
+                    data,
+                    "from_roster_slot"
+                    if name == "chosen_slot"
+                    and "chosen_slot" not in data
+                    and "from_roster_slot" in data
+                    else name,
+                ),
+                b_sz,
+                ref_dev,
+            )
+            for name in UNIFIED_V10_4_CAUSAL_ONNX_INPUT_NAMES
+        )
     tensors: list[Tensor] = []
     for name in UNIFIED_V10_4_ONNX_INPUT_NAMES:
         raw = _resolve_v10_4_field_raw(data, name)
@@ -487,6 +557,11 @@ def build_ort_feed(
             arr = arr[..., None]
         elif arr.ndim == 0 and exp_rank == 1 and inp_name == "has_stage_crates":
             arr = np.full((b_sz,), bool(arr.item()), dtype=np.bool_)
+        elif inp_name in ("action_type", "chosen_slot"):
+            if arr.ndim == 0:
+                arr = np.full((b_sz,), int(arr.item()), dtype=np.int64)
+            elif arr.ndim > 1:
+                arr = np.asarray(arr, dtype=np.int64).reshape(b_sz, -1)[:, 0]
 
         exp_dt = _ORT_TYPE_TO_NP.get(str(inp.type))
         if exp_dt is not None and arr.dtype != exp_dt:
@@ -798,6 +873,7 @@ class UnifiedPolicyV10_4ExportWrapper(nn.Module):
         max_legal: int | None = None,
         *,
         explicit_action_type: bool = False,
+        causal_roster_gather: bool = False,
     ) -> None:
         super().__init__()
         self.policy = policy
@@ -809,6 +885,16 @@ class UnifiedPolicyV10_4ExportWrapper(nn.Module):
         )
         self.max_legal = max(1, min(64, eff_ml))
         self.explicit_action_type = bool(explicit_action_type)
+        self.causal_roster_gather = bool(causal_roster_gather)
+
+    @staticmethod
+    def _gather_slot_dim1(src: Tensor, slot_idx: Tensor) -> Tensor:
+        """按 ``slot_idx [B]`` 从 ``src [B, S, ...]`` 在维 1 无分支汇聚选中槽位张量。"""
+        s_col = slot_idx.long()[:, None]
+        if src.ndim == 2:
+            return src.gather(1, s_col).squeeze(1)
+        idx_exp = s_col.view(-1, 1, *([1] * (src.ndim - 2))).expand(-1, 1, *src.shape[2:])
+        return src.gather(1, idx_exp).squeeze(1)
 
     @staticmethod
     def _to_grid(values: Tensor, grid_index: Tensor, height: int, width: int) -> Tensor:
@@ -926,6 +1012,122 @@ class UnifiedPolicyV10_4ExportWrapper(nn.Module):
         recent_summary: Tensor,
         has_stage_crates: Tensor,
         action_type: Tensor | None = None,
+        chosen_slot: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        return self._forward_impl(
+            cells=cells,
+            cell_mask=cell_mask,
+            roster=roster,
+            roster_mask=roster_mask,
+            squad_position=squad_position,
+            state=state,
+            pair=pair,
+            legal=legal,
+            chosen_operator=chosen_operator,
+            timing_operator=timing_operator,
+            grid_index=grid_index,
+            cell_rc=cell_rc,
+            ray_neighbors=ray_neighbors,
+            slot_cell=slot_cell,
+            slot_dir=slot_dir,
+            deploy_recency=deploy_recency,
+            roster_ids=roster_ids,
+            timing_ids=timing_ids,
+            range_id=range_id,
+            roster_range_id=roster_range_id,
+            chirality=chirality,
+            dyn_state=dyn_state,
+            slot_dyn=slot_dyn,
+            roster_loadout=roster_loadout,
+            op_loadout=op_loadout,
+            timing_loadout=timing_loadout,
+            skill_range_id=skill_range_id,
+            roster_skill_range_id=roster_skill_range_id,
+            combat_flags=combat_flags,
+            roster_combat_flags=roster_combat_flags,
+            v8_cell_extras=v8_cell_extras,
+            v8_stage_vec=v8_stage_vec,
+            roster_v8_mech=roster_v8_mech,
+            op_v8_mech=op_v8_mech,
+            timing_v8_mech=timing_v8_mech,
+            roster_v8_matchup=roster_v8_matchup,
+            op_v8_matchup=op_v8_matchup,
+            timing_v8_matchup=timing_v8_matchup,
+            v9_cell_extras=v9_cell_extras,
+            v9_stage_vec=v9_stage_vec,
+            roster_v9_slot=roster_v9_slot,
+            op_v9_slot=op_v9_slot,
+            timing_v9_slot=timing_v9_slot,
+            coarse_vis_grid=coarse_vis_grid,
+            coarse_ally_hp=coarse_ally_hp,
+            op_coarse_ally_hp=op_coarse_ally_hp,
+            ally_skill_active=ally_skill_active,
+            op_skill_active=op_skill_active,
+            episodic_tokens=episodic_tokens,
+            episodic_mask=episodic_mask,
+            recent_summary=recent_summary,
+            has_stage_crates=has_stage_crates,
+            action_type=action_type,
+            chosen_slot=chosen_slot,
+        )
+
+    def _forward_impl(
+        self,
+        *,
+        cells: Tensor,
+        cell_mask: Tensor,
+        roster: Tensor,
+        roster_mask: Tensor,
+        squad_position: Tensor,
+        state: Tensor,
+        pair: Tensor,
+        legal: Tensor,
+        chosen_operator: Tensor | None,
+        timing_operator: Tensor | None,
+        grid_index: Tensor,
+        cell_rc: Tensor,
+        ray_neighbors: Tensor,
+        slot_cell: Tensor,
+        slot_dir: Tensor,
+        deploy_recency: Tensor,
+        roster_ids: Tensor,
+        timing_ids: Tensor | None,
+        range_id: Tensor | None,
+        roster_range_id: Tensor,
+        chirality: Tensor,
+        dyn_state: Tensor,
+        slot_dyn: Tensor,
+        roster_loadout: Tensor,
+        op_loadout: Tensor | None,
+        timing_loadout: Tensor | None,
+        skill_range_id: Tensor | None,
+        roster_skill_range_id: Tensor,
+        combat_flags: Tensor | None,
+        roster_combat_flags: Tensor,
+        v8_cell_extras: Tensor,
+        v8_stage_vec: Tensor,
+        roster_v8_mech: Tensor,
+        op_v8_mech: Tensor | None,
+        timing_v8_mech: Tensor | None,
+        roster_v8_matchup: Tensor,
+        op_v8_matchup: Tensor | None,
+        timing_v8_matchup: Tensor | None,
+        v9_cell_extras: Tensor,
+        v9_stage_vec: Tensor,
+        roster_v9_slot: Tensor,
+        op_v9_slot: Tensor | None,
+        timing_v9_slot: Tensor | None,
+        coarse_vis_grid: Tensor,
+        coarse_ally_hp: Tensor,
+        op_coarse_ally_hp: Tensor | None,
+        ally_skill_active: Tensor,
+        op_skill_active: Tensor | None,
+        episodic_tokens: Tensor,
+        episodic_mask: Tensor,
+        recent_summary: Tensor,
+        has_stage_crates: Tensor,
+        action_type: Tensor | None = None,
+        chosen_slot: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
         p = self.policy
         neg = -1e4
@@ -951,7 +1153,7 @@ class UnifiedPolicyV10_4ExportWrapper(nn.Module):
         slot_d = slot_dir.long()
         chi = chirality.long().clamp(0, 1)
         r_rid = roster_range_id.long().clamp(0, num_r - 1)
-        del roster_skill_range_id  # 选人前向不直接使用技能范围表，仅保留契约输入位
+        r_srid = roster_skill_range_id.long().clamp(0, num_r - 1)
 
         deployed = (slot_c >= 0) & (slot_c < c_len) & roster_mask_b
         dep_f = deployed.to(dtype)
@@ -1294,11 +1496,14 @@ class UnifiedPolicyV10_4ExportWrapper(nn.Module):
         if univ is not None:
             action_logits = action_logits + univ.compute_action_delta(state_ns)
 
-        chosen_act = (
-            action_type.long().clamp(0, 3)
-            if (self.explicit_action_type and action_type is not None)
-            else action_logits.argmax(dim=-1)
-        )
+        act_argmax = action_logits.argmax(dim=-1)
+        if action_type is not None and (
+            self.explicit_action_type or self.causal_roster_gather
+        ):
+            act_in_l = action_type.long()
+            chosen_act = torch.where(act_in_l >= 0, act_in_l.clamp(0, 3), act_argmax)
+        else:
+            chosen_act = act_argmax
         act_emb = p.action_embed(chosen_act).to(context_id.dtype)
 
         pq = p.pointer_query(torch.cat((context_id, act_emb), dim=-1))
@@ -1331,23 +1536,72 @@ class UnifiedPolicyV10_4ExportWrapper(nn.Module):
             delta_ptr = delta_ptr + univ.compute_pointer_delta(state_ns, act_emb, roster_mask_b)
         op_logits = (base_ptr + delta_ptr).masked_fill(~roster_mask_b, neg)
 
-        # ---- 选中干员编码与部署防背敌/医疗掩码 ----
-        op_vec = chosen_operator.to(dtype)
-        op_lo = op_loadout.to(dtype)
-        op_m = op_v8_mech.to(dtype)
-        op_mat = op_v8_matchup.to(dtype)
-        op_v9 = op_v9_slot.to(dtype)
-        op_c_hp = op_coarse_ally_hp.to(dtype)
-        op_sk_a = op_skill_active.to(dtype)
-        if op_sk_a.ndim == 1:
-            op_sk_a = op_sk_a.unsqueeze(-1)
+        # ---- 选中干员编码与部署防背敌/医疗掩码（支持图内从 roster* 无因果倒置汇聚） ----
+        if self.causal_roster_gather:
+            slot_argmax = op_logits.argmax(dim=-1)
+            if chosen_slot is not None:
+                slot_in_l = chosen_slot.long()
+                s_safe = torch.where(
+                    slot_in_l >= 0, slot_in_l.clamp(0, s_len - 1), slot_argmax
+                )
+            else:
+                s_safe = slot_argmax
+            op_vec = self._gather_slot_dim1(roster, s_safe).to(dtype)
+            op_lo = self._gather_slot_dim1(r_lo, s_safe).to(dtype)
+            op_m = self._gather_slot_dim1(r_v8_m, s_safe).to(dtype)
+            op_mat = self._gather_slot_dim1(r_v8_mat, s_safe).to(dtype)
+            op_v9 = self._gather_slot_dim1(r_v9_s, s_safe).to(dtype)
+            op_c_hp = self._gather_slot_dim1(c_ally, s_safe).to(dtype)
+            op_sk_a = self._gather_slot_dim1(sk_act, s_safe).to(dtype)
+            rid_safe = self._gather_slot_dim1(r_rid, s_safe).long().clamp(0, num_r - 1)
+            srid_safe = self._gather_slot_dim1(r_srid, s_safe).long().clamp(0, num_r - 1)
+            cf = self._gather_slot_dim1(r_cf, s_safe).to(dtype)
+            r_ids_3d = roster_ids if roster_ids.ndim == 3 else roster_ids.unsqueeze(-1)
+            eff_timing_ids = self._gather_slot_dim1(r_ids_3d, s_safe).long()
+            eff_timing_op = op_vec
+            eff_timing_lo = op_lo
+            eff_timing_m = op_m
+            eff_timing_mat = op_mat
+            eff_timing_v9 = op_v9
+        else:
+            assert chosen_operator is not None
+            assert op_loadout is not None
+            assert op_v8_mech is not None
+            assert op_v8_matchup is not None
+            assert op_v9_slot is not None
+            assert op_coarse_ally_hp is not None
+            assert op_skill_active is not None
+            assert range_id is not None
+            assert skill_range_id is not None
+            assert combat_flags is not None
+            assert timing_operator is not None
+            assert timing_loadout is not None
+            assert timing_v8_mech is not None
+            assert timing_v8_matchup is not None
+            assert timing_v9_slot is not None
+            assert timing_ids is not None
+            op_vec = chosen_operator.to(dtype)
+            op_lo = op_loadout.to(dtype)
+            op_m = op_v8_mech.to(dtype)
+            op_mat = op_v8_matchup.to(dtype)
+            op_v9 = op_v9_slot.to(dtype)
+            op_c_hp = op_coarse_ally_hp.to(dtype)
+            op_sk_a = op_skill_active.to(dtype)
+            if op_sk_a.ndim == 1:
+                op_sk_a = op_sk_a.unsqueeze(-1)
+            rid_safe = range_id.long().clamp(0, num_r - 1)
+            srid_safe = skill_range_id.long().clamp(0, num_r - 1)
+            cf = combat_flags.to(dtype)
+            eff_timing_ids = timing_ids
+            eff_timing_op = timing_operator.to(dtype)
+            eff_timing_lo = timing_loadout.to(dtype)
+            eff_timing_m = timing_v8_mech.to(dtype)
+            eff_timing_mat = timing_v8_matchup.to(dtype)
+            eff_timing_v9 = timing_v9_slot.to(dtype)
+
         chosen_x = self._encode_chosen_operator_branchless(
             op_vec, op_lo, op_m, op_mat, op_v9, op_c_hp, virt_gate_2d, op_sk_a
         )
-
-        rid_safe = range_id.long().clamp(0, num_r - 1)
-        srid_safe = skill_range_id.long().clamp(0, num_r - 1)
-        cf = combat_flags.to(dtype)
         is_pm = (cf[:, 0] > 0.5) | (op_m[:, 12] > 0.5)
         air_b = cf[:, 1] > 0.5
         air_s = cf[:, 2] > 0.5
@@ -1973,17 +2227,17 @@ class UnifiedPolicyV10_4ExportWrapper(nn.Module):
 
         # ---- 触发时机头 ----
         t_chosen = self._encode_chosen_operator_branchless(
-            timing_operator.to(dtype),
-            timing_loadout.to(dtype),
-            timing_v8_mech.to(dtype),
-            timing_v8_matchup.to(dtype),
-            timing_v9_slot.to(dtype),
+            eff_timing_op,
+            eff_timing_lo,
+            eff_timing_m,
+            eff_timing_mat,
+            eff_timing_v9,
             op_c_hp,
             virt_gate_2d,
-            None,
+            op_sk_a,
         )
         t_tok = t_chosen + self._identity_embedding(
-            timing_ids, dtype, expected_rank=timing_operator.ndim
+            eff_timing_ids, dtype, expected_rank=eff_timing_op.ndim
         )
         one_hot = F.one_hot(chosen_act, 4).to(context_id.dtype)
         t_hidden = p.timing(torch.cat((context_id, dyn_state_proj, t_tok, one_hot), dim=-1))
@@ -2001,6 +2255,123 @@ class UnifiedPolicyV10_4ExportWrapper(nn.Module):
         )
 
 
+class UnifiedPolicyV10_4CausalExportWrapper(nn.Module):
+    """无因果倒置 38 路输入包装器：图内按 `chosen_slot` 从 `roster*` 实时汇聚干员属性。"""
+
+    def __init__(
+        self,
+        policy: nn.Module,
+        grid_hw: tuple[int, int],
+        max_legal: int | None = None,
+    ) -> None:
+        super().__init__()
+        self.inner = UnifiedPolicyV10_4ExportWrapper(
+            policy,
+            grid_hw=grid_hw,
+            max_legal=max_legal,
+            explicit_action_type=True,
+            causal_roster_gather=True,
+        )
+
+    def forward(
+        self,
+        cells: Tensor,
+        cell_mask: Tensor,
+        roster: Tensor,
+        roster_mask: Tensor,
+        squad_position: Tensor,
+        state: Tensor,
+        pair: Tensor,
+        legal: Tensor,
+        grid_index: Tensor,
+        cell_rc: Tensor,
+        ray_neighbors: Tensor,
+        slot_cell: Tensor,
+        slot_dir: Tensor,
+        deploy_recency: Tensor,
+        roster_ids: Tensor,
+        roster_range_id: Tensor,
+        chirality: Tensor,
+        dyn_state: Tensor,
+        slot_dyn: Tensor,
+        roster_loadout: Tensor,
+        roster_skill_range_id: Tensor,
+        roster_combat_flags: Tensor,
+        v8_cell_extras: Tensor,
+        v8_stage_vec: Tensor,
+        roster_v8_mech: Tensor,
+        roster_v8_matchup: Tensor,
+        v9_cell_extras: Tensor,
+        v9_stage_vec: Tensor,
+        roster_v9_slot: Tensor,
+        coarse_vis_grid: Tensor,
+        coarse_ally_hp: Tensor,
+        ally_skill_active: Tensor,
+        episodic_tokens: Tensor,
+        episodic_mask: Tensor,
+        recent_summary: Tensor,
+        has_stage_crates: Tensor,
+        action_type: Tensor,
+        chosen_slot: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        return self.inner._forward_impl(
+            cells=cells,
+            cell_mask=cell_mask,
+            roster=roster,
+            roster_mask=roster_mask,
+            squad_position=squad_position,
+            state=state,
+            pair=pair,
+            legal=legal,
+            chosen_operator=None,
+            timing_operator=None,
+            grid_index=grid_index,
+            cell_rc=cell_rc,
+            ray_neighbors=ray_neighbors,
+            slot_cell=slot_cell,
+            slot_dir=slot_dir,
+            deploy_recency=deploy_recency,
+            roster_ids=roster_ids,
+            timing_ids=None,
+            range_id=None,
+            roster_range_id=roster_range_id,
+            chirality=chirality,
+            dyn_state=dyn_state,
+            slot_dyn=slot_dyn,
+            roster_loadout=roster_loadout,
+            op_loadout=None,
+            timing_loadout=None,
+            skill_range_id=None,
+            roster_skill_range_id=roster_skill_range_id,
+            combat_flags=None,
+            roster_combat_flags=roster_combat_flags,
+            v8_cell_extras=v8_cell_extras,
+            v8_stage_vec=v8_stage_vec,
+            roster_v8_mech=roster_v8_mech,
+            op_v8_mech=None,
+            timing_v8_mech=None,
+            roster_v8_matchup=roster_v8_matchup,
+            op_v8_matchup=None,
+            timing_v8_matchup=None,
+            v9_cell_extras=v9_cell_extras,
+            v9_stage_vec=v9_stage_vec,
+            roster_v9_slot=roster_v9_slot,
+            op_v9_slot=None,
+            timing_v9_slot=None,
+            coarse_vis_grid=coarse_vis_grid,
+            coarse_ally_hp=coarse_ally_hp,
+            op_coarse_ally_hp=None,
+            ally_skill_active=ally_skill_active,
+            op_skill_active=None,
+            episodic_tokens=episodic_tokens,
+            episodic_mask=episodic_mask,
+            recent_summary=recent_summary,
+            has_stage_crates=has_stage_crates,
+            action_type=action_type,
+            chosen_slot=chosen_slot,
+        )
+
+
 def export_v10_4_policy_to_onnx(
     policy: nn.Module,
     sample_data: Mapping[str, Any],
@@ -2009,6 +2380,7 @@ def export_v10_4_policy_to_onnx(
     opset_version: int = 17,
     max_legal: int | None = None,
     explicit_action_type: bool = False,
+    causal_roster_gather: bool = True,
     dynamic_batch: bool = True,
     dynamic_squad: bool = True,
     intra_op_num_threads: int = 4,
@@ -2037,19 +2409,30 @@ def export_v10_4_policy_to_onnx(
 
     was_training = policy.training
     policy.eval()
-    wrapper = UnifiedPolicyV10_4ExportWrapper(
-        policy,
-        grid_hw=grid_hw_2,
-        max_legal=eff_max_legal,
-        explicit_action_type=explicit_action_type,
-    ).eval()
-
-    input_names = list(UNIFIED_V10_4_ONNX_INPUT_NAMES)
-    if explicit_action_type:
-        input_names.append("action_type")
-    input_tuple = data_dict_to_v10_4_wrapper_tuple(
-        sample_data, explicit_action_type=explicit_action_type
-    )
+    wrapper: nn.Module
+    if causal_roster_gather:
+        wrapper = UnifiedPolicyV10_4CausalExportWrapper(
+            policy,
+            grid_hw=grid_hw_2,
+            max_legal=eff_max_legal,
+        ).eval()
+        input_names = list(UNIFIED_V10_4_CAUSAL_ONNX_INPUT_NAMES)
+        input_tuple = data_dict_to_v10_4_wrapper_tuple(
+            sample_data, causal_roster_gather=True
+        )
+    else:
+        wrapper = UnifiedPolicyV10_4ExportWrapper(
+            policy,
+            grid_hw=grid_hw_2,
+            max_legal=eff_max_legal,
+            explicit_action_type=explicit_action_type,
+        ).eval()
+        input_names = list(UNIFIED_V10_4_ONNX_INPUT_NAMES)
+        if explicit_action_type:
+            input_names.append("action_type")
+        input_tuple = data_dict_to_v10_4_wrapper_tuple(
+            sample_data, explicit_action_type=explicit_action_type
+        )
 
     squad_axis_names = {
         "roster",

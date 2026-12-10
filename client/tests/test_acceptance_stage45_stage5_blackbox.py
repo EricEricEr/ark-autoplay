@@ -53,7 +53,7 @@ from client.risk_notice import (
 )
 from client.runtime.onnx_policy import OnnxUnifiedPolicyRunner
 from client.scheduler import (
-    DefaultStaticContextEncoder,
+    FrameToV10_4ContextEncoder,
     SchedulerConfig,
     TacticalScheduler,
 )
@@ -108,8 +108,11 @@ def _locate_v10_4_onnx() -> Path | None:
     runs = _locate_workspace_runs_dir()
     if runs is None:
         return None
-    cand = runs / "phase5-onnx-v10_4-20261209" / "retrain_v10_4_fp32.onnx"
-    return cand if cand.is_file() else None
+    for fname in ("retrain_v10_4_int8.onnx", "retrain_v10_4_fp32.onnx"):
+        cand = runs / "phase5-onnx-v10_4-20261209" / fname
+        if cand.is_file():
+            return cand
+    return None
 
 
 def _locate_client_dist_artifacts() -> tuple[Path | None, Path | None]:
@@ -967,11 +970,44 @@ class _RecordingTouchBackend:
         self.events.append(("key", android_keycode))
 
 
+class _SequenceCapture:
+    def __init__(self, frames: list[np.ndarray]) -> None:
+        self._frames = frames
+        self._idx = 0
+
+    @property
+    def name(self) -> str:
+        return "sequence_capture"
+
+    def is_available(self) -> bool:
+        return True
+
+    def connect(self) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+    def get_size(self) -> tuple[int, int]:
+        return (1280, 720)
+
+    def capture(self) -> CaptureFrame:
+        img = self._frames[min(self._idx, len(self._frames) - 1)]
+        self._idx += 1
+        return CaptureFrame(
+            image=img,
+            width=1280,
+            height=720,
+            timestamp_ns=self._idx,
+            backend="stub",
+        )
+
+
 def test_stage5_real_onnx_51_input_scheduler_e2e_loop() -> None:
-    """黑盒串联 TacticalScheduler + 默认编码器 + 真实 v10_4 51 路 ONNX 前向闭环。"""
+    """黑盒串联 TacticalScheduler + 真实视觉编码器 + 38 路因果 v10_4 ONNX 两拍闭环。"""
     onnx_path = _locate_v10_4_onnx()
     if onnx_path is None:
-        pytest.skip("本机未检测到 retrain_v10_4_fp32.onnx")
+        pytest.skip("本机未检测到 retrain_v10_4_int8.onnx / retrain_v10_4_fp32.onnx")
 
     runner = OnnxUnifiedPolicyRunner(
         onnx_path,
@@ -979,30 +1015,52 @@ def test_stage5_real_onnx_51_input_scheduler_e2e_loop() -> None:
         inter_op_num_threads=1,
     )
     assert runner.is_v10_4 is True
-    assert len(runner.input_names) == 51
+    assert runner.is_causal_v10_4 is True
+    assert runner.model_variant == "v10_4_causal"
+    assert len(runner.input_names) == 38
     assert len(runner.output_names) == 7
 
-    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    # 帧 1：均匀灰绿战场底图 + 底部 2 张可见手牌色块；帧 2：新增带黑底槽敌方红血条与移动目标
+    frame_base = np.full((720, 1280, 3), (96, 108, 98), dtype=np.uint8)
+    for k in range(2):
+        x2 = int(round(1280 - k * 118.67))
+        x1 = x2 - 110
+        frame_base[610:712, x1:x2] = (140, 165, 195)
+        frame_base[625:675, x1 + 18 : x2 - 18] = (235, 220, 185)
+    frame_enemy = frame_base.copy()
+    # 在中央地面格区域绘制显著运动块与标准水平敌方红橙血条（配纯黑底框）
+    frame_enemy[300:352, 585:645] = (48, 42, 62)
+    frame_enemy[290:299, 592:642] = (12, 12, 12)
+    frame_enemy[293:296, 594:626] = (236, 58, 32)
+
     touch_backend = _RecordingTouchBackend()
     controller = ArknightsTouchController(touch_backend, sleep_fn=lambda _s: None)
     scheduler = TacticalScheduler(
-        capture=_StubCapture(frame),
+        capture=_SequenceCapture([frame_base, frame_enemy]),
         policy_runner=runner,
         controller=controller,
         config=SchedulerConfig(inference_budget_s=2.0, tick_interval_s=0.0, enable_speedup=True),
-        state_encoder=DefaultStaticContextEncoder(grid_hw=(8, 12), squad_size=12),
         sleep_fn=lambda _s: None,
     )
+    assert isinstance(scheduler.state_encoder, FrameToV10_4ContextEncoder)
     try:
-        tick = scheduler.step()
-        assert tick.state == "EXECUTED"
-        assert tick.timed_out is False
-        assert tick.retries == 0
-        assert tick.decision is not None
-        assert tick.action_taken in ("deploy", "skill", "retreat", "wait")
-        assert tick.decision.action_logits.shape == (4,)
-        assert tick.decision.cell_logits.shape == (96,)
-        # 至少应执行过一次倍速切换点击
+        tick1 = scheduler.step()
+        vis1 = scheduler.state_encoder.last_visual_observation
+        assert vis1 is not None
+        tick2 = scheduler.step()
+        vis2 = scheduler.state_encoder.last_visual_observation
+        assert vis2 is not None
+        assert vis2.active_cell_count > vis1.active_cell_count
+        assert float(vis2.hp_bar_grid.sum()) >= 1.0
+        assert scheduler.state_encoder.last_detected_hand_count >= 2
+        for tick in (tick1, tick2):
+            assert tick.state == "EXECUTED"
+            assert tick.timed_out is False
+            assert tick.retries == 0
+            assert tick.decision is not None
+            assert tick.action_taken in ("deploy", "skill", "retreat", "wait")
+            assert tick.decision.action_logits.shape == (4,)
+            assert tick.decision.cell_logits.shape == (96,)
         assert any(ev[0] == "tap" for ev in touch_backend.events)
     finally:
         scheduler.close()
@@ -1020,16 +1078,18 @@ def test_stage5_clean_subprocess_zero_maacore_bridge_pyarrow_torch() -> None:
         "import client\n"
         "import client.risk_notice\n"
         "import client.scheduler\n"
+        "import client.perception_encoder\n"
         "import client.bootstrap.data_init\n"
         "import client.ui.app\n"
         "import ark_core.stage45\n"
+        "import ark_core.perception.enemy_det\n"
         "import ark_core.perception.roster_visual\n"
         "from pathlib import Path\n"
         "from client.ui.app import run_self_check\n"
         f"onnx_arg = {repr(str(onnx_path)) if onnx_path is not None else 'None'}\n"
         "rep = run_self_check(onnx_path=Path(onnx_arg) if onnx_arg else None, strict_heavy=True)\n"
         "forbidden = (\n"
-        "    'MaaCore', 'maacore', 'asst', 'bridge',\n"
+        "    'MaaCore', 'maacore', 'asst', 'bridge', 'cv2',\n"
         "    'pyarrow', 'torch', 'polars', 'ark_core.datapipe',\n"
         ")\n"
         "hits = [\n"
@@ -1055,7 +1115,7 @@ def test_stage5_clean_subprocess_zero_maacore_bridge_pyarrow_torch() -> None:
     assert rep["heavy_modules_loaded"] == []
     if onnx_path is not None:
         assert rep["onnx_loaded"] is True
-        assert rep["model_variant"] == "v10_4"
+        assert rep["model_variant"] == "v10_4_causal"
 
 
 def test_stage5_packaged_zip_size_and_exe_self_check() -> None:
@@ -1096,4 +1156,4 @@ def test_stage5_packaged_zip_size_and_exe_self_check() -> None:
         assert payload["bridge_imported"] is False
         assert payload["heavy_modules_loaded"] == []
         assert payload["onnx_loaded"] is True
-        assert payload["model_variant"] == "v10_4"
+        assert payload["model_variant"] == "v10_4_causal"

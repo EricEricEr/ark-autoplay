@@ -64,6 +64,9 @@ AVG_ADVANCE_SAFE_720P: tuple[int, int] = (640, 360)
 MISSION_RESULTS_EXIT_720P: tuple[int, int] = (1106, 666)
 PRTS_SAVE_PROMPT_DISMISS_720P: tuple[int, int] = (1180, 260)
 MISSION_FAILED_OVERLAY_EXIT_720P: tuple[int, int] = (640, 650)
+BATTLE_GEAR_BUTTON_720P: tuple[int, int] = (64, 52)
+BATTLE_GEAR_ABORT_720P: tuple[int, int] = (450, 360)
+BATTLE_GEAR_CONFIRM_YES_720P: tuple[int, int] = (850, 480)
 
 _FORBIDDEN_PYTHON_MODULES: tuple[str, ...] = ("asst", "maacore", "MaaCore")
 
@@ -849,6 +852,77 @@ def pure_wait_settle(
     )
 
 
+def pure_abort_battle_via_gear(
+    screencap_fn: Callable[[], Any],
+    tap_logical_fn: Callable[[float, float], Any],
+    *,
+    max_attempts: int = 3,
+    settle_timeout_s: float = 25.0,
+    hud_recognizer: HudRecognizer | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> PureSettleOutcome:
+    """异常退出兜底：战斗因超时/僵局/上限退出但仍滞留局内时，经齿轮「放弃行动」撤离。
+
+    先清除残余红色「× 点击取消」部署弹窗，再点左上角齿轮 → 点「放弃行动」 → 交由
+    ``pure_wait_settle`` 点掉失败结算页确认回关外，杜绝单局卡死拖垮后续关卡。
+    """
+    from ark_core.perception.tile_map import (  # noqa: PLC0415
+        detect_deploy_cancel_button_720p,
+    )
+
+    rec: Any = hud_recognizer
+    if rec is None:
+        from ark_core.perception.hud import HudRecognizer as _HudRecCls  # noqa: PLC0415
+
+        rec = _HudRecCls()
+
+    for _ in range(max(1, int(max_attempts))):
+        frm = screencap_fn()
+        if frm is None:
+            sleep_fn(0.3)
+            continue
+        cls = classify_post_battle_screen(frm, hud_recognizer=rec)
+        if cls.state != "in_battle":
+            break
+        # 若挂着残余部署朝向弹窗，先点红色「× 点击取消」释放顶栏齿轮点击
+        red_btn = detect_deploy_cancel_button_720p(frm)
+        if red_btn is not None:
+            tap_logical_fn(float(red_btn[0]), float(red_btn[1]))
+            sleep_fn(0.45)
+        # 点击左上角齿轮打开暂停/设置弹窗，再点「放弃行动」
+        tap_logical_fn(
+            float(BATTLE_GEAR_BUTTON_720P[0]), float(BATTLE_GEAR_BUTTON_720P[1])
+        )
+        sleep_fn(0.85)
+        tap_logical_fn(
+            float(BATTLE_GEAR_ABORT_720P[0]), float(BATTLE_GEAR_ABORT_720P[1])
+        )
+        sleep_fn(0.95)
+        frm_post = screencap_fn()
+        if frm_post is not None:
+            cls_post = classify_post_battle_screen(frm_post, hud_recognizer=rec)
+            if cls_post.state != "in_battle":
+                break
+            # 某些活动/模式会弹出二次确认，轻点右侧确认点兜底
+            tap_logical_fn(
+                float(BATTLE_GEAR_CONFIRM_YES_720P[0]),
+                float(BATTLE_GEAR_CONFIRM_YES_720P[1]),
+            )
+            sleep_fn(0.9)
+
+    return pure_wait_settle(
+        screencap_fn=screencap_fn,
+        tap_logical_fn=tap_logical_fn,
+        timeout_s=float(settle_timeout_s),
+        poll_interval_s=0.35,
+        pre_observed_result="loss",
+        hud_recognizer=rec,
+        clock=clock,
+        sleep_fn=sleep_fn,
+    )
+
+
 class PureBattleLifecycleObserver:
     """零外部 MAA 模板的纯视觉生命周期观察器，对接 ``pure_visual_tick_stream``。"""
 
@@ -1420,6 +1494,42 @@ def run_standalone_pure_combat(
         clock=clock,
         sleep_fn=sleep_fn,
     )
+    # 异常离场自愈：超时/僵局/上限退出后结算仍滞留局内（含 PAUSE），
+    # 立即走左上角齿轮「放弃行动」干净撤离，绝不锁死后续关卡！
+    if (
+        not settle_out.settled_outside_battle
+        and settle_out.final_screen_state == "in_battle"
+        and terminal_cause
+        in (
+            "chain_timeout",
+            "max_model_actions",
+            "battle_stalemate_timeout",
+            "frozen_state_timeout",
+            "no_state_timeout",
+        )
+    ):
+        abort_out = pure_abort_battle_via_gear(
+            screencap_fn=screencap_fn,
+            tap_logical_fn=_tap_720p,
+            settle_timeout_s=max(20.0, min(35.0, float(settle_timeout_s))),
+            hud_recognizer=hud_rec,
+            clock=clock,
+            sleep_fn=sleep_fn,
+        )
+        settle_out = PureSettleOutcome(
+            battle_result=abort_out.battle_result,
+            stars=abort_out.stars,
+            three_star_confirmed=False,
+            leak_detected=bool(combat_leak_detected or abort_out.leak_detected),
+            leak_status="defeat"
+            if abort_out.battle_result == "loss"
+            else abort_out.leak_status,
+            settled_outside_battle=abort_out.settled_outside_battle,
+            avg_skip_taps=settle_out.avg_skip_taps + abort_out.avg_skip_taps,
+            exit_taps=settle_out.exit_taps + abort_out.exit_taps,
+            frames_observed=settle_out.frames_observed + abort_out.frames_observed,
+            final_screen_state=abort_out.final_screen_state,
+        )
     assert_zero_maacore_loaded()
 
     # 若稳态 MISSION RESULTS 明确识别出 visual_stars == 3 且战斗中途无确认 life 净扣减，
@@ -1470,6 +1580,9 @@ __all__ = [
     "AVG_ADVANCE_SAFE_720P",
     "AVG_CONFIRM_YES_720P",
     "AVG_SKIP_BUTTON_720P",
+    "BATTLE_GEAR_ABORT_720P",
+    "BATTLE_GEAR_BUTTON_720P",
+    "BATTLE_GEAR_CONFIRM_YES_720P",
     "MISSION_FAILED_OVERLAY_EXIT_720P",
     "MISSION_RESULTS_EXIT_720P",
     "PRTS_SAVE_PROMPT_DISMISS_720P",
@@ -1480,6 +1593,7 @@ __all__ = [
     "StandalonePureCombatResult",
     "assert_zero_maacore_loaded",
     "classify_post_battle_screen",
+    "pure_abort_battle_via_gear",
     "pure_wait_settle",
     "run_standalone_pure_combat",
 ]

@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from collections.abc import Callable
@@ -432,7 +433,7 @@ class ArknightsTouchController:
                     if verify_panel_fn is not None:
                         ok_panel, actual_op = verify_panel_fn(frame)
                         if not ok_panel:
-                            self.cancel_deploy()
+                            self.cancel_deploy(frame=frame)
                             self._sleep(0.22)
                             return {
                                 "direction": norm_dir,
@@ -459,7 +460,7 @@ class ArknightsTouchController:
                     diamond_detected = True
                     diamond_source = det.mode
                 elif abort_if_diamond_missing:
-                    self.cancel_deploy()
+                    self.cancel_deploy(frame=frame)
                     return {
                         "direction": norm_dir,
                         "card_device": p_card,
@@ -559,6 +560,15 @@ class ArknightsTouchController:
         """点击局内右上角暂停按钮。"""
         return self.tap_logical(*self.layout.pause_button)
 
-    def cancel_deploy(self) -> tuple[int, int]:
-        """点击空白安全区取消当前选中/部署状态。"""
+    def cancel_deploy(self, frame: Any | None = None) -> tuple[int, int]:
+        """取消当前部署：若画面存在红色「× 点击取消」按钮则直击中心，否则点空白区。"""
+        if frame is not None:
+            with contextlib.suppress(Exception):
+                from ark_core.perception.tile_map import (  # noqa: PLC0415
+                    detect_deploy_cancel_button_720p,
+                )
+
+                red_btn = detect_deploy_cancel_button_720p(frame)
+                if red_btn is not None:
+                    return self.tap_logical(red_btn[0], red_btn[1])
         return self.tap_logical(*self.layout.cancel_point)

@@ -285,11 +285,20 @@ def detect_card_cooling(card_rgb: np.ndarray) -> tuple[bool, tuple[float, float,
 
     tl = arr[2 : min(ch, 24), 3 : min(cw, 25)]
     tl_red = float(((tl[:, :, 0] - tl[:, :, 1]) > 25.0).mean()) if tl.size else 0.0
+    tl_g_mean = float(tl[:, :, 1].mean()) if tl.size else 255.0
+    tl_b_mean = float(tl[:, :, 2].mean()) if tl.size else 255.0
+    tl_white = (
+        float(((tl[:, :, 0] > 175.0) & (tl[:, :, 1] > 175.0) & (tl[:, :, 2] > 175.0)).mean())
+        if tl.size
+        else 0.0
+    )
 
     bot_y1 = max(0, ch - 14)
     bot_y2 = max(bot_y1 + 1, ch - 2)
     bot = arr[bot_y1:bot_y2, 4 : max(5, cw - 4)]
     bot_red = float(((bot[:, :, 0] - bot[:, :, 1]) > 25.0).mean()) if bot.size else 0.0
+    bot_g_mean = float(bot[:, :, 1].mean()) if bot.size else 255.0
+    bot_b_mean = float(bot[:, :, 2].mean()) if bot.size else 255.0
 
     cy1, cy2 = int(ch * 0.34), int(ch * 0.72)
     cx1, cx2 = int(cw * 0.15), int(cw * 0.85)
@@ -306,7 +315,16 @@ def detect_card_cooling(card_rgb: np.ndarray) -> tuple[bool, tuple[float, float,
         else 0.0
     )
 
-    is_cool = (tl_red >= 0.60) and (bot_red >= 0.65) and (ctr_red >= 0.55)
+    # 真实再部署冷却罩会显著压低绿/蓝通道且无大面积亮白像素，
+    # 借此过滤亮粉/暖色高白背景立绘（如纯烬艾雅法拉）的红偏误判。
+    is_dark_tint = (
+        (tl_g_mean <= 95.0)
+        and (tl_b_mean <= 95.0)
+        and (bot_g_mean <= 95.0)
+        and (bot_b_mean <= 95.0)
+        and (tl_white < 0.12)
+    )
+    is_cool = is_dark_tint and (tl_red >= 0.60) and (bot_red >= 0.65) and (ctr_red >= 0.55)
     return is_cool, (round(tl_red, 3), round(bot_red, 3), round(ctr_red, 3))
 
 
@@ -349,6 +367,16 @@ def _solve_max_assignment(score_matrix: np.ndarray) -> list[int]:
     n_rows, n_cols = score_matrix.shape
     if n_rows == 0 or n_cols == 0:
         return [-1] * n_rows
+
+    if n_rows > n_cols:
+        # 槽位数多于候选干员数（例如含未带角标召唤物）时转置求解，
+        # 保证每名真实候选都能精确配对到最高分槽位，多余召唤物槽位留空 (-1)。
+        col_to_row = _solve_max_assignment(score_matrix.T)
+        assign = [-1] * n_rows
+        for c_idx, r_idx in enumerate(col_to_row):
+            if r_idx >= 0:
+                assign[r_idx] = c_idx
+        return assign
 
     if n_rows <= 6 and n_cols <= 6 and n_rows <= n_cols:
         best_val = -1e18
@@ -916,21 +944,54 @@ class VisualHandBarRecognizer:
         op_indices = [i for i, sl in enumerate(raw_slots) if not sl.is_token]
 
         # 候选干员列表：优先未在场干员；
-        # 若可见干员卡数多于未在场干员数（例如有干员阵亡回手），放宽到全阵容
+        # 若可见干员卡数多于未在场干员数（例如有干员阵亡回手，或召唤出无角标召唤物），
+        # 仅在确实存在冷却红罩卡或已有高置信度视觉锚点复现时才把已部署干员拉回候选池，
+        # 防止无 X# 角标召唤物把在场主力误拉回手牌并污染跨帧锚点。
         rem_ops = [r for r in norm_roster if r["name"] not in dep_set]
-        if len(op_indices) > len(rem_ops):
-            cand_ops = list(norm_roster)
+        if len(op_indices) > len(rem_ops) and dep_set:
+            any_cooling = any(raw_slots[i].is_cooling for i in op_indices)
+            recovered_dep: list[dict[str, Any]] = []
+            for r in norm_roster:
+                nm = r["name"]
+                if nm not in dep_set:
+                    continue
+                af = self._anchored_features.get(nm)
+                if af is None:
+                    if any_cooling:
+                        recovered_dep.append(r)
+                    continue
+                best_cool_sim = max(
+                    (
+                        _feature_similarity(feats[i], af, rgb_weight=0.72)
+                        for i in op_indices
+                        if raw_slots[i].is_cooling
+                    ),
+                    default=-1.0,
+                )
+                best_norm_sim = max(
+                    (
+                        _feature_similarity(feats[i], af, rgb_weight=0.60)
+                        for i in op_indices
+                        if not raw_slots[i].is_cooling
+                    ),
+                    default=-1.0,
+                )
+                if (any_cooling and best_cool_sim >= 0.50) or best_norm_sim >= 0.75:
+                    recovered_dep.append(r)
+            cand_ops = rem_ops + recovered_dep
         else:
             cand_ops = rem_ops
 
         assigned: dict[int, tuple[str, str, float]] = {}
 
         # 路径 A：已锚定实机视觉块足够覆盖候选干员 ->
-        # 直接用实机视觉块 1 对 1 跨帧匹配（100% 皮肤/精二无关）
+        # 直接用实机视觉块 1 对 1 跨帧匹配（100% 皮肤/精二无关）；
+        # 若剩余候选均已锚定且只是出现了多余卡槽（如无角标召唤物），同样走路径 A 精确剔除召唤物
         anchored_cands = [r for r in cand_ops if r["name"] in self._anchored_features]
+        all_cands_anchored = len(cand_ops) > 0 and len(anchored_cands) == len(cand_ops)
         use_anchored_tracking = (
             len(op_indices) > 0
-            and len(anchored_cands) >= len(op_indices)
+            and (len(anchored_cands) >= len(op_indices) or all_cands_anchored)
             and len(self._anchored_features) >= max(2, len(norm_roster) - 2)
         )
 
@@ -1091,6 +1152,7 @@ class VisualHandBarRecognizer:
                     cooling_names.append(nm)
                 final_slots.append(updated)
             else:
+                token_idx_set.add(idx)
                 tok_nm: str | None = None
                 if token_names_by_side:
                     if idx == 0 and "right" in token_names_by_side:
@@ -1139,13 +1201,15 @@ class VisualHandBarRecognizer:
         *,
         pre_snapshot: VisualHandBarSnapshot | None = None,
         deployed_names: set[str] | None = None,
+        cost_dropped_verified: bool | None = None,
     ) -> tuple[bool, dict[str, Any]]:
         """部署动作执行后，核验目标干员是否已从真实手牌栏消失。
 
         返回 ``(left_hand, detail)``：
-        - 若目标干员之前在手牌栏且部署后不再出现在非冷却手牌中（或总干员卡数净减少 >= 1），
-          判定 ``left_hand=True``（确认落位，禁止被噪声 DP OCR 幽灵撤销）；
-        - 若目标干员仍在手牌栏且总卡数未减，判定 ``left_hand=False``（未落位，禁止误记台账）。
+        - 若 ``cost_dropped_verified=True``（外部 DP 读数已确证扣费），仅当总干员数未减且
+          锚定视觉特征以极高置信度 (``>= 0.85``) 仍在手牌中时才判未离手；
+        - 若无外部费用确证，仅在总卡数未减且 ``still_in_hand`` / 高置信锚点 (``>= 0.78``)
+          确证仍在原栏时判 ``left_hand=False``，防止无角标召唤物或邻卡串牌导致误回滚。
         """
         pre = pre_snapshot or self._last_snapshot
         # 核验时把 op_name 先当做已部署候选项来对比手牌栏，看场上剩余卡是否还包含它
@@ -1176,23 +1240,30 @@ class VisualHandBarRecognizer:
             max_after_sim = round(max(sims), 4) if sims else 0.0
 
         count_dropped = pre_op_cnt is not None and after_op_cnt < pre_op_cnt
-        # 综合判据：
-        # 1. 若 op_name 仍在手牌中且锚定视觉相似度 >= 0.58，则明确未离手；
-        # 2. 若总干员卡数净减少且 op_name 不在手牌（或锚定相似度 < 0.55），则 100% 确认已离手；
-        # 3. 若总干员卡数未减少且 op_name 仍在手牌或锚定相似度 >= 0.62，则确认未离手。
-        if still_in_hand and (max_after_sim is None or max_after_sim >= 0.58):
+        strong_anchor_still_present = max_after_sim is not None and max_after_sim >= 0.78
+        if cost_dropped_verified is True:
+            if (
+                not count_dropped
+                and still_in_hand
+                and max_after_sim is not None
+                and max_after_sim >= 0.85
+            ):
+                left_hand = False
+            else:
+                left_hand = True
+        elif still_in_hand and (max_after_sim is None or strong_anchor_still_present):
             left_hand = False
         elif count_dropped and (
             not still_in_hand
-            or (max_after_sim is not None and max_after_sim < 0.55)
+            or (max_after_sim is not None and max_after_sim < 0.78)
         ):
             left_hand = True
-        elif (pre_op_cnt is not None and after_op_cnt >= pre_op_cnt) and (
-            still_in_hand or (max_after_sim is not None and max_after_sim >= 0.62)
-        ):
+        elif (
+            pre_op_cnt is not None and after_op_cnt >= pre_op_cnt
+        ) and strong_anchor_still_present:
             left_hand = False
         else:
-            left_hand = not still_in_hand
+            left_hand = True
 
         return left_hand, {
             "op_name": op_name,
@@ -1201,5 +1272,6 @@ class VisualHandBarRecognizer:
             "after_op_count": after_op_cnt,
             "still_in_hand": still_in_hand,
             "max_after_anchor_sim": max_after_sim,
+            "cost_dropped_verified": cost_dropped_verified,
             "after_names_r2l": list(after.operator_names_r2l),
         }

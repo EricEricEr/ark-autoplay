@@ -8,6 +8,7 @@ from ark_core.perception.hand_bar import (
     detect_card_cooling,
     detect_card_token_badge,
     extract_card_visual_feature,
+    recognize_deploy_panel_operator_name,
 )
 from ark_core.perception.hud import (
     HUD_HEIGHT,
@@ -102,6 +103,7 @@ __all__ = [
     "normalize_frame_720p",
     "parse_operator_detail_screenshot",
     "parse_roster_grid_screenshot",
+    "recognize_deploy_panel_operator_name",
     "recognize_roster_from_screenshots",
     "strip_lv_prefix_for_digit_roi",
 ]

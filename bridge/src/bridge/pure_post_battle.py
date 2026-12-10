@@ -1356,6 +1356,10 @@ def run_standalone_pure_combat(
             )
 
             eff_hand_bar = VisualHandBarRecognizer(avatar_dirs=avatar_dirs)
+        if eff_hand_bar is not None and hasattr(
+            channel, "attach_hand_bar_recognizer"
+        ):
+            channel.attach_hand_bar_recognizer(eff_hand_bar)
         wrapped_policy = _CallablePolicyWrapper(policy_fn)
         loop_stats = battle_decision_loop(
             channel=channel,

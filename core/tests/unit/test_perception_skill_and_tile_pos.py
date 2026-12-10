@@ -497,3 +497,25 @@ def test_detect_deploy_diamond_ignores_top_hud_enemy_badge_and_distant_orange() 
     assert det.mode == "pause_white_diamond"
     assert abs(det.center_xy[0] - dcx) < 12.0
     assert abs(det.center_xy[1] - dcy) < 12.0
+
+
+def test_detect_deploy_diamond_rejects_skill_bar_arrow_and_scattered_white() -> None:
+    """回归单测：干员橙色技力横条、脚下小橙箭头与常规散落白点不得误报为朝向菱形。"""
+    frame_1080 = np.full((1080, 1920, 3), 55, dtype=np.uint8)
+    # 1. 橙色技力横条（1080p: 宽 125px × 高 8px，约 1000 px）
+    frame_1080[876:884, 818:943] = (242, 128, 18)
+    # 2. 在场干员脚下小橙色朝向箭头（1080p: 宽 35px × 高 54px）
+    frame_1080[508:562, 1375:1410] = (240, 120, 20)
+    # 3. 常规战斗中三名干员散落的白色特效块（非空心 45° 菱形外框）
+    frame_1080[300:355, 860:920] = (250, 250, 250)
+    frame_1080[490:545, 960:1030] = (250, 250, 250)
+    frame_1080[620:670, 910:980] = (250, 250, 250)
+
+    assert (
+        detect_deploy_diamond_center(frame_1080, expected_xy=(584.0, 379.0), coord_space="720p")
+        is None
+    )
+    assert (
+        detect_deploy_diamond_center(frame_1080, expected_xy=(640.0, 360.0), coord_space="720p")
+        is None
+    )

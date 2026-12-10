@@ -450,6 +450,12 @@ class PurePythonActionChannel:
         self._hand_scroll_offset_720p: float = 0.0
         self.hand_scroll_events: int = 0
         self.opens: int = 0
+        self._hand_bar_recognizer: Any | None = None
+        self.panel_identity_swaps: list[dict[str, Any]] = []
+
+    def attach_hand_bar_recognizer(self, recognizer: Any | None) -> None:
+        """挂载运行期视觉手牌识别器，启用同费干员部署面板实名核验与无损自纠。"""
+        self._hand_bar_recognizer = recognizer
 
     @property
     def hand_scroll_offset_720p(self) -> float:
@@ -1033,26 +1039,122 @@ class PurePythonActionChannel:
                 )
 
         direction = act.get("direction")
-        try:
-            res = ctrl.deploy_operator_pure(
-                slot_idx,
-                row,
-                col,
-                direction if choose_facing else "NONE",
-                proj,
-                choose_facing=choose_facing,
-                capture_fn=cap_fn if choose_facing else None,
-                total_hand_cards=total_cards,
-                card_xy_720p=card_xy,
-                use_pause=self._use_pause_for_deploy,
-                already_paused=self._paused_hint,
-                resume_after_deploy=True,
-                abort_if_diamond_missing=bool(
-                    choose_facing
-                    and cap_fn is not None
-                    and self._require_diamond_detection
-                ),
+        hb_rec = self._hand_bar_recognizer
+        cur_slot_idx = int(slot_idx)
+        cur_card_xy = card_xy
+        res: dict[str, Any] = {}
+        swap_events: list[dict[str, Any]] = []
+
+        def _build_verify_panel_fn() -> Any | None:
+            if (
+                hb_rec is None
+                or src_kind != "hand"
+                or not choose_facing
+                or not op_name
+                or not hasattr(hb_rec, "needs_panel_identity_verify")
+                or not hb_rec.needs_panel_identity_verify(op_name)
+            ):
+                return None
+            from ark_core.perception.hand_bar import (  # noqa: PLC0415
+                recognize_deploy_panel_operator_name,
             )
+
+            cand_pool: list[str] = list(hb_rec.same_cost_candidates(op_name))
+            for h_it in self._context_hand:
+                if isinstance(h_it, dict):
+                    h_n = str(h_it.get("name") or "").strip()
+                    if h_n and h_n not in cand_pool:
+                        cand_pool.append(h_n)
+
+            def _verify_panel(frm: Any) -> tuple[bool, str | None]:
+                matched = recognize_deploy_panel_operator_name(frm, cand_pool)
+                if matched is None:
+                    return True, None
+                det_name, det_sc, det_margin = matched
+                if det_name == op_name:
+                    hb_rec.mark_operator_verified(op_name)
+                    return True, det_name
+                _LOG.info(
+                    "deploy_panel 实名拦截同费错抓: expected=%s actual=%s "
+                    "(score=%.3f, margin=%.3f, slot=%d)",
+                    op_name,
+                    det_name,
+                    det_sc,
+                    det_margin,
+                    cur_slot_idx,
+                )
+                return False, det_name
+
+            return _verify_panel
+
+        try:
+            for _attempt in range(3):
+                v_fn = _build_verify_panel_fn()
+                deploy_kwargs: dict[str, Any] = {
+                    "choose_facing": choose_facing,
+                    "capture_fn": cap_fn if choose_facing else None,
+                    "total_hand_cards": total_cards,
+                    "card_xy_720p": cur_card_xy,
+                    "use_pause": self._use_pause_for_deploy,
+                    "already_paused": self._paused_hint,
+                    "resume_after_deploy": True,
+                    "abort_if_diamond_missing": bool(
+                        choose_facing
+                        and cap_fn is not None
+                        and self._require_diamond_detection
+                    ),
+                }
+                if v_fn is not None:
+                    deploy_kwargs["verify_panel_fn"] = v_fn
+                res = ctrl.deploy_operator_pure(
+                    cur_slot_idx,
+                    row,
+                    col,
+                    direction if choose_facing else "NONE",
+                    proj,
+                    **deploy_kwargs,
+                )
+                wrong_op = res.get("wrong_operator_detected")
+                if not (
+                    res.get("aborted")
+                    and wrong_op
+                    and hb_rec is not None
+                    and hasattr(hb_rec, "correct_operator_anchor_from_panel")
+                ):
+                    break
+                wrong_nm = str(wrong_op)
+                corrected = hb_rec.correct_operator_anchor_from_panel(
+                    dragged_slot_index=cur_slot_idx,
+                    actual_name=wrong_nm,
+                    expected_name=op_name,
+                )
+                swap_rec = {
+                    "expected": op_name,
+                    "actual": wrong_nm,
+                    "old_slot": cur_slot_idx,
+                    "new_slot": int(corrected.slot_index)
+                    if corrected is not None
+                    else None,
+                }
+                swap_events.append(swap_rec)
+                self.panel_identity_swaps.append(swap_rec)
+                if corrected is None or int(corrected.slot_index) == cur_slot_idx:
+                    break
+                # 同步刷新上下文手牌坐标并立即用纠正后的真槽位重试部署
+                snap_now = getattr(hb_rec, "last_snapshot", None)
+                if snap_now is not None:
+                    for h_it in self._context_hand:
+                        if not isinstance(h_it, dict):
+                            continue
+                        h_n = str(h_it.get("name") or "")
+                        vis_s = snap_now.by_name.get(h_n) if h_n else None
+                        if vis_s is not None and not vis_s.is_token:
+                            h_it["rect"] = vis_s.to_rect_720p()
+                            h_it["slot_index"] = int(vis_s.slot_index)
+                cur_slot_idx = int(corrected.slot_index)
+                cur_card_xy = corrected.center_xy_720p
+            if swap_events and isinstance(res, dict):
+                res["panel_identity_swaps"] = swap_events
         finally:
             if (
                 self._hand_scroll_offset_720p > 1e-3

@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 from ark_core.perception.hud import normalize_frame_720p
 
@@ -33,12 +33,150 @@ __all__ = [
     "detect_card_cooling",
     "detect_card_token_badge",
     "extract_card_visual_feature",
+    "recognize_deploy_panel_operator_name",
 ]
 
 STANDARD_CARD_STEP_720P: float = 118.67
 _FRAME_W: int = 1280
 _FRAME_H: int = 720
 _FEAT_SIZE: tuple[int, int] = (36, 36)
+_PANEL_FONT_CANDIDATES: tuple[str, ...] = (
+    r"C:\Windows\Fonts\msyh.ttc",
+    r"C:\Windows\Fonts\msyhbd.ttc",
+    r"C:\Windows\Fonts\simhei.ttf",
+    r"C:\Windows\Fonts\simsun.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+)
+_PANEL_FONT_RESOLVED: str | None = ""
+_PANEL_NAME_TMPL_CACHE: dict[tuple[str, str], np.ndarray] = {}
+
+
+def _resolve_cjk_font_path() -> str | None:
+    global _PANEL_FONT_RESOLVED
+    if _PANEL_FONT_RESOLVED != "":
+        return _PANEL_FONT_RESOLVED
+    for cand in _PANEL_FONT_CANDIDATES:
+        if Path(cand).is_file():
+            _PANEL_FONT_RESOLVED = cand
+            return cand
+    _PANEL_FONT_RESOLVED = None
+    return None
+
+
+def _crop_tight_mask(mask: np.ndarray) -> np.ndarray | None:
+    ys, xs = np.nonzero(mask > 0.3)
+    if len(xs) < 12:
+        return None
+    y1, y2 = int(ys.min()), int(ys.max()) + 1
+    x1, x2 = int(xs.min()), int(xs.max()) + 1
+    if (y2 - y1) < 6 or (x2 - x1) < 6:
+        return None
+    return mask[y1:y2, x1:x2]
+
+
+def _render_cjk_name_mask(name: str, font_path: str, font_size: int = 26) -> np.ndarray | None:
+    key = (font_path, name)
+    cached = _PANEL_NAME_TMPL_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        font = ImageFont.truetype(font_path, font_size)
+        im = Image.new("L", (280, 60), 0)
+        dr = ImageDraw.Draw(im)
+        dr.text((4, 4), name, fill=255, font=font)
+        arr = np.asarray(im, dtype=np.float32) / 255.0
+        tight = _crop_tight_mask(arr)
+        if tight is None:
+            return None
+        _PANEL_NAME_TMPL_CACHE[key] = tight
+        return tight
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def recognize_deploy_panel_operator_name(
+    frame: Image.Image | np.ndarray,
+    candidate_names: Sequence[str],
+    *,
+    min_score: float = 0.48,
+    min_margin: float = 0.08,
+    font_path: str | None = None,
+) -> tuple[str, float, float] | None:
+    """在部署选朝向弹窗帧上，利用纯 PIL/numpy 渲染字形 NCC 识别左侧详情面板中文干员名。
+
+    完全零第三方 OCR 依赖、零外部图像素材、100% 免疫任何皮肤/精二立绘；
+    仅当最高分 ``>= min_score`` 且领先次高分 ``>= min_margin`` 时返回
+    ``(matched_name, best_score, margin)``，否则诚实返回 ``None``。
+    """
+    cands = [str(n).strip() for n in candidate_names if str(n).strip()]
+    # 去重保序
+    uniq_cands: list[str] = list(dict.fromkeys(cands))
+    if not uniq_cands:
+        return None
+    fpath = font_path or _resolve_cjk_font_path()
+    if not fpath:
+        return None
+
+    rgb720 = normalize_frame_720p(frame)
+    roi = rgb720[182:212, 12:220].astype(np.float32)
+    r, g, b = roi[:, :, 0], roi[:, :, 1], roi[:, :, 2]
+    lum = (r + g + b) / 3.0
+    sat = np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
+    bg_lum = float(np.percentile(lum, 30))
+    thr = max(112.0, min(142.0, bg_lum + 55.0))
+    obs_raw = ((lum > thr) & (sat < 35.0)).astype(np.float32)
+    obs = _crop_tight_mask(obs_raw)
+    if obs is None:
+        return None
+    oh, ow = obs.shape
+    if ow > 200 or oh > 28:
+        return None
+    obs_aspect = float(ow) / max(1.0, float(oh))
+    a = obs - float(obs.mean())
+    norm_a = float(np.linalg.norm(a))
+    if norm_a <= 1e-6:
+        return None
+
+    scored: list[tuple[float, str]] = []
+    for nm in uniq_cands:
+        tmpl = _render_cjk_name_mask(nm, fpath, font_size=26)
+        if tmpl is None:
+            continue
+        th, tw = tmpl.shape
+        t_aspect = float(tw) / max(1.0, float(th))
+        aspect_sim = min(obs_aspect, t_aspect) / max(obs_aspect, t_aspect, 1e-6)
+        t_res = (
+            np.asarray(
+                Image.fromarray((tmpl * 255.0).astype(np.uint8)).resize(
+                    (ow, oh), Image.Resampling.BILINEAR
+                ),
+                dtype=np.float32,
+            )
+            / 255.0
+        )
+        b_vec = t_res - float(t_res.mean())
+        norm_b = float(np.linalg.norm(b_vec))
+        ncc = (
+            float(np.dot(a.reshape(-1), b_vec.reshape(-1)) / (norm_a * norm_b))
+            if norm_b > 1e-6
+            else 0.0
+        )
+        scored.append((0.65 * ncc + 0.35 * aspect_sim, nm))
+
+    if not scored:
+        return None
+    scored.sort(key=lambda x: -x[0])
+    best_sc, best_nm = scored[0]
+    second_sc = scored[1][0] if len(scored) >= 2 else 0.0
+    margin = float(best_sc - second_sc)
+    if best_sc < float(min_score):
+        return None
+    if len(scored) >= 2 and margin < float(min_margin):
+        return None
+    return best_nm, round(float(best_sc), 4), round(margin, 4)
 
 
 @dataclass(frozen=True)
@@ -274,15 +412,21 @@ class VisualHandBarRecognizer:
         )
         self._min_slot_top_grad = float(min_slot_top_grad)
         self._anchor_match_threshold = float(anchor_match_threshold)
-        self._avatar_feat_cache: dict[str, tuple[np.ndarray, np.ndarray] | None] = {}
+        self._avatar_feat_cache: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
         self._anchored_features: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         self._anchored_ids: dict[str, str] = {}
+        self._same_cost_peers: dict[str, tuple[str, ...]] = {}
+        self._verified_names: set[str] = set()
+        self._last_slot_features: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         self._last_snapshot: VisualHandBarSnapshot | None = None
 
     def reset(self) -> None:
         """重置单局锚定视觉块缓存（新开一局时调用）。"""
         self._anchored_features.clear()
         self._anchored_ids.clear()
+        self._same_cost_peers.clear()
+        self._verified_names.clear()
+        self._last_slot_features.clear()
         self._last_snapshot = None
 
     @property
@@ -290,68 +434,289 @@ class VisualHandBarRecognizer:
         return set(self._anchored_features.keys())
 
     @property
+    def verified_names(self) -> set[str]:
+        return set(self._verified_names)
+
+    @property
     def last_snapshot(self) -> VisualHandBarSnapshot | None:
         return self._last_snapshot
 
-    def _load_avatar_feature(self, char_id: str | None) -> tuple[np.ndarray, np.ndarray] | None:
+    def needs_panel_identity_verify(self, op_name: str) -> bool:
+        """该干员是否处于同费组（>=2 人同费）且尚未经部署面板中文名实证锁定。"""
+        nm = str(op_name or "").strip()
+        if not nm:
+            return False
+        return (nm in self._same_cost_peers) and (nm not in self._verified_names)
+
+    def same_cost_candidates(self, op_name: str) -> tuple[str, ...]:
+        """返回与 ``op_name`` 同费的候选干员名列表（用于面板中文名匹配）。"""
+        nm = str(op_name or "").strip()
+        peers = self._same_cost_peers.get(nm)
+        if peers:
+            return peers
+        return (nm,) if nm else ()
+
+    def mark_operator_verified(self, op_name: str) -> None:
+        """将干员标记为已经部署面板实名验证锁定；若同费组仅剩最后 1 人未验证，一并锁定。"""
+        nm = str(op_name or "").strip()
+        if not nm:
+            return
+        self._verified_names.add(nm)
+        peers = self._same_cost_peers.get(nm)
+        if peers:
+            unverified = [p for p in peers if p not in self._verified_names]
+            if len(unverified) == 1:
+                self._verified_names.add(unverified[0])
+
+    def correct_operator_anchor_from_panel(
+        self,
+        *,
+        dragged_slot_index: int,
+        actual_name: str,
+        expected_name: str,
+    ) -> HandCardVisualSlot | None:
+        """当部署弹窗左侧实名发现抓成同费队友 ``actual_name`` 时，无损纠偏并互换视觉锚定。
+
+        返回纠正后 ``expected_name`` 当前对应的真实 ``HandCardVisualSlot``（若在当前快照中可见）。
+        """
+        act_nm = str(actual_name or "").strip()
+        exp_nm = str(expected_name or "").strip()
+        if not act_nm or not exp_nm or act_nm == exp_nm:
+            if act_nm:
+                self.mark_operator_verified(act_nm)
+            return self._last_snapshot.by_name.get(exp_nm) if self._last_snapshot else None
+
+        drag_feat = self._last_slot_features.get(int(dragged_slot_index))
+        prev_act_feat = self._anchored_features.get(act_nm)
+        prev_exp_feat = self._anchored_features.get(exp_nm)
+        if drag_feat is not None:
+            self._anchored_features[act_nm] = drag_feat
+        elif prev_exp_feat is not None:
+            self._anchored_features[act_nm] = prev_exp_feat
+        if prev_act_feat is not None:
+            self._anchored_features[exp_nm] = prev_act_feat
+        self.mark_operator_verified(act_nm)
+
+        snap = self._last_snapshot
+        if snap is None:
+            return None
+        old_act_slot = snap.by_name.get(act_nm)
+        old_exp_slot = snap.by_name.get(exp_nm)
+        if old_act_slot is None or old_exp_slot is None:
+            return old_act_slot
+
+        # 在当前快照中互换两张卡的归属，使同一拍重试立刻拿到正确的真实坐标
+        new_slots: list[HandCardVisualSlot] = []
+        new_by_name = dict(snap.by_name)
+        new_act_id = self._anchored_ids.get(act_nm) or old_act_slot.matched_id
+        new_exp_id = self._anchored_ids.get(exp_nm) or old_exp_slot.matched_id
+        corrected_exp_slot: HandCardVisualSlot | None = None
+        for sl in snap.slots:
+            if sl.slot_index == old_exp_slot.slot_index:
+                swapped = HandCardVisualSlot(
+                    slot_index=sl.slot_index,
+                    x1=sl.x1,
+                    y1=sl.y1,
+                    x2=sl.x2,
+                    y2=sl.y2,
+                    center_xy_720p=sl.center_xy_720p,
+                    total_visible_cards=sl.total_visible_cards,
+                    is_cooling=sl.is_cooling,
+                    is_token=sl.is_token,
+                    is_dimmed=sl.is_dimmed,
+                    matched_name=act_nm,
+                    matched_id=new_act_id,
+                    match_confidence=0.99,
+                    red_metrics=sl.red_metrics,
+                    br_white_ratio=sl.br_white_ratio,
+                )
+                new_by_name[act_nm] = swapped
+                new_slots.append(swapped)
+            elif sl.slot_index == old_act_slot.slot_index:
+                swapped = HandCardVisualSlot(
+                    slot_index=sl.slot_index,
+                    x1=sl.x1,
+                    y1=sl.y1,
+                    x2=sl.x2,
+                    y2=sl.y2,
+                    center_xy_720p=sl.center_xy_720p,
+                    total_visible_cards=sl.total_visible_cards,
+                    is_cooling=sl.is_cooling,
+                    is_token=sl.is_token,
+                    is_dimmed=sl.is_dimmed,
+                    matched_name=exp_nm,
+                    matched_id=new_exp_id,
+                    match_confidence=0.99,
+                    red_metrics=sl.red_metrics,
+                    br_white_ratio=sl.br_white_ratio,
+                )
+                new_by_name[exp_nm] = swapped
+                corrected_exp_slot = swapped
+                new_slots.append(swapped)
+            else:
+                new_slots.append(sl)
+
+        new_op_names = tuple(
+            sl.matched_name for sl in new_slots if not sl.is_token and sl.matched_name
+        )
+        self._last_snapshot = VisualHandBarSnapshot(
+            total_visible_cards=snap.total_visible_cards,
+            step_px=snap.step_px,
+            slots=tuple(new_slots),
+            by_name=new_by_name,
+            operator_names_r2l=new_op_names,
+            token_slot_indices=snap.token_slot_indices,
+            cooling_names=snap.cooling_names,
+            anchored_count=len(self._anchored_features),
+        )
+        return corrected_exp_slot
+
+    def _load_avatar_features(self, char_id: str | None) -> list[tuple[np.ndarray, np.ndarray]]:
+        """加载干员默认头像及全部可用精二/时装变体（对 RGBA 做中性灰底 Alpha 合成防脏底污染）。"""
         cid = str(char_id or "").strip()
         if not cid:
-            return None
+            return []
         if cid in self._avatar_feat_cache:
             return self._avatar_feat_cache[cid]
+        feats_out: list[tuple[np.ndarray, np.ndarray]] = []
+        seen_paths: set[Path] = set()
+        bg_arr = np.array((48.0, 48.0, 52.0), dtype=np.float32).reshape(1, 1, 3)
         for d in self._avatar_dirs:
-            cand = d / f"{cid}.png"
-            if cand.is_file():
-                try:
-                    with Image.open(cand) as im:
-                        arr = np.asarray(im.convert("RGB"), dtype=np.float32)
-                    feat = _compute_rgb_and_chroma_feature(arr)
-                    self._avatar_feat_cache[cid] = feat
-                    return feat
-                except Exception:  # noqa: BLE001
+            search_dirs = [d]
+            skins_sub = d / "skins"
+            if skins_sub.is_dir():
+                search_dirs.append(skins_sub)
+            for sd in search_dirs:
+                if not sd.is_dir():
                     continue
-        self._avatar_feat_cache[cid] = None
-        return None
+                cands: list[Path] = []
+                exact = sd / f"{cid}.png"
+                if exact.is_file():
+                    cands.append(exact)
+                for pat in (f"{cid}_*.png", f"{cid}#*.png", f"{cid}@*.png"):
+                    cands.extend(sorted(sd.glob(pat)))
+                for cand in cands:
+                    if cand in seen_paths:
+                        continue
+                    seen_paths.add(cand)
+                    try:
+                        with Image.open(cand) as im:
+                            if im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info:
+                                rgba = np.asarray(im.convert("RGBA"), dtype=np.float32)
+                                alpha = rgba[:, :, 3:4] / 255.0
+                                comp = rgba[:, :, :3] * alpha + bg_arr * (1.0 - alpha)
+                                arr = np.clip(comp, 0.0, 255.0).astype(np.uint8)
+                            else:
+                                arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
+                        feats_out.append(_compute_rgb_and_chroma_feature(arr))
+                    except Exception:  # noqa: BLE001
+                        continue
+        self._avatar_feat_cache[cid] = feats_out
+        return feats_out
+
+    def _load_avatar_feature(self, char_id: str | None) -> tuple[np.ndarray, np.ndarray] | None:
+        feats = self._load_avatar_features(char_id)
+        return feats[0] if feats else None
+
+    def _best_op_similarity(
+        self,
+        slot_feat: tuple[np.ndarray, np.ndarray],
+        op_name: str,
+        char_id: str | None,
+        *,
+        rgb_weight: float = 0.50,
+    ) -> float:
+        anchored = self._anchored_features.get(op_name)
+        if anchored is not None:
+            return _feature_similarity(slot_feat, anchored, rgb_weight=rgb_weight)
+        av_feats = self._load_avatar_features(char_id)
+        if not av_feats:
+            return 0.0
+        return max(_feature_similarity(slot_feat, af, rgb_weight=rgb_weight) for af in av_feats)
 
     def detect_visible_slots(
         self,
         frame: Image.Image | np.ndarray,
         *,
         expected_total_hint: int | None = None,
+        max_possible_cards: int | None = None,
     ) -> tuple[list[HandCardVisualSlot], list[tuple[np.ndarray, np.ndarray]], float]:
-        """仅凭当前帧像素检测手牌栏真实可见卡槽（数量、坐标、冷却态、token 态与视觉特征）。"""
+        """仅凭当前帧像素检测手牌栏真实可见卡槽（数量、坐标、冷却态、token 态与视觉特征）。
+
+        当调用方已知当前手牌卡数上界 ``max_possible_cards``（如剩余干员 + 装置上界）时：
+        - 若 ``max_possible_cards <= 10``，硬禁止进入 ``11..14`` 压缩分支（防亮地板误触）；
+        - 若处于 ``>=11`` 压缩分支，候选总卡数严格限制在 ``[11, min(14, max_possible_cards)]``，
+          并用 ``bx ± 3px`` 局部最大竖向卡缝能量消除 1080p→720p 亚像素错位；
+        - 在 ``<=10`` 标准步长分支中，取消单一脆弱的 ``vx >= 7.5`` 硬截断，改用顶框对齐 +
+          ``±2px`` 局部竖边 / 左下精英翼标 + 单格前瞻防暗色立绘断链。
+        """
         rgb720 = normalize_frame_720p(frame)
         gray = rgb720.astype(np.float32).mean(axis=2)
+        # 预计算手牌主体竖向梯度 gx[x-1] 对应列 x（用于 ±2~3px 局部最大卡缝对齐）
+        gx = np.abs(gray[605:715, 2:] - gray[605:715, :-2]).mean(axis=0)
 
-        # 1. 判断是否处于 >=11 卡满栏压缩布局：检查最左侧 x=5..90 在 y=596..615 是否存在清晰顶框边
-        left_gy = np.abs(gray[596:615, 5:90] - gray[594:613, 5:90]).mean(axis=1)
-        left_has_card = float(left_gy.max()) >= max(28.0, self._min_slot_top_grad)
+        def _seam_score_for_n(cn: int) -> float:
+            step_c = float(_FRAME_W) / float(cn)
+            vals: list[float] = []
+            for s in range(1, cn):
+                bx = int(round(_FRAME_W - s * step_c))
+                if 4 <= bx <= _FRAME_W - 5:
+                    lo = max(0, bx - 4)
+                    hi = min(len(gx), bx + 3)
+                    vals.append(float(gx[lo:hi].max()))
+            return float(np.mean(vals)) if vals else 0.0
+
+        upper_cap = (
+            max(1, min(14, int(max_possible_cards)))
+            if max_possible_cards is not None
+            else 14
+        )
+
+        # 1. 判断是否处于 >=11 卡满栏压缩布局：
+        #    a) 若硬上界 <=10，绝不进入压缩布局；
+        #    b) 检查最左侧 x=5..88 在真实卡片顶框窄带 y=595..612 的横梯度，
+        #       要求左端顶框行与右半屏顶框行对齐（偏差 <=2px）；
+        #    c) 并与标准 118.67px 步长卡缝共振得分对比，防亮色地板误判为满栏。
+        left_has_card = False
+        if upper_cap >= 11:
+            gy_right = np.abs(gray[595:613, 640:1270] - gray[593:611, 640:1270]).mean(axis=1)
+            right_top_y = 595 + int(np.argmax(gy_right))
+            left_gy = np.abs(gray[595:613, 5:88] - gray[593:611, 5:88]).mean(axis=1)
+            left_max = float(left_gy.max())
+            left_top_y = 595 + int(np.argmax(left_gy))
+            left_edge_ok = (
+                left_max >= max(28.0, self._min_slot_top_grad)
+                and (597 <= left_top_y <= 610)
+                and (abs(left_top_y - right_top_y) <= 2)
+            )
+            if left_edge_ok:
+                # 标准步长（<=10 卡）右侧前 5 条卡缝平均强度
+                std_seams = []
+                for s in range(1, 6):
+                    bx_s = int(round(_FRAME_W - s * STANDARD_CARD_STEP_720P))
+                    std_seams.append(float(gx[max(0, bx_s - 4) : min(len(gx), bx_s + 3)].max()))
+                std_score = float(np.mean(std_seams)) if std_seams else 0.0
+                cand_ns = tuple(n for n in (11, 12, 13, 14) if n <= upper_cap)
+                best_comp_score = max((_seam_score_for_n(n) for n in cand_ns), default=0.0)
+                # 仅当压缩卡缝未显著劣于标准步长（或左端极强顶框齐平）时才认压缩布局
+                if best_comp_score >= std_score - 5.0 or (
+                    left_max >= 45.0
+                    and abs(left_top_y - right_top_y) <= 2
+                    and best_comp_score >= std_score - 8.5
+                ):
+                    left_has_card = True
 
         if left_has_card:
-            # 直接通过 11/12/13/14 卡（12 干员 + 1~2 障碍物/召唤物）的竖向卡缝与顶栏边缘能量区分，
-            # 绝不盲信 expected_total_hint（因为关卡可能额外带有障碍物/鸟笼等 token 卡）
-            best_n = 12
-            best_edge = -1.0
-            for cand_n in (11, 12, 13, 14):
-                step_c = float(_FRAME_W) / float(cand_n)
-                edges = []
-                for s in range(1, cand_n):
-                    bx = int(round(_FRAME_W - s * step_c))
-                    if 4 <= bx <= _FRAME_W - 5:
-                        e_body = float(
-                            np.abs(
-                                gray[608:710, bx : bx + 2] - gray[608:710, bx - 2 : bx]
-                            ).mean()
-                        )
-                        e_top = float(
-                            np.abs(
-                                gray[600:620, bx : bx + 2] - gray[600:620, bx - 2 : bx]
-                            ).mean()
-                        )
-                        edges.append(e_body + 0.5 * e_top)
-                mean_e = float(np.mean(edges)) if edges else 0.0
-                if mean_e > best_edge:
-                    best_edge = mean_e
+            cand_ns = tuple(n for n in (11, 12, 13, 14) if n <= upper_cap)
+            best_n = cand_ns[0]
+            best_score = -1.0
+            for cand_n in cand_ns:
+                sc = _seam_score_for_n(cand_n)
+                # 若调用方提供了期望卡数提示，仅作极轻微决平偏置（+1.0），不覆盖明显视觉卡缝峰值
+                if expected_total_hint is not None and cand_n == int(expected_total_hint):
+                    sc += 1.0
+                if sc > best_score:
+                    best_score = sc
                     best_n = cand_n
             n_cards = best_n
             step = float(_FRAME_W) / float(n_cards)
@@ -359,43 +724,65 @@ class VisualHandBarRecognizer:
         else:
             step = STANDARD_CARD_STEP_720P
             y1, y2 = 600, 718
-            # 从右向左连续探测存在卡片的槽位（明日方舟手牌严格右对齐连续排列）
-            n_cards = 0
-            for s in range(10):
+            max_std_slots = min(10, upper_cap)
+            # 先独立评估各标准槽位强/弱存在证据，再按右对齐连续性（单格前瞻防断链）确定张数
+            strong_flags: list[bool] = [False] * max_std_slots
+            weak_flags: list[bool] = [False] * max_std_slots
+            for s in range(max_std_slots):
                 x2_s = int(round(_FRAME_W - s * step))
                 x1_s = max(0, int(round(_FRAME_W - (s + 1) * step)))
                 if x2_s - x1_s < 50:
                     break
-                # 真实卡片在 y=596..603 具备连续横框边，且左边界或卡片内具有合理结构对比度
                 gy_band = np.abs(
                     gray[596:604, x1_s + 6 : x2_s - 6] - gray[594:602, x1_s + 6 : x2_s - 6]
                 ).mean(axis=1)
                 top_gy = float(gy_band.max()) if gy_band.size else 0.0
-                # 补充：检查顶框边缘是否紧贴 y=597..601（排除地形横线落到 y=596 或 y=603）
                 best_row_y = 596 + int(np.argmax(gy_band)) if gy_band.size else 596
-                in_frame_y = 597 <= best_row_y <= 601
-                # 检查左边界竖向跳变
+                in_frame_y = 597 <= best_row_y <= 602
                 vx = (
-                    float(
-                        np.abs(
-                            gray[605:712, max(1, x1_s - 1) : min(_FRAME_W - 1, x1_s + 2)]
-                            - gray[605:712, max(0, x1_s - 3) : min(_FRAME_W - 2, x1_s)]
-                        ).mean()
-                    )
+                    float(gx[max(0, x1_s - 3) : min(len(gx), x1_s + 2)].max())
                     if x1_s > 4
                     else 20.0
                 )
                 card_tmp = rgb720[y1:y2, x1_s:x2_s]
                 is_cool_tmp, _ = detect_card_cooling(card_tmp)
                 is_tok_tmp, _ = detect_card_token_badge(card_tmp)
-                # 若卡槽在顶框位置清晰（或确认是冷却卡/token卡），则视为有效卡
-                slot_valid = (
+                # 左下角精英翼标亮灰/纯白占比（暗化不可部署态仍有 ~0.048，空背景在非雪地图为 0.0）
+                ch_t, cw_t = card_tmp.shape[:2]
+                bl_t = card_tmp[max(0, ch_t - 22) : max(1, ch_t - 1), 2 : min(cw_t, 26)].astype(
+                    np.float32
+                )
+                bl_w180 = (
+                    float(
+                        (
+                            (bl_t[:, :, 0] > 180.0)
+                            & (bl_t[:, :, 1] > 180.0)
+                            & (bl_t[:, :, 2] > 180.0)
+                        ).mean()
+                    )
+                    if bl_t.size
+                    else 0.0
+                )
+                strong_flags[s] = bool(
                     is_cool_tmp
                     or is_tok_tmp
-                    or (in_frame_y and top_gy >= self._min_slot_top_grad and vx >= 7.5)
-                    or (top_gy >= self._min_slot_top_grad + 14.0 and vx >= 10.0)
+                    or (
+                        in_frame_y
+                        and top_gy >= self._min_slot_top_grad
+                        and (bl_w180 >= 0.030 or vx >= 15.0)
+                    )
+                    or (top_gy >= self._min_slot_top_grad + 14.0 and vx >= 18.0)
                 )
-                if slot_valid:
+                weak_flags[s] = bool(
+                    in_frame_y and top_gy >= max(18.0, self._min_slot_top_grad - 6.0)
+                )
+
+            n_cards = 0
+            for s in range(max_std_slots):
+                if strong_flags[s]:
+                    n_cards = s + 1
+                elif weak_flags[s] and (s + 1 < max_std_slots) and strong_flags[s + 1]:
+                    # 中间单张暗色立绘（如逻各斯）边界偏暗，但紧邻左侧槽位强存在 -> 保持连续不断链
                     n_cards = s + 1
                 else:
                     break
@@ -441,6 +828,7 @@ class VisualHandBarRecognizer:
         deployed_names: set[str] | None = None,
         token_names_by_side: Mapping[str, str] | None = None,
         anchor_if_missing: bool = True,
+        max_extra_tokens: int = 2,
     ) -> VisualHandBarSnapshot:
         """识别当前帧全部可见手牌卡的真实干员身份、真实中心像素与冷却态。
 
@@ -478,11 +866,36 @@ class VisualHandBarRecognizer:
                 }
             )
 
+        # 统计同费组（>=2 人同费者记入 _same_cost_peers，供首次部署时面板中文名实证核验）
+        by_cost_grp: dict[int, list[str]] = {}
+        for r in norm_roster:
+            c_key = int(round(r["cost"]))
+            by_cost_grp.setdefault(c_key, []).append(r["name"])
+        for grp_names in by_cost_grp.values():
+            if len(grp_names) >= 2:
+                grp_tup = tuple(grp_names)
+                for g_nm in grp_names:
+                    self._same_cost_peers[g_nm] = grp_tup
+
         expected_rem = sum(1 for r in norm_roster if r["name"] not in dep_set)
+        extra_tok_cap = max(0, int(max_extra_tokens))
+        # 全阵容物理硬上界（含可能的阵亡回手与召唤物/装置 token）；
+        # 若上一帧已稳定且当前未部署数 + token 上界 <= 10，也同步收紧至 <=10 防亮地板误进压缩布局
+        roster_hard_cap = min(14, len(norm_roster) + extra_tok_cap)
+        if (
+            self._last_snapshot is not None
+            and len(self._last_snapshot.operator_names_r2l) <= expected_rem
+            and expected_rem + extra_tok_cap <= 10
+        ):
+            eff_max_cards = min(roster_hard_cap, expected_rem + extra_tok_cap)
+        else:
+            eff_max_cards = roster_hard_cap
         raw_slots, feats, step = self.detect_visible_slots(
             frame,
             expected_total_hint=expected_rem if expected_rem >= 11 else None,
+            max_possible_cards=eff_max_cards,
         )
+        self._last_slot_features = {sl.slot_index: feats[i] for i, sl in enumerate(raw_slots)}
         n_vis = len(raw_slots)
         if n_vis == 0:
             snap = VisualHandBarSnapshot(
@@ -591,13 +1004,9 @@ class VisualHandBarRecognizer:
                         for ri, s_idx in enumerate(grp_slots):
                             sf = feats[s_idx]
                             for ci, op in enumerate(grp_ops):
-                                af = self._anchored_features.get(
-                                    op["name"]
-                                ) or self._load_avatar_feature(op["id"])
-                                if af is not None:
-                                    mat[ri, ci] = _feature_similarity(sf, af, rgb_weight=0.50)
-                                else:
-                                    mat[ri, ci] = 0.0
+                                mat[ri, ci] = self._best_op_similarity(
+                                    sf, op["name"], op["id"], rgb_weight=0.50
+                                )
                         col_assign = _solve_max_assignment(mat)
                         for ri, ci in enumerate(col_assign):
                             if ci >= 0:
@@ -618,13 +1027,8 @@ class VisualHandBarRecognizer:
                 for ri, s_idx in enumerate(op_indices):
                     sf = feats[s_idx]
                     for ci, op in enumerate(sorted_ops):
-                        af = self._anchored_features.get(
-                            op["name"]
-                        ) or self._load_avatar_feature(op["id"])
-                        sim = (
-                            _feature_similarity(sf, af, rgb_weight=0.50)
-                            if af is not None
-                            else 0.0
+                        sim = self._best_op_similarity(
+                            sf, op["name"], op["id"], rgb_weight=0.50
                         )
                         if n_s > 1 and n_c > 1:
                             pos_diff = abs((ri / (n_s - 1)) - (ci / (n_c - 1)))
@@ -759,7 +1163,10 @@ class VisualHandBarRecognizer:
         # 若视觉块已锚定，直接测 op_name 锚定视觉块在部署后所有可见非 token 卡中的最高相似度
         max_after_sim: float | None = None
         if op_name in self._anchored_features:
-            raw_slots, feats, _ = self.detect_visible_slots(frame_after)
+            max_cap = min(14, len(roster_entries) + 2) if roster_entries else None
+            raw_slots, feats, _ = self.detect_visible_slots(
+                frame_after, max_possible_cards=max_cap
+            )
             af = self._anchored_features[op_name]
             sims = [
                 _feature_similarity(feats[i], af, rgb_weight=0.60)

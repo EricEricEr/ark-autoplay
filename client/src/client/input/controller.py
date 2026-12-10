@@ -312,6 +312,7 @@ class ArknightsTouchController:
         diamond_retry_attempts: int = 1,
         diamond_retry_delay_ms: int = 120,
         is_paused_fn: Callable[[], bool | None] | None = None,
+        verify_panel_fn: Callable[[Any], tuple[bool, str | None]] | None = None,
     ) -> dict[str, Any]:
         """纯 Python 路径 A 部署原语（无 MAA 依赖）。
 
@@ -428,6 +429,25 @@ class ArknightsTouchController:
                     frame, det = _capture_and_detect()
 
                 if det is not None and frame is not None:
+                    if verify_panel_fn is not None:
+                        ok_panel, actual_op = verify_panel_fn(frame)
+                        if not ok_panel:
+                            self.cancel_deploy()
+                            self._sleep(0.22)
+                            return {
+                                "direction": norm_dir,
+                                "card_device": p_card,
+                                "tile_logical_720p": (float(tile_x_720), float(tile_y_720)),
+                                "tile_device": p_tile,
+                                "diamond_detected": True,
+                                "diamond_source": "wrong_operator_aborted",
+                                "diamond_attempts": diamond_attempts,
+                                "dir_start_device": p_tile,
+                                "dir_end_device": p_tile,
+                                "paused_toggled": paused_toggled,
+                                "aborted": True,
+                                "wrong_operator_detected": actual_op,
+                            }
                     if hasattr(frame, "shape"):
                         fh, fw = int(frame.shape[0]), int(frame.shape[1])  # type: ignore[union-attr]
                     else:

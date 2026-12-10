@@ -415,3 +415,246 @@ def test_visual_hand_bar_13_card_overflow_locks_right_side_and_splits_low_cost_t
     assert "op9a" in snap.by_name and "op9b" in snap.by_name
     assert "op9c_offscreen" not in snap.by_name
 
+
+def test_visual_hand_bar_13_card_full_width_and_dark_slot_no_truncation(
+    tmp_path: Path,
+) -> None:
+    """回归单测：
+    1. 12 干员 + 1 障碍物 = 13 卡铺满屏幕（step=1280/13）精准检出 13 卡，不误判 12/14；
+    2. <=10 卡标准布局遇到左端亮灰地图横线（y=603）不误进压缩分支，且暗边界卡不截断后续卡槽。
+    """
+    roster = [
+        {"name": f"op{i}", "id": f"char_t{i}", "cost": 22 - i}
+        for i in range(12)
+    ]
+    palette = [
+        (60, 140, 190),
+        (190, 140, 60),
+        (100, 80, 180),
+        (200, 95, 115),
+        (210, 65, 55),
+        (165, 195, 220),
+        (185, 70, 90),
+        (215, 110, 60),
+        (210, 190, 100),
+        (70, 65, 85),
+        (215, 220, 225),
+        (45, 130, 85),
+    ]
+    for idx, op in enumerate(roster):
+        _save_avatar(tmp_path / f"{op['id']}.png", palette[idx], idx + 1)
+
+    # 场景 A：13 卡铺满全屏（slot 0 为装置 token，slot 1..12 为 12 名干员）
+    f13 = np.full((720, 1280, 3), 24, dtype=np.uint8)
+    step13 = 1280.0 / 13.0
+    vis13 = [("device", (95, 95, 100), 99, True)] + [
+        (roster[i]["name"], palette[i], i + 1, False) for i in range(12)
+    ]
+    for s, (_nm, rgb, seed, is_tok) in enumerate(vis13):
+        x2 = int(round(1280.0 - s * step13))
+        x1 = max(0, int(round(1280.0 - (s + 1) * step13)))
+        _draw_synthetic_card(f13, x1, 600, x2, 718, rgb, pattern_seed=seed, token=is_tok)
+
+    rec = VisualHandBarRecognizer(avatar_dirs=[tmp_path])
+    snap13 = rec.recognize_hand(f13, roster, deployed_names=set())
+    assert snap13.total_visible_cards == 13
+    assert snap13.token_slot_indices == (0,)
+    assert len(snap13.operator_names_r2l) == 12
+
+    # 场景 B：7 张标准卡（含最左召唤物 token）+ 左下 y=604 亮灰横线 + slot 2 暗立绘边界
+    f7 = np.full((720, 1280, 3), 28, dtype=np.uint8)
+    # 模拟 5-6 地图左下角亮灰横线（y=604..612）
+    f7[604:612, 0:220] = (175, 180, 188)
+    step_std = 1280.0 * 178.0 / 1920.0
+    for s in range(7):
+        x2 = int(round(1280.0 - s * step_std))
+        x1 = max(0, int(round(1280.0 - (s + 1) * step_std)))
+        is_tok = s == 6
+        rgb = (95, 95, 100) if is_tok else ((40, 40, 44) if s == 2 else palette[s])
+        _draw_synthetic_card(f7, x1, 600, x2, 718, rgb, pattern_seed=s + 1, token=is_tok)
+        # 故意把 slot 2 左边界涂暗模拟暗立绘低对比（仅保留左下翼标）
+        if s == 2:
+            f7[604:715, max(0, x1 - 2) : x1 + 3] = (32, 32, 36)
+    rec2 = VisualHandBarRecognizer(avatar_dirs=[tmp_path])
+    slots7, _, _ = rec2.detect_visible_slots(f7, max_possible_cards=9)
+    assert len(slots7) == 7
+    assert any(sl.is_token and sl.slot_index == 6 for sl in slots7)
+
+
+def test_avatar_multi_skin_variant_and_rgba_alpha_clean_matching(tmp_path: Path) -> None:
+    """回归单测：RGBA 脏透明底不污染匹配，且支持多皮肤/精二头像变体取最高分匹配。"""
+    # 构造带透明脏底色的默认头像（alpha=0 区域填充误导色），以及精二/时装变体头像
+    def _save_rgba_avatar(
+        path: Path, fg_rgb: tuple[int, int, int], dirty_bg: tuple[int, int, int]
+    ) -> None:
+        arr = np.zeros((64, 64, 4), dtype=np.uint8)
+        arr[:, :, :3] = dirty_bg
+        arr[:, :, 3] = 0
+        arr[12:52, 12:52, :3] = fg_rgb
+        arr[12:52, 12:52, 3] = 255
+        Image.fromarray(arr, mode="RGBA").save(path)
+
+    # op_a 默认偏暗红，但时装变体 @sale#14 是明亮金黄；op_b 默认偏蓝紫
+    _save_rgba_avatar(tmp_path / "char_op_a.png", (150, 40, 45), (20, 200, 220))
+    _save_rgba_avatar(tmp_path / "char_op_a@sale#14.png", (235, 195, 70), (0, 0, 0))
+    _save_rgba_avatar(tmp_path / "char_op_b.png", (55, 85, 195), (235, 195, 70))
+
+    roster = [
+        {"name": "op_a", "id": "char_op_a", "cost": 12},
+        {"name": "op_b", "id": "char_op_b", "cost": 12},
+    ]
+    # 实机手牌：slot 0 穿金黄时装的 op_a，slot 1 穿蓝紫原皮的 op_b
+    frame = np.full((720, 1280, 3), 26, dtype=np.uint8)
+    step = 1280.0 * 178.0 / 1920.0
+    for s, rgb in enumerate([(235, 195, 70), (55, 85, 195)]):
+        x2 = int(round(1280.0 - s * step))
+        x1 = max(0, int(round(1280.0 - (s + 1) * step)))
+        _draw_synthetic_card(frame, x1, 600, x2, 718, rgb, pattern_seed=s + 1)
+
+    rec = VisualHandBarRecognizer(avatar_dirs=[tmp_path])
+    snap = rec.recognize_hand(frame, roster, deployed_names=set())
+    assert snap.by_name["op_a"].slot_index == 0
+    assert snap.by_name["op_b"].slot_index == 1
+    assert rec.needs_panel_identity_verify("op_a") is True
+    assert rec.needs_panel_identity_verify("op_b") is True
+
+
+def test_panel_name_recognition_and_same_cost_swap_auto_retry(tmp_path: Path) -> None:
+    """回归单测：同费干员首帧锚定错位时，部署弹窗左侧实名核验无损取消、互换锚定并自动重试。"""
+    import pytest
+    from bridge.pure_action_channel import PurePythonActionChannel
+    from PIL import ImageDraw, ImageFont
+
+    from ark_core.perception.hand_bar import (
+        _resolve_cjk_font_path,
+        recognize_deploy_panel_operator_name,
+    )
+
+    font_path = _resolve_cjk_font_path()
+    if not font_path:
+        pytest.skip("当前环境无可用 CJK 系统字体")
+
+    def _make_panel_frame(op_text: str) -> np.ndarray:
+        im = Image.new("RGB", (1280, 720), (36, 40, 48))
+        dr = ImageDraw.Draw(im)
+        font = ImageFont.truetype(font_path, 26)
+        dr.text((18, 184), op_text, fill=(154, 154, 156), font=font)
+        # 画标准纯白 45° 大菱形以通过 detect_deploy_diamond_center
+        dcx, dcy = 640, 360
+        pts = [(dcx, dcy - 90), (dcx + 110, dcy), (dcx, dcy + 90), (dcx - 110, dcy)]
+        dr.line([*pts, pts[0]], fill=(248, 248, 250), width=6)
+        return np.asarray(im, dtype=np.uint8)
+
+    f_archet = _make_panel_frame("空弦")
+    f_angel = _make_panel_frame("能天使")
+    det1 = recognize_deploy_panel_operator_name(f_archet, ["空弦", "能天使", "山"])
+    det2 = recognize_deploy_panel_operator_name(f_angel, ["空弦", "能天使", "山"])
+    assert det1 is not None and det1[0] == "空弦"
+    assert det2 is not None and det2[0] == "能天使"
+
+    # 故意让首帧手牌里 slot 0 (空弦) 与 slot 1 (能天使) 身份锚定对调，验证无损取消 + 纠偏重试闭环
+    hand_frame = np.full((720, 1280, 3), 24, dtype=np.uint8)
+    step = 1280.0 * 178.0 / 1920.0
+    for s, rgb in enumerate([(220, 180, 90), (185, 65, 75)]):
+        x2 = int(round(1280.0 - s * step))
+        x1 = max(0, int(round(1280.0 - (s + 1) * step)))
+        _draw_synthetic_card(hand_frame, x1, 600, x2, 718, rgb, pattern_seed=s + 1)
+
+    roster = [
+        {"name": "能天使", "id": "char_103_angel", "cost": 12},
+        {"name": "空弦", "id": "char_332_archet", "cost": 12},
+    ]
+    rec = VisualHandBarRecognizer()
+    snap = rec.recognize_hand(hand_frame, roster, deployed_names=set())
+    # 人为确保“能天使”当前错绑到 slot 0，“空弦”错绑到 slot 1
+    if snap.by_name["能天使"].slot_index != 0:
+        rec.correct_operator_anchor_from_panel(
+            dragged_slot_index=1, actual_name="空弦", expected_name="能天使"
+        )
+        rec._verified_names.clear()
+        snap = rec.last_snapshot
+        assert snap is not None
+    assert snap.by_name["能天使"].slot_index == 0
+
+    dragged_slots: list[int] = []
+    canceled_count = 0
+
+    class _MockCtrl:
+        def deploy_operator_pure(
+            self,
+            slot_index: int,
+            row: int,
+            col: int,
+            direction: Any,
+            proj: Any,
+            *,
+            verify_panel_fn: Any = None,
+            **kw: Any,
+        ) -> dict[str, Any]:
+            nonlocal canceled_count
+            dragged_slots.append(int(slot_index))
+            # 模拟真实游戏：拖 slot 0 弹出「空弦」，拖 slot 1 弹出「能天使」
+            frm = f_archet if int(slot_index) == 0 else f_angel
+            if verify_panel_fn is not None:
+                ok_p, act_nm = verify_panel_fn(frm)
+                if not ok_p:
+                    canceled_count += 1
+                    return {
+                        "aborted": True,
+                        "wrong_operator_detected": act_nm,
+                        "diamond_source": "wrong_operator_aborted",
+                    }
+            return {"aborted": False, "diamond_source": "pause_white_diamond"}
+
+    ch = PurePythonActionChannel(
+        stage_code="5-6",
+        package_name="org.arkautoplay.arklocal",
+        controller=_MockCtrl(),  # type: ignore[arg-type]
+        screencap_fn=lambda: f_angel,
+        use_pause_for_deploy=False,
+    )
+    ch.attach_hand_bar_recognizer(rec)
+    ch.update_context(
+        {
+            "hand": [
+                {
+                    "name": "能天使",
+                    "id": "char_103_angel",
+                    "slot_index": 0,
+                    "rect": snap.by_name["能天使"].to_rect_720p(),
+                },
+                {
+                    "name": "空弦",
+                    "id": "char_332_archet",
+                    "slot_index": 1,
+                    "rect": snap.by_name["空弦"].to_rect_720p(),
+                },
+            ],
+            "deployed": [],
+        },
+        [],
+    )
+    ok = ch.push_actions(
+        [
+            {
+                "type": "Deploy",
+                "name": "能天使",
+                "id": "char_103_angel",
+                "location": [5, 4],
+                "direction": "Up",
+            }
+        ]
+    )
+    assert ok is True
+    # 首次拖 slot 0 检测到实为“空弦” -> 无损取消并互换锚定 -> 自动改拖真 slot 1 成功！
+    assert dragged_slots == [0, 1]
+    assert canceled_count == 1
+    assert len(ch.panel_identity_swaps) == 1
+    assert ch.panel_identity_swaps[0]["actual"] == "空弦"
+    assert ch.panel_identity_swaps[0]["new_slot"] == 1
+    assert rec.verified_names == {"能天使", "空弦"}
+    assert rec.needs_panel_identity_verify("能天使") is False
+    assert rec.needs_panel_identity_verify("空弦") is False
+
+
+

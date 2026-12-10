@@ -1110,7 +1110,9 @@ def _detect_orange_cluster_roi(
     p = sub_rgb.astype(np.int32)
     r, g, b = p[..., 0], p[..., 1], p[..., 2]
     orange = sub_valid & (r > 190) & (g >= 75) & (g <= 180) & (b < 60) & ((r - g) >= 40)
-    min_cluster_px = max(80, int(round(180 * sx * sy)))
+    # 真实单格橙黑高亮范围至少覆盖 ~65x55@720p 且 >=900 像素；
+    # 干员橙色技力条（高 7..21px、200..850px@1080p）或脚下朝向小箭头（宽 35px）必须直接拒判
+    min_cluster_px = max(400, int(round(900 * sx * sy)))
     total_orange = int(orange.sum())
     if total_orange < min_cluster_px:
         return None
@@ -1187,6 +1189,8 @@ def _detect_orange_cluster_roi(
     y2 = int(gy_coords.max()) + 1
     bbox_w = x2 - x1
     bbox_h = y2 - y1
+    if bbox_w < int(round(65.0 * sx)) or bbox_h < int(round(55.0 * sy)):
+        return None
     # 若主簇跨度显著超过单格（如 3×4 远距攻击范围）且提供 expected_xy，
     # 在主簇前景掩码内取靠近 expected_xy 一侧的单格级核心窗口，避免远端攻击范围拉偏质心
     if expected_xy is not None and (bbox_w > 190.0 * sx or bbox_h > 190.0 * sy):
@@ -1249,8 +1253,38 @@ def _detect_pause_white_diamond_roi(
         return None
     if is_left_col and abs(0.5 * float(bx1 + bx2) - ex) > 145.0 * sx:
         return None
-    cx = 0.5 * (float(wx.mean() + x1) + 0.5 * float(bx1 + bx2))
-    cy = 0.5 * (float(wy.mean() + y1) + 0.5 * float(by1 + by2))
+    # 几何形状校验：真正的纯白 45° 大菱形外框，白色像素集中在四条斜边环带
+    # |x - cx| / a + |y - cy| / b ≈ 1.0，且四个象限斜边均有连续边缘；
+    # 常规战斗帧中散落的干员白发/特效白块无法满足空心 45° 菱形几何分布，直接拒判
+    cx_box = 0.5 * float(bx1 + bx2)
+    cy_box = 0.5 * float(by1 + by2)
+    half_w = max(1.0, 0.5 * float(bx2 - bx1))
+    half_h = max(1.0, 0.5 * float(by2 - by1))
+    wx_f = wx.astype(np.float64) + float(x1)
+    wy_f = wy.astype(np.float64) + float(y1)
+    l1_norm = np.abs(wx_f - cx_box) / half_w + np.abs(wy_f - cy_box) / half_h
+    ring_mask = (l1_norm >= 0.72) & (l1_norm <= 1.24)
+    ring_ratio = float(ring_mask.mean())
+    if ring_ratio < 0.42:
+        return None
+    # 核验四个象限（TL/TR/BL/BR）均有斜边支撑，避免单侧白色 UI 框/技能光柱误触发
+    dx_r = wx_f[ring_mask] - cx_box
+    dy_r = wy_f[ring_mask] - cy_box
+    n_ring = max(1, int(ring_mask.sum()))
+    q_counts = (
+        int(((dx_r <= 0.0) & (dy_r <= 0.0)).sum()),
+        int(((dx_r >= 0.0) & (dy_r <= 0.0)).sum()),
+        int(((dx_r <= 0.0) & (dy_r >= 0.0)).sum()),
+        int(((dx_r >= 0.0) & (dy_r >= 0.0)).sum()),
+    )
+    if min(q_counts) < max(30, int(0.08 * n_ring)):
+        return None
+    # 中心内部必须为空心/非纯白实心块（排除大面积白色提示框）
+    inner_ratio = float((l1_norm < 0.55).mean())
+    if inner_ratio > 0.35:
+        return None
+    cx = 0.5 * (float(wx_f[ring_mask].mean()) + cx_box)
+    cy = 0.5 * (float(wy_f[ring_mask].mean()) + cy_box)
     return DeployDiamondResult(
         center_xy=(cx, cy),
         bbox=(bx1, by1, bx2, by2),
@@ -1330,25 +1364,40 @@ def detect_deploy_diamond_center(
             search_windows.append((lx1, ly1, lx2, ly2, win_mask))
     search_windows.append((left_cut, top_hud_y, w_img, bottom_cut, valid_mask))
 
-    # Stage A: 优先全窗口排查四向白箭头轮盘
-    for wx1, wy1, wx2, wy2, _ in search_windows:
-        wheel = _detect_direction_wheel_roi(
-            rgb,
-            wx1,
-            wy1,
-            wx2,
-            wy2,
-            sx=sx,
-            sy=sy,
-            expected_xy=exp_frame_xy,
-        )
-        if wheel is not None:
-            return wheel
-
-    # 当提供 expected_xy 时：先在局部窗口排查橙黑高亮主簇，未命中时优先排查暂停态纯白 45° 大菱形，
-    # 防止远处无关角色脚下橙圈抢断真实的暂停白菱形检测。
+    # 当提供 expected_xy 时：
+    # 1. 先排查四向白箭头轮盘，严格限定紧邻目标格（防满屏白光在远处误触抢断真白菱形）；
+    # 2. 次选纯白 45° 大菱形外框（带四象限空心 45° 菱形几何校验，真实客户端精度 11~28px）；
+    # 3. 末选紧邻局部大面积橙黑高亮主簇（严格限制尺寸与偏距）。
     if exp_frame_xy is not None:
         ex, ey = exp_frame_xy
+        for wx1, wy1, wx2, wy2, _ in search_windows:
+            wheel = _detect_direction_wheel_roi(
+                rgb,
+                wx1,
+                wy1,
+                wx2,
+                wy2,
+                sx=sx,
+                sy=sy,
+                expected_xy=exp_frame_xy,
+            )
+            if wheel is not None:
+                dx = wheel.center_xy[0] - ex
+                dy = wheel.center_xy[1] - ey
+                if -150.0 * sx <= dx <= 200.0 * sx and abs(dy) <= 95.0 * sy:
+                    return wheel
+
+        pause_diamond = _detect_pause_white_diamond_roi(
+            rgb,
+            sx=sx,
+            sy=sy,
+            exp_frame_xy=exp_frame_xy,
+            exclude_left_panel_ratio=exclude_left_panel_ratio,
+            exclude_bottom_cards_ratio=exclude_bottom_cards_ratio,
+        )
+        if pause_diamond is not None:
+            return pause_diamond
+
         if len(search_windows) > 1:
             lx1, ly1, lx2, ly2, lmask = search_windows[0]
             local_cluster = _detect_orange_cluster_roi(
@@ -1363,37 +1412,26 @@ def detect_deploy_diamond_center(
                 expected_xy=exp_frame_xy,
             )
             if local_cluster is not None:
-                return local_cluster
-
-        pause_diamond = _detect_pause_white_diamond_roi(
-            rgb,
-            sx=sx,
-            sy=sy,
-            exp_frame_xy=exp_frame_xy,
-            exclude_left_panel_ratio=exclude_left_panel_ratio,
-            exclude_bottom_cards_ratio=exclude_bottom_cards_ratio,
-        )
-        if pause_diamond is not None:
-            return pause_diamond
-
-        gx1, gy1, gx2, gy2, gmask = search_windows[-1]
-        global_cluster = _detect_orange_cluster_roi(
-            rgb,
-            gmask,
-            gx1,
-            gy1,
-            gx2,
-            gy2,
-            sx=sx,
-            sy=sy,
-            expected_xy=exp_frame_xy,
-        )
-        if global_cluster is not None:
-            dx = global_cluster.center_xy[0] - ex
-            dy = global_cluster.center_xy[1] - ey
-            if -220.0 * sx <= dx <= 420.0 * sx and abs(dy) <= 240.0 * sy:
-                return global_cluster
+                dx = local_cluster.center_xy[0] - ex
+                dy = local_cluster.center_xy[1] - ey
+                if -180.0 * sx <= dx <= 220.0 * sx and abs(dy) <= 160.0 * sy:
+                    return local_cluster
         return None
+
+    # 未提供 expected_xy 时：先排查四向白箭头轮盘，再回退全窗口橙黑高亮主簇中心
+    for wx1, wy1, wx2, wy2, _ in search_windows:
+        wheel = _detect_direction_wheel_roi(
+            rgb,
+            wx1,
+            wy1,
+            wx2,
+            wy2,
+            sx=sx,
+            sy=sy,
+            expected_xy=None,
+        )
+        if wheel is not None:
+            return wheel
 
     # 未提供 expected_xy 时：回退全窗口橙黑高亮主簇中心
     for wx1, wy1, wx2, wy2, win_mask in search_windows:

@@ -2339,13 +2339,36 @@ def battle_decision_loop(
                 for d in (synth_state.get("deployed") or ())
                 if isinstance(d, dict) and d.get("name")
             }
-            _hb_snap = hand_bar_recognizer.recognize_hand(
-                sample.frame,
-                _hand_roster_entries,
-                deployed_names=_dep_now_set,
+            _stage_toks_now = synth_state.get("stage_tokens")
+            _max_extra_toks = (
+                max(2, len(_stage_toks_now) + 1)
+                if isinstance(_stage_toks_now, list) and _stage_toks_now
+                else 2
             )
+            try:
+                _hb_snap = hand_bar_recognizer.recognize_hand(
+                    sample.frame,
+                    _hand_roster_entries,
+                    deployed_names=_dep_now_set,
+                    max_extra_tokens=_max_extra_toks,
+                )
+            except TypeError:
+                _hb_snap = hand_bar_recognizer.recognize_hand(
+                    sample.frame,
+                    _hand_roster_entries,
+                    deployed_names=_dep_now_set,
+                )
             _last_hand_bar_snap = _hb_snap
             _orig_hand = synth_state.get("hand") or []
+            _rem_expected_cnt = sum(
+                1
+                for _r_it in _hand_roster_entries
+                if str(_r_it.get("name") or "") not in _dep_now_set
+            )
+            _true_overflow = (
+                _hb_snap.total_visible_cards >= 12
+                and len(_hb_snap.operator_names_r2l) < _rem_expected_cnt
+            )
             _patched_hand: list[dict[str, Any]] = []
             for _h_item in _orig_hand:
                 if not isinstance(_h_item, dict):
@@ -2362,8 +2385,8 @@ def battle_decision_loop(
                     if _vis_sl.is_cooling:
                         _hc["cooling"] = True
                         _hc["available"] = False
-                elif _hb_snap.total_visible_cards >= 12 and _h_nm:
-                    # 13+ 卡溢出到左侧屏外：清旧 rect 并标屏外槽位，防误抓邻卡
+                elif _true_overflow and _h_nm and _h_nm not in _dep_now_set:
+                    # 确认 13+ 卡溢出到左侧屏外：清旧 rect 并标屏外槽位，防误抓邻卡
                     _hc.pop("rect", None)
                     _hc["slot_index"] = int(_hb_snap.total_visible_cards)
                     _hc["total_visible_cards"] = int(_hb_snap.total_visible_cards) + 1
@@ -2373,10 +2396,10 @@ def battle_decision_loop(
                 _patched_hand.append(_hc)
             synth_state = dict(synth_state)
             synth_state["hand"] = _patched_hand
-            # 若最右侧槽位 0 视觉确认为 token 卡（如障碍物），
-            # 同步更新首个 stage_token 真实 rect 与冷却态
+            # 若视觉检出任意位置 token 卡（最右侧高费装置或最左侧低费召唤物如鸟笼），
+            # 同步更新对应 stage_tokens 真实 rect 与冷却态
             if (
-                0 in _hb_snap.token_slot_indices
+                _hb_snap.token_slot_indices
                 and _hb_snap.slots
                 and isinstance(synth_state.get("stage_tokens"), list)
                 and synth_state["stage_tokens"]
@@ -2385,14 +2408,21 @@ def battle_decision_loop(
                     dict(x) if isinstance(x, dict) else x
                     for x in synth_state["stage_tokens"]
                 ]
-                if isinstance(_st_list[0], dict):
-                    _tok0 = _hb_snap.slots[0]
-                    _st_list[0]["rect"] = _tok0.to_rect_720p()
-                    _st_list[0]["slot_index"] = 0
-                    if _tok0.is_cooling:
-                        _st_list[0]["cooling"] = True
-                        _st_list[0]["available"] = False
-                    synth_state["stage_tokens"] = _st_list
+                _tok_indices = list(_hb_snap.token_slot_indices)
+                # 优先将 slot 0（最右高费装置）对应首项，其余按槽位升序顺序对应
+                for _ti, _s_idx in enumerate(_tok_indices):
+                    if _ti >= len(_st_list):
+                        break
+                    if 0 <= _s_idx < len(_hb_snap.slots) and isinstance(
+                        _st_list[_ti], dict
+                    ):
+                        _tok_sl = _hb_snap.slots[_s_idx]
+                        _st_list[_ti]["rect"] = _tok_sl.to_rect_720p()
+                        _st_list[_ti]["slot_index"] = int(_s_idx)
+                        if _tok_sl.is_cooling:
+                            _st_list[_ti]["cooling"] = True
+                            _st_list[_ti]["available"] = False
+                synth_state["stage_tokens"] = _st_list
         elif _deploy_backoff_until_tick:
             _orig_hand_bo = synth_state.get("hand") or []
             _patched_bo: list[dict[str, Any]] = []

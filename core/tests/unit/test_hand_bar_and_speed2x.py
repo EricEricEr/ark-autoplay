@@ -657,4 +657,104 @@ def test_panel_name_recognition_and_same_cost_swap_auto_retry(tmp_path: Path) ->
     assert rec.needs_panel_identity_verify("空弦") is False
 
 
+def test_bright_pink_portrait_not_flagged_as_cooling() -> None:
+    """亮粉高白背景立绘（如纯烬艾雅法拉）绝不能被 detect_card_cooling 误判冷却。"""
+    pink_card = np.zeros((116, 102, 3), dtype=np.uint8)
+    pink_card[:, :, :] = (205, 148, 155)
+    # 还原纯烬艾雅法拉左上角高白亮度与暖粉背景特征
+    pink_card[2:24, 3:25] = (204, 152, 165)
+    pink_card[4:12, 5:18] = (238, 222, 228)
+    pink_card[102:114, 4:98] = (193, 164, 151)
+    is_cool, _ = detect_card_cooling(pink_card)
+    assert is_cool is False
+
+    # 真实暗红再部署冷却罩仍应稳定检出
+    cool_canvas = np.full((720, 1280, 3), 25, dtype=np.uint8)
+    _draw_synthetic_card(
+        cool_canvas, 1170, 598, 1272, 714, (180, 120, 100), pattern_seed=9, cooling=True
+    )
+    cool_card = cool_canvas[598:714, 1170:1272]
+    is_real_cool, _ = detect_card_cooling(cool_card)
+    assert is_real_cool is True
+
+
+def test_unbadged_summon_token_and_cost_verified_no_false_rollback() -> None:
+    """部署生成无角标召唤物时：不将已部署干员拉回候选，且 verify 不误回滚。"""
+    roster = [
+        {"name": "山", "id": "char_264_f12yin", "cost": 12},
+        {"name": "伊内丝", "id": "char_4087_ines", "cost": 11},
+        {"name": "凛御银灰", "id": "char_4198_dusk", "cost": 20},
+        {"name": "遥", "id": "char_4195_radian", "cost": 16},
+    ]
+
+    def _render_cards(specs: list[tuple[tuple[int, int, int], int]]) -> np.ndarray:
+        canvas = np.full((720, 1280, 3), 24, dtype=np.uint8)
+        step = 118.67
+        for s, (rgb, seed) in enumerate(specs):
+            x2 = int(round(1280.0 - s * step))
+            x1 = int(round(1280.0 - (s + 1) * step))
+            _draw_synthetic_card(canvas, x1, 600, x2, 718, rgb, pattern_seed=seed)
+        return canvas
+
+    rec = VisualHandBarRecognizer()
+    # 首帧全 4 名干员锚定（右->左 按费用降序：凛御银灰20, 遥16, 山12, 伊内丝11）
+    f0 = _render_cards([
+        ((185, 195, 225), 11),
+        ((220, 140, 115), 22),
+        ((160, 175, 130), 33),
+        ((115, 125, 195), 44),
+    ])
+    snap0 = rec.recognize_hand(f0, roster)
+    assert snap0.operator_names_r2l == ("凛御银灰", "遥", "山", "伊内丝")
+
+    # 山、伊内丝先已部署；随后部署凛御银灰，手中变为 [风雪之眼(无角标新立绘, seed=99), 遥]
+    # 凛御银灰部署后只剩遥 1 名未部署，但可见卡有 2 张（含无角标召唤物）
+    f1 = _render_cards([
+        ((220, 140, 115), 22),
+        ((120, 210, 185), 99),
+    ])
+    snap1 = rec.recognize_hand(f1, roster, deployed_names={"山", "伊内丝", "凛御银灰"})
+    assert snap1.operator_names_r2l == ("遥",)
+    assert snap1.token_slot_indices == (1,)
+
+    # 模拟验证凛御银灰刚离手、手牌数看似同为 2（-凛御银灰 +风雪之眼）时不应误回滚
+    pre_fake = rec.recognize_hand(
+        _render_cards([((185, 195, 225), 11), ((220, 140, 115), 22)]),
+        roster,
+        deployed_names={"山", "伊内丝"},
+        anchor_if_missing=False,
+    )
+    left, detail = rec.verify_operator_left_hand(
+        f1,
+        "凛御银灰",
+        roster,
+        pre_snapshot=pre_fake,
+        deployed_names={"山", "伊内丝", "凛御银灰"},
+    )
+    assert left is True, detail
+
+    # 外部扣费确证后，即便只剩一张较接近卡也不得回滚
+    left_cost, detail_cost = rec.verify_operator_left_hand(
+        f1,
+        "凛御银灰",
+        roster,
+        pre_snapshot=pre_fake,
+        deployed_names={"山", "伊内丝", "凛御银灰"},
+        cost_dropped_verified=True,
+    )
+    assert left_cost is True, detail_cost
+
+    # 若凛御银灰真的未离手（原卡原样仍在手牌栏），仍须检出 left=False
+    f_fail = _render_cards([((185, 195, 225), 11), ((220, 140, 115), 22)])
+    still_there, fail_detail = rec.verify_operator_left_hand(
+        f_fail,
+        "凛御银灰",
+        roster,
+        pre_snapshot=pre_fake,
+        deployed_names={"山", "伊内丝", "凛御银灰"},
+    )
+    assert still_there is False, fail_detail
+
+
+
 

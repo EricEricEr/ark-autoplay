@@ -4,3 +4,31 @@
 对外只报"同章节未见"与"未见章节（真·零样本）"两档通关率。
 方法论对齐 ReviewBench：评测集版本化、judge 配置公开、dispute 申诉流程。
 """
+
+from ark_core.evaluation.splits import (
+    PERMANENT_HOLDOUT_FAMILIES,
+    StageSplitConfig,
+    ThreeTierLeakReport,
+    ThreeTierSplit,
+    assert_leak_free,
+    assert_no_permanent_holdout_leak,
+    build_three_tier_split,
+    check_split_leakage,
+    family_of,
+    is_permanent_holdout,
+    split_by_family,
+)
+
+__all__ = [
+    "PERMANENT_HOLDOUT_FAMILIES",
+    "StageSplitConfig",
+    "ThreeTierLeakReport",
+    "ThreeTierSplit",
+    "assert_leak_free",
+    "assert_no_permanent_holdout_leak",
+    "build_three_tier_split",
+    "check_split_leakage",
+    "family_of",
+    "is_permanent_holdout",
+    "split_by_family",
+]

@@ -1,4 +1,4 @@
-"""子弹时间决策时序器与 ONNX 51 路状态编码适配器。
+"""子弹时间决策时序器与 ONNX 38 路因果状态编码适配器。
 
 时序（见设计文档 §9 执行层设计）：
     抓帧（capture）→ HUD/状态感知（ark_core.perception）→ 状态张量编码
@@ -21,7 +21,7 @@ import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -33,6 +33,7 @@ from ark_core.perception.tile_map import BattleCameraModel
 
 from client.capture.base import CaptureBackend
 from client.input.controller import ArknightsTouchController
+from client.perception_encoder import EncodedPolicyInputs, FrameToV10_4ContextEncoder
 from client.runtime.onnx_policy import ACTION_NAMES, FACING_NAMES, PolicyDecision
 
 SchedulerState = Literal["IDLE", "DECIDING", "EXECUTED", "RETRY", "ANOMALY_WAIT"]
@@ -51,19 +52,9 @@ class SchedulerConfig:
     squad_size: int = 12
     unit_limit: int = 8
     max_dp: float = 99.0
-
-
-@dataclass(frozen=True)
-class EncodedPolicyInputs:
-    """送入 ``OnnxUnifiedPolicyRunner.infer()`` 的完整张量与合法性掩码包。"""
-
-    state_tensors: Mapping[str, Any]
-    legal_action_mask: np.ndarray | None = None
-    legal_slot_mask: np.ndarray | None = None
-    legal_cell_mask: np.ndarray | None = None
-    grid_hw: tuple[int, int] = (8, 12)
-    total_hand_cards: int | None = None
-    highland_cells: frozenset[int] = field(default_factory=frozenset)
+    stage_code: str = ""
+    data_dir: Path | None = None
+    squad: tuple[str, ...] = ()
 
 
 @runtime_checkable
@@ -104,12 +95,10 @@ class PolicyRunnerProtocol(Protocol):
     ) -> PolicyDecision: ...
 
 
-class DefaultStaticContextEncoder:
-    """轻量级默认编码器：构造与 ``retrain_v10_4`` 51 路 ONNX 输入契约对齐的张量字典。
+class DefaultStaticContextEncoder(FrameToV10_4ContextEncoder):
+    """向后兼容别名（已弃用，请改用 ``FrameToV10_4ContextEncoder``）。
 
-    当客户端未挂载私有 ``StageBattleContext`` 时，
-    基于 ``PerceptionStateBuilder.build_dynamic_raw()``
-    与关卡基础网格尺寸 ``grid_hw`` 填充合法拓扑索引与动态标量，避免缺键触发 ``KeyError``。
+    内部复用真实粗视觉敌情与手牌扫描管线，同时额外保留旧非因果 52 路占位键以兼容历史调用方。
     """
 
     def __init__(
@@ -120,189 +109,12 @@ class DefaultStaticContextEncoder:
         legal_cells: np.ndarray | None = None,
         highland_cells: frozenset[int] = frozenset(),
     ) -> None:
-        h, w = int(grid_hw[0]), int(grid_hw[1])
-        if h <= 0 or w <= 0:
-            raise ValueError(f"grid_hw 必须为正整数二元组，收到 {grid_hw}")
-        self.grid_hw = (h, w)
-        self.c_len = h * w
-        self.squad_size = max(1, int(squad_size))
-        self.highland_cells = frozenset(int(c) for c in highland_cells)
-
-        rr = np.arange(self.c_len, dtype=np.int64) // w
-        cc = np.arange(self.c_len, dtype=np.int64) % w
-        self._grid_index = np.arange(self.c_len, dtype=np.int64)[None, :]
-        self._cell_rc = np.stack((rr, cc), axis=-1)[None, :, :]
-        ray = np.full((1, self.c_len, 4, 3), self.c_len, dtype=np.int64)
-        for d_idx, (dr, dc) in enumerate(((0, 1), (1, 0), (0, -1), (-1, 0))):
-            for step in range(1, 4):
-                nr = rr + dr * step
-                nc = cc + dc * step
-                ok = (nr >= 0) & (nr < h) & (nc >= 0) & (nc < w)
-                ray[0, :, d_idx, step - 1] = np.where(ok, nr * w + nc, self.c_len)
-        self._ray_neighbors = ray
-
-        if legal_cells is not None:
-            lc = np.asarray(legal_cells, dtype=bool).reshape(-1)
-            if lc.shape[0] != self.c_len:
-                raise ValueError(f"legal_cells 长度应为 {self.c_len}，实际为 {lc.shape[0]}")
-            self._default_legal = lc
-        else:
-            self._default_legal = np.ones((self.c_len,), dtype=bool)
-
-    def __call__(
-        self,
-        frame_rgb: np.ndarray,
-        hud_observation: HudObservation,
-        dynamic_raw: Mapping[str, Any],
-    ) -> EncodedPolicyInputs:
-        del frame_rgb
-        c_len = self.c_len
-        s_len = self.squad_size
-
-        costs = float(dynamic_raw.get("costs", 0.0) or 0.0)
-        max_dp = max(1.0, float(dynamic_raw.get("max_dp", 99.0) or 99.0))
-        life = float(dynamic_raw.get("life", 0.0) or 0.0)
-        battle_seconds = float(dynamic_raw.get("battle_seconds", 0.0) or 0.0)
-        unit_limit = max(1.0, float(dynamic_raw.get("unit_limit", 8) or 8))
-        remaining_slots = float(dynamic_raw.get("remaining_slots", unit_limit) or 0.0)
-        in_battle = bool(dynamic_raw.get("in_battle", hud_observation.in_battle))
-        leak_detected = bool(dynamic_raw.get("leak_detected", hud_observation.leak_detected))
-
-        hand_list = list(dynamic_raw.get("hand") or ())
-        deployed_list = list(dynamic_raw.get("deployed") or ())
-
-        state = np.zeros((1, 36), dtype=np.float32)
-        state[0, 0] = np.clip(costs / max_dp, 0.0, 2.0)
-        state[0, 1] = np.clip(life / 30.0, 0.0, 2.0)
-        state[0, 2] = np.clip(battle_seconds / 300.0, 0.0, 2.0)
-        state[0, 3] = np.clip(remaining_slots / unit_limit, 0.0, 1.0)
-        state[0, 4] = 1.0 if in_battle else 0.0
-        state[0, 5] = 1.0 if leak_detected else 0.0
-
-        dyn_state = np.zeros((1, 12), dtype=np.float32)
-        dyn_state[0, 0] = np.clip(costs / max_dp, 0.0, 2.0)
-        dyn_state[0, 1] = np.clip(life / 30.0, 0.0, 2.0)
-        dyn_state[0, 2] = np.clip(battle_seconds / 300.0, 0.0, 2.0)
-        dyn_state[0, 3] = np.clip(remaining_slots / unit_limit, 0.0, 1.0)
-        dyn_state[0, 4] = 1.0 if in_battle else 0.0
-        dyn_state[0, 5] = 1.0 if leak_detected else 0.0
-
-        roster_mask = np.zeros((1, s_len), dtype=bool)
-        if hand_list or deployed_list:
-            active_slots = min(s_len, max(len(hand_list), len(deployed_list)))
-            roster_mask[0, :active_slots] = True
-        else:
-            roster_mask[0, : min(s_len, 4)] = True
-
-        slot_cell = np.full((1, s_len), -1, dtype=np.int64)
-        slot_dir = np.full((1, s_len), -1, dtype=np.int64)
-        slot_dyn = np.zeros((1, s_len, 8), dtype=np.float32)
-        for idx, dep in enumerate(deployed_list[:s_len]):
-            if isinstance(dep, Mapping):
-                cell_v = int(dep.get("cell_index", dep.get("cell", -1)))
-                dir_v = int(dep.get("direction_index", dep.get("dir", 0)))
-                if 0 <= cell_v < c_len:
-                    slot_cell[0, idx] = cell_v
-                    slot_dir[0, idx] = dir_v if 0 <= dir_v < 4 else 0
-                slot_dyn[0, idx, 0] = 1.0
-                if dep.get("skill_ready"):
-                    slot_dyn[0, idx, 1] = 1.0
-
-        for idx, card in enumerate(hand_list[:s_len]):
-            if isinstance(card, Mapping):
-                card_cost = float(card.get("cost", 0.0) or 0.0)
-                slot_dyn[0, idx, 2] = np.clip(card_cost / max_dp, 0.0, 1.0)
-                slot_dyn[0, idx, 3] = 1.0 if costs >= card_cost else 0.0
-
-        legal_mask_1d = self._default_legal.copy()
-        legal_2d = legal_mask_1d[None, :]
-
-        op_feat = np.zeros((1, 205), dtype=np.float32)
-        coarse_ally_hp = np.zeros((1, s_len, 2), dtype=np.float32)
-        coarse_ally_hp[..., 0] = 1.0
-        op_coarse_ally_hp = np.zeros((1, 2), dtype=np.float32)
-        op_coarse_ally_hp[:, 0] = 1.0
-        recent_summary = np.zeros((1, 8), dtype=np.float32)
-        recent_summary[:, 7] = 1.0
-
-        state_tensors: dict[str, Any] = {
-            "cells": np.zeros((1, c_len, 37), dtype=np.float32),
-            "cell_mask": np.ones((1, c_len), dtype=bool),
-            "roster": np.zeros((1, s_len, 205), dtype=np.float32),
-            "roster_mask": roster_mask,
-            "squad_position": np.zeros((1, s_len, 3), dtype=np.float32),
-            "state": state,
-            "pair": np.zeros((1, c_len, 10), dtype=np.float32),
-            "legal": legal_2d,
-            "operator": op_feat,
-            "chosen_operator": op_feat,
-            "timing_operator": np.zeros((1, 205), dtype=np.float32),
-            "grid_index": self._grid_index,
-            "cell_rc": self._cell_rc,
-            "ray_neighbors": self._ray_neighbors,
-            "slot_cell": slot_cell,
-            "slot_dir": slot_dir,
-            "deploy_recency": np.zeros((1, c_len), dtype=np.float32),
-            "roster_ids": np.arange(1, s_len + 1, dtype=np.int64)[None, :, None],
-            "timing_ids": np.zeros((1, 1), dtype=np.int64),
-            "range_id": np.zeros((1,), dtype=np.int64),
-            "roster_range_id": np.zeros((1, s_len), dtype=np.int64),
-            "chirality": np.zeros((1,), dtype=np.int64),
-            "dyn_state": dyn_state,
-            "slot_dyn": slot_dyn,
-            "roster_loadout": np.zeros((1, s_len, 293), dtype=np.float32),
-            "op_loadout": np.zeros((1, 293), dtype=np.float32),
-            "timing_loadout": np.zeros((1, 293), dtype=np.float32),
-            "skill_range_id": np.zeros((1,), dtype=np.int64),
-            "roster_skill_range_id": np.zeros((1, s_len), dtype=np.int64),
-            "combat_flags": np.zeros((1, 6), dtype=np.float32),
-            "roster_combat_flags": np.zeros((1, s_len, 6), dtype=np.float32),
-            "v8_cell_extras": np.zeros((1, c_len, 20), dtype=np.float32),
-            "v8_stage_vec": np.zeros((1, 18), dtype=np.float32),
-            "roster_v8_mech": np.zeros((1, s_len, 16), dtype=np.float32),
-            "op_v8_mech": np.zeros((1, 16), dtype=np.float32),
-            "timing_v8_mech": np.zeros((1, 16), dtype=np.float32),
-            "roster_v8_matchup": np.zeros((1, s_len, 14), dtype=np.float32),
-            "op_v8_matchup": np.zeros((1, 14), dtype=np.float32),
-            "timing_v8_matchup": np.zeros((1, 14), dtype=np.float32),
-            "v9_cell_extras": np.zeros((1, c_len, 14), dtype=np.float32),
-            "v9_stage_vec": np.zeros((1, 12), dtype=np.float32),
-            "roster_v9_slot": np.zeros((1, s_len, 36), dtype=np.float32),
-            "op_v9_slot": np.zeros((1, 36), dtype=np.float32),
-            "timing_v9_slot": np.zeros((1, 36), dtype=np.float32),
-            "coarse_vis_grid": np.zeros((1, c_len, 4), dtype=np.float32),
-            "coarse_ally_hp": coarse_ally_hp,
-            "op_coarse_ally_hp": op_coarse_ally_hp,
-            "ally_skill_active": np.zeros((1, s_len, 1), dtype=np.float32),
-            "op_skill_active": np.zeros((1, 1), dtype=np.float32),
-            "episodic_tokens": np.zeros((1, 16, 16), dtype=np.float32),
-            "episodic_mask": np.zeros((1, 16), dtype=bool),
-            "recent_summary": recent_summary,
-            "has_stage_crates": np.zeros((1,), dtype=bool),
-        }
-
-        has_deployed = bool((slot_cell >= 0).any())
-        has_legal_cells = bool(legal_mask_1d.any())
-        can_deploy = in_battle and has_legal_cells and remaining_slots > 0
-        legal_action_mask = np.array(
-            [
-                can_deploy,
-                in_battle and has_deployed,
-                in_battle and has_deployed,
-                True,
-            ],
-            dtype=bool,
-        )
-        legal_slot_mask = roster_mask[0].copy()
-        total_cards = len(hand_list) if hand_list else int(legal_slot_mask.sum())
-        return EncodedPolicyInputs(
-            state_tensors=state_tensors,
-            legal_action_mask=legal_action_mask,
-            legal_slot_mask=legal_slot_mask,
-            legal_cell_mask=legal_mask_1d,
-            grid_hw=self.grid_hw,
-            total_hand_cards=max(1, total_cards),
-            highland_cells=self.highland_cells,
+        super().__init__(
+            grid_hw=grid_hw,
+            squad_size=squad_size,
+            legal_cells=legal_cells,
+            highland_cells=highland_cells,
+            include_legacy_keys=True,
         )
 
 
@@ -424,11 +236,26 @@ class TacticalScheduler:
         self.state_encoder: StateEncoderFn | BattleStateProvider = (
             state_encoder
             if state_encoder is not None
-            else DefaultStaticContextEncoder(
-                grid_hw=self.config.grid_hw,
+            else FrameToV10_4ContextEncoder(
+                grid_hw=(
+                    None
+                    if (self.config.stage_code and self.config.data_dir)
+                    else self.config.grid_hw
+                ),
                 squad_size=self.config.squad_size,
+                stage_code=self.config.stage_code,
+                data_dir=self.config.data_dir,
+                squad=self.config.squad,
+                camera=self.camera,
             )
         )
+        if state_encoder is None and isinstance(self.state_encoder, FrameToV10_4ContextEncoder):
+            if camera is None:
+                eh, ew = self.state_encoder.grid_hw
+                if (eh, ew) != (self.camera.rows, self.camera.cols):
+                    self.camera = BattleCameraModel.default_720p(rows=eh, cols=ew)
+                    self.state_encoder.enemy_detector.camera = self.camera
+                    self.state_builder.camera = self.camera
         self._clock = clock
         self._sleep = sleep_fn
         self.state: SchedulerState = "IDLE"
@@ -644,6 +471,7 @@ __all__ = [
     "BattleStateProvider",
     "DefaultStaticContextEncoder",
     "EncodedPolicyInputs",
+    "FrameToV10_4ContextEncoder",
     "PolicyRunnerProtocol",
     "SchedulerConfig",
     "SchedulerState",

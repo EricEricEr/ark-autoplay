@@ -80,7 +80,11 @@ class OnnxUnifiedPolicyRunner:
         self.input_names = tuple(i.name for i in self.input_meta)
         self.output_names = tuple(o.name for o in self.session.get_outputs())
         self.is_v10_4: bool = "coarse_vis_grid" in self.input_names
-        self.model_variant: str = "v10_4" if self.is_v10_4 else "v1"
+        self.is_causal_v10_4: bool = self.is_v10_4 and ("chosen_slot" in self.input_names)
+        if self.is_causal_v10_4:
+            self.model_variant: str = "v10_4_causal"
+        else:
+            self.model_variant = "v10_4" if self.is_v10_4 else "v1"
 
     def warmup(self, state_tensors: Mapping[str, Any], *, runs: int = 3) -> None:
         """预热 ORT 内存分配器与线程池，消除首帧冷启动毛刺。"""
@@ -127,6 +131,8 @@ class OnnxUnifiedPolicyRunner:
             return np.zeros((batch_size, s_len, 1), dtype=np.float32)
         if name == "op_skill_active":
             return np.zeros((batch_size, 1), dtype=np.float32)
+        if name in ("action_type", "chosen_slot"):
+            return np.full((batch_size,), -1, dtype=np.int64)
         raise KeyError(f"缺少 v10_4 ONNX 输入张量: {name}")
 
     def _build_feed(self, state_tensors: Mapping[str, Any]) -> dict[str, np.ndarray]:
@@ -157,6 +163,11 @@ class OnnxUnifiedPolicyRunner:
                 arr = arr[..., None]
             elif arr.ndim == 0 and exp_rank == 1 and name_str == "has_stage_crates":
                 arr = np.full((b_sz,), bool(arr.item()), dtype=np.bool_)
+            elif name_str in ("action_type", "chosen_slot"):
+                if arr.ndim == 0:
+                    arr = np.full((b_sz,), int(arr.item()), dtype=np.int64)
+                elif arr.ndim > 1:
+                    arr = np.asarray(arr, dtype=np.int64).reshape(b_sz, -1)[:, 0]
 
             exp_dt = _ORT_TYPE_TO_NP.get(str(inp.type))
             if exp_dt is not None and arr.dtype != exp_dt:
@@ -170,6 +181,61 @@ class OnnxUnifiedPolicyRunner:
         raw_outs = self.session.run(list(self.output_names), feed)
         return {k: np.asarray(v) for k, v in zip(self.output_names, raw_outs, strict=True)}
 
+    @staticmethod
+    def _gather_legacy_slot_feed(
+        feed: dict[str, np.ndarray],
+        state_tensors: Mapping[str, Any],
+        slot_idx: int,
+    ) -> bool:
+        """为旧版非自汇聚 ONNX 同步与选中槽位一致的干员/技能范围/激活态输入。"""
+        roster_arr = state_tensors.get("roster")
+        if roster_arr is None:
+            return False
+        s_len = int(np.asarray(roster_arr).shape[1])
+        if s_len <= 0:
+            return False
+        s_clamped = max(0, min(s_len - 1, int(slot_idx)))
+        pairs = (
+            ("chosen_operator", "roster"),
+            ("timing_operator", "roster"),
+            ("op_loadout", "roster_loadout"),
+            ("timing_loadout", "roster_loadout"),
+            ("op_v8_mech", "roster_v8_mech"),
+            ("timing_v8_mech", "roster_v8_mech"),
+            ("op_v8_matchup", "roster_v8_matchup"),
+            ("timing_v8_matchup", "roster_v8_matchup"),
+            ("op_v9_slot", "roster_v9_slot"),
+            ("timing_v9_slot", "roster_v9_slot"),
+            ("op_coarse_ally_hp", "coarse_ally_hp"),
+            ("op_skill_active", "ally_skill_active"),
+            ("range_id", "roster_range_id"),
+            ("skill_range_id", "roster_skill_range_id"),
+            ("combat_flags", "roster_combat_flags"),
+            ("timing_ids", "roster_ids"),
+        )
+        changed = False
+        for dst_k, src_k in pairs:
+            if dst_k not in feed or src_k not in state_tensors:
+                continue
+            src_np = np.asarray(state_tensors[src_k])
+            if src_np.ndim < 2 or src_np.shape[1] <= s_clamped:
+                continue
+            gathered = src_np[:, s_clamped].astype(feed[dst_k].dtype, copy=False)
+            if gathered.shape == feed[dst_k].shape and not np.array_equal(
+                feed[dst_k], gathered
+            ):
+                feed[dst_k] = gathered
+                changed = True
+            elif (
+                gathered.ndim == feed[dst_k].ndim - 1
+                and dst_k in ("timing_ids", "op_skill_active")
+            ):
+                g2 = gathered[..., None]
+                if not np.array_equal(feed[dst_k], g2):
+                    feed[dst_k] = g2
+                    changed = True
+        return changed
+
     def infer(
         self,
         state_tensors: Mapping[str, Any],
@@ -178,7 +244,7 @@ class OnnxUnifiedPolicyRunner:
         legal_slot_mask: np.ndarray | None = None,
         legal_cell_mask: np.ndarray | None = None,
     ) -> PolicyDecision:
-        """执行单帧 ONNX 前向推理，并应用动作/手牌/格子合法掩码后解码输出。"""
+        """执行 causally-consistent ONNX 前向推理（支持图内自汇聚及掩码两段重汇聚）。"""
         feed = self._build_feed(state_tensors)
         t0 = time.perf_counter()
         raw_outs = self.session.run(list(self.output_names), feed)
@@ -187,13 +253,13 @@ class OnnxUnifiedPolicyRunner:
             k: np.asarray(v) for k, v in zip(self.output_names, raw_outs, strict=True)
         }
 
-        act_logits = np.asarray(out_map["action"][0], dtype=np.float32).copy()
-        op_logits = np.asarray(out_map["operator"][0], dtype=np.float32).copy()
-        cell_logits = np.asarray(out_map["cell"][0], dtype=np.float32).copy()
-        dir_logits = np.asarray(out_map["direction"][0], dtype=np.float32).copy()
-        trig_logits = np.asarray(out_map["trigger"][0], dtype=np.float32)
-        thresh_vals = np.asarray(out_map["threshold"][0], dtype=np.float32)
+        raw_act_logits = np.asarray(out_map["action"][0], dtype=np.float32).copy()
+        raw_op_logits = np.asarray(out_map["operator"][0], dtype=np.float32).copy()
+        raw_act_idx = int(np.argmax(raw_act_logits))
+        raw_slot_idx = int(np.argmax(raw_op_logits))
 
+        act_logits = raw_act_logits.copy()
+        op_logits = raw_op_logits.copy()
         if legal_action_mask is not None:
             mask_a = np.asarray(legal_action_mask, dtype=bool)
             if mask_a.any():
@@ -202,13 +268,45 @@ class OnnxUnifiedPolicyRunner:
             mask_s = np.asarray(legal_slot_mask, dtype=bool)
             if mask_s.any():
                 op_logits = np.where(mask_s, op_logits, -1e9)
+
+        act_idx = int(np.argmax(act_logits))
+        slot_idx = int(np.argmax(op_logits))
+
+        # 若动作类型或选定干员槽位受掩码影响而不同于 Stage 1 默认 argmax，
+        # 或当前模型为旧版外部输入契约，则执行 Stage 2 因果重评估，消除因果倒置！
+        if act_idx != 3:
+            need_stage2 = False
+            b_sz = int(np.asarray(next(iter(feed.values()))).shape[0]) if feed else 1
+            if self.is_causal_v10_4:
+                if act_idx != raw_act_idx or slot_idx != raw_slot_idx:
+                    feed["action_type"] = np.full((b_sz,), act_idx, dtype=np.int64)
+                    feed["chosen_slot"] = np.full((b_sz,), slot_idx, dtype=np.int64)
+                    need_stage2 = True
+            else:
+                if "action_type" in feed and act_idx != raw_act_idx:
+                    feed["action_type"] = np.full((b_sz,), act_idx, dtype=np.int64)
+                    need_stage2 = True
+                if self._gather_legacy_slot_feed(feed, state_tensors, slot_idx):
+                    need_stage2 = True
+            if need_stage2:
+                t1 = time.perf_counter()
+                raw_outs2 = self.session.run(list(self.output_names), feed)
+                latency_ms += (time.perf_counter() - t1) * 1000.0
+                out_map = {
+                    k: np.asarray(v)
+                    for k, v in zip(self.output_names, raw_outs2, strict=True)
+                }
+
+        cell_logits = np.asarray(out_map["cell"][0], dtype=np.float32).copy()
+        dir_logits = np.asarray(out_map["direction"][0], dtype=np.float32).copy()
+        trig_logits = np.asarray(out_map["trigger"][0], dtype=np.float32)
+        thresh_vals = np.asarray(out_map["threshold"][0], dtype=np.float32)
+
         if legal_cell_mask is not None:
             mask_c = np.asarray(legal_cell_mask, dtype=bool)
             if mask_c.any():
                 cell_logits = np.where(mask_c, cell_logits, -1e9)
 
-        act_idx = int(np.argmax(act_logits))
-        slot_idx = int(np.argmax(op_logits))
         cell_idx = int(np.argmax(cell_logits))
         dir_idx = int(np.argmax(dir_logits))
         trig_idx = int(np.argmax(trig_logits))

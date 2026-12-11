@@ -85,6 +85,101 @@ class OnnxUnifiedPolicyRunner:
             self.model_variant: str = "v10_4_causal"
         else:
             self.model_variant = "v10_4" if self.is_v10_4 else "v1"
+        self.expected_cell_count: int | None = self._detect_expected_cell_count()
+
+    def _detect_expected_cell_count(self) -> int | None:
+        """读取静态 ONNX 图期望的空间格数 ``C``（动态维返回 ``None``）。"""
+        for target_name in ("cells", "cell_mask"):
+            for inp in self.input_meta:
+                if str(inp.name) == target_name and len(inp.shape) >= 2:
+                    dim = inp.shape[1]
+                    if isinstance(dim, int) and dim > 0:
+                        return int(dim)
+        return None
+
+    @staticmethod
+    def _align_spatial_feed(
+        feed: dict[str, np.ndarray],
+        *,
+        raw_c_len: int,
+        target_c_len: int,
+    ) -> dict[str, np.ndarray]:
+        """将任意棋盘格数 ``raw_c_len`` 零填充（或安全裁剪）对齐到静态 ONNX 格数 ``target_c_len``。
+
+        与 ``ark_core.export.to_onnx`` 的 ``_to_grid`` / ``ray_neighbors`` 契约一致：
+        填充与越界索引统一指向哨兵位 ``target_c_len``（丢弃的 ``+1`` 零槽），
+        ``cell_mask`` / ``legal`` 填充为 ``False``。
+        """
+        if raw_c_len <= 0 or target_c_len <= 0 or raw_c_len == target_c_len:
+            return feed
+        out = dict(feed)
+        keep_c = min(raw_c_len, target_c_len)
+        pad_c = max(0, target_c_len - raw_c_len)
+
+        zero_pad_keys = (
+            "cells",
+            "pair",
+            "deploy_recency",
+            "v8_cell_extras",
+            "v9_cell_extras",
+            "coarse_vis_grid",
+            "cell_rc",
+        )
+        raw_rc = out.get("cell_rc")
+        for key in zero_pad_keys:
+            arr = out.get(key)
+            if arr is None or arr.ndim < 2 or arr.shape[1] != raw_c_len:
+                continue
+            sliced = arr[:, :keep_c]
+            if pad_c > 0:
+                pad_shape = (arr.shape[0], pad_c, *arr.shape[2:])
+                sliced = np.concatenate((sliced, np.zeros(pad_shape, dtype=arr.dtype)), axis=1)
+            out[key] = np.ascontiguousarray(sliced)
+
+        for key in ("cell_mask", "legal"):
+            arr = out.get(key)
+            if arr is None or arr.ndim < 2 or arr.shape[1] != raw_c_len:
+                continue
+            sliced = arr[:, :keep_c]
+            if pad_c > 0:
+                pad_shape = (arr.shape[0], pad_c, *arr.shape[2:])
+                sliced = np.concatenate((sliced, np.zeros(pad_shape, dtype=arr.dtype)), axis=1)
+            out[key] = np.ascontiguousarray(sliced)
+
+        gi = out.get("grid_index")
+        if gi is not None and gi.ndim >= 2 and gi.shape[1] == raw_c_len:
+            b_sz = gi.shape[0]
+            aligned_gi = np.full((b_sz, target_c_len), target_c_len, dtype=gi.dtype)
+            if target_c_len == 96 and raw_rc is not None and raw_rc.shape[:2] == (b_sz, raw_c_len):
+                rc_keep = raw_rc[:, :keep_c]
+                rr = rc_keep[..., 0]
+                cc = rc_keep[..., 1]
+                in_hw = (rr >= 0) & (rr < 8) & (cc >= 0) & (cc < 12)
+                mapped = np.where(in_hw, rr * 12 + cc, target_c_len).astype(gi.dtype, copy=False)
+                aligned_gi[:, :keep_c] = mapped
+            else:
+                gi_keep = gi[:, :keep_c]
+                valid = (gi_keep >= 0) & (gi_keep < target_c_len)
+                aligned_gi[:, :keep_c] = np.where(valid, gi_keep, target_c_len)
+            out["grid_index"] = aligned_gi
+
+        rays = out.get("ray_neighbors")
+        if rays is not None and rays.ndim >= 2 and rays.shape[1] == raw_c_len:
+            r_keep = rays[:, :keep_c]
+            valid_r = (r_keep >= 0) & (r_keep < keep_c)
+            r_mapped = np.where(valid_r, r_keep, target_c_len).astype(rays.dtype, copy=False)
+            if pad_c > 0:
+                pad_shape = (rays.shape[0], pad_c, *rays.shape[2:])
+                pad_arr = np.full(pad_shape, target_c_len, dtype=rays.dtype)
+                r_mapped = np.concatenate((r_mapped, pad_arr), axis=1)
+            out["ray_neighbors"] = np.ascontiguousarray(r_mapped)
+
+        if raw_c_len > target_c_len:
+            sc = out.get("slot_cell")
+            if sc is not None:
+                out["slot_cell"] = np.where(sc < keep_c, sc, -1).astype(sc.dtype, copy=False)
+
+        return out
 
     def warmup(self, state_tensors: Mapping[str, Any], *, runs: int = 3) -> None:
         """预热 ORT 内存分配器与线程池，消除首帧冷启动毛刺。"""
@@ -173,6 +268,12 @@ class OnnxUnifiedPolicyRunner:
             if exp_dt is not None and arr.dtype != exp_dt:
                 arr = arr.astype(exp_dt, copy=False)
             feed[name_str] = arr
+        if self.expected_cell_count is not None and c_len != self.expected_cell_count:
+            feed = self._align_spatial_feed(
+                feed,
+                raw_c_len=c_len,
+                target_c_len=self.expected_cell_count,
+            )
         return feed
 
     def infer_raw(self, state_tensors: Mapping[str, Any]) -> dict[str, np.ndarray]:
@@ -245,6 +346,8 @@ class OnnxUnifiedPolicyRunner:
         legal_cell_mask: np.ndarray | None = None,
     ) -> PolicyDecision:
         """执行 causally-consistent ONNX 前向推理（支持图内自汇聚及掩码两段重汇聚）。"""
+        cells_in = state_tensors.get("cells")
+        raw_c_len = int(np.asarray(cells_in).shape[1]) if cells_in is not None else None
         feed = self._build_feed(state_tensors)
         t0 = time.perf_counter()
         raw_outs = self.session.run(list(self.output_names), feed)
@@ -298,6 +401,15 @@ class OnnxUnifiedPolicyRunner:
                 }
 
         cell_logits = np.asarray(out_map["cell"][0], dtype=np.float32).copy()
+        if raw_c_len is not None and raw_c_len > 0 and cell_logits.shape[0] != raw_c_len:
+            if cell_logits.shape[0] > raw_c_len:
+                cell_logits = cell_logits[:raw_c_len].copy()
+            else:
+                pad_n = raw_c_len - cell_logits.shape[0]
+                cell_logits = np.concatenate(
+                    (cell_logits, np.full((pad_n,), -1e9, dtype=np.float32)),
+                    axis=0,
+                )
         dir_logits = np.asarray(out_map["direction"][0], dtype=np.float32).copy()
         trig_logits = np.asarray(out_map["trigger"][0], dtype=np.float32)
         thresh_vals = np.asarray(out_map["threshold"][0], dtype=np.float32)

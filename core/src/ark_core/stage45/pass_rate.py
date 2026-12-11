@@ -97,6 +97,8 @@ class JobFeatureReport:
     unknown_skill_count: int
     deficit_summary: list[dict[str, Any]]
     job_rating_score: float
+    skill_req_count: int = 0
+    unknown_skill_req_max: int = 0
 
 
 def _stage_difficulty_score(stage_meta: Mapping[str, Any] | None) -> float:
@@ -252,7 +254,9 @@ def extract_job_features(
     elite_defs: list[float] = []
     level_defs: list[float] = []
     skill_defs: list[float] = []
+    skill_req_count = 0
     unknown_skill_count = 0
+    unknown_skill_req_max = 0
     covered_slots = 0
     exact_meet_slots = 0
     deficit_summary: list[dict[str, Any]] = []
@@ -299,8 +303,11 @@ def extract_job_features(
         ed, ld, sd, sk_unk, reasons = _evaluate_member_against_op(member, op)
         elite_defs.append(ed)
         level_defs.append(ld)
+        if member.req_skill_level > 0:
+            skill_req_count += 1
         if sk_unk:
             unknown_skill_count += 1
+            unknown_skill_req_max = max(unknown_skill_req_max, int(member.req_skill_level))
         elif member.req_skill_level > 0:
             skill_defs.append(sd)
 
@@ -376,6 +383,8 @@ def extract_job_features(
         unknown_skill_count=unknown_skill_count,
         deficit_summary=deficit_summary,
         job_rating_score=rating_score,
+        skill_req_count=skill_req_count,
+        unknown_skill_req_max=unknown_skill_req_max,
     )
 
 
@@ -516,13 +525,24 @@ class PassRateEstimator:
             prob = min(prob, 0.35)
         elif rep.missing_count == 1:
             prob = min(prob, 0.55)
+        sparse_mastery_gap = 0.0
         if rep.unknown_skill_count > 0:
             unk_ratio = float(rep.features[11])
-            prob = max(0.0, prob - min(0.18, 0.22 * unk_ratio))
+            unk_req_ratio = float(rep.unknown_skill_count) / float(max(1, rep.skill_req_count))
+            mastery_gap = max(0, int(rep.unknown_skill_req_max) - 7) / 3.0
+            # 作业仅对少数槽位标注专精要求时，避免未知技能惩罚被其余无要求槽位稀释
+            sparse_unk_excess = max(0.0, unk_req_ratio - unk_ratio)
+            sparse_mastery_gap = mastery_gap * sparse_unk_excess
+            unk_penalty = min(0.28, 0.22 * unk_ratio + 0.22 * sparse_mastery_gap)
+            floor_prob = min(prob, 0.01)
+            prob = max(floor_prob, prob - unk_penalty)
 
         confidence = float(
             np.clip(
-                0.55 + 0.35 * rep.job_rating_score - 0.25 * float(rep.features[11]),
+                0.55
+                + 0.35 * rep.job_rating_score
+                - 0.25 * float(rep.features[11])
+                - 0.12 * sparse_mastery_gap,
                 0.25,
                 0.98,
             )

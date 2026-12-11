@@ -87,6 +87,7 @@ class AdbCaptureBackend(CaptureBackend):
         self._runner = runner or _default_runner
         self._connected = False
         self._last_size: tuple[int, int] = target_size or (0, 0)
+        self._native_size: tuple[int, int] = (0, 0)
 
     @property
     def name(self) -> str:
@@ -106,6 +107,15 @@ class AdbCaptureBackend(CaptureBackend):
 
     def close(self) -> None:
         self._connected = False
+
+    def get_native_size(self) -> tuple[int, int]:
+        """返回设备未经 ``target_size`` 缩放的原始物理分辨率 ``(width, height)``。"""
+        if self._native_size[0] > 0 and self._native_size[1] > 0:
+            return self._native_size
+        self.capture()
+        if self._native_size[0] > 0 and self._native_size[1] > 0:
+            return self._native_size
+        return self.get_size()
 
     def get_size(self) -> tuple[int, int]:
         if self.target_size is not None:
@@ -130,6 +140,7 @@ class AdbCaptureBackend(CaptureBackend):
         else:
             with Image.open(io.BytesIO(res.stdout)) as img:
                 rgb = np.asarray(img.convert("RGB"), dtype=np.uint8)
+        self._native_size = (int(rgb.shape[1]), int(rgb.shape[0]))
         rgb = normalize_rgb_frame(rgb, target_size=self.target_size)
         self._last_size = (int(rgb.shape[1]), int(rgb.shape[0]))
         latency_ms = (time.perf_counter() - t0) * 1000.0

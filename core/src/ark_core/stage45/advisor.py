@@ -422,8 +422,13 @@ class StageAdvisor:
         target_prob: float = 0.70,
         allow_support: int = 1,
         max_suggestions: int = 5,
+        observed_failure: bool = False,
     ) -> AdviceReport:
-        """为指定关卡与玩家名册计算通关率与最小代价“一次改一处”建议。"""
+        """为指定关卡与玩家名册计算通关率与最小代价“一次改一处”建议。
+
+        当 ``observed_failure=True``（模拟或实机对局已确认未通关）时，即使静态先验通关率
+        ``current_best_prob >= target_prob``，也会强制枚举合法的单点练度/助战补强建议。
+        """
         roster_map = normalize_roster(roster)
         stage_meta = {
             "chapter": stage_pack.chapter,
@@ -444,7 +449,7 @@ class StageAdvisor:
                 break
         evidence = _build_community_evidence(stage_pack, best_pred.best_job_id)
 
-        if best_pred.prob >= target_prob:
+        if best_pred.prob >= target_prob and not observed_failure:
             suggestions: list[AdviceAction] = []
             if best_pred.support_used:
                 suggestions.append(
@@ -514,9 +519,12 @@ class StageAdvisor:
             ):
                 dedup[key] = (act, lg, dd)
 
+        # 先验 >= target_prob 却已实测失败时，原门槛已被证伪，优先推荐增益最大的改动
+        prior_falsified = bool(observed_failure and best_pred.prob >= target_prob)
+
         def _sort_key(item: tuple[AdviceAction, float, float]) -> tuple[Any, ...]:
             a, lg, dd = item
-            reaches = a.projected_prob >= target_prob
+            reaches = (not prior_falsified) and (a.projected_prob >= target_prob)
             if reaches:
                 return (0, a.cost_score, -round(a.prob_gain, 6), -round(lg, 4), -a.projected_prob)
             return (

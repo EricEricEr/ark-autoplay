@@ -799,6 +799,27 @@ class HudRecognizer:
         """识别裁剪区域中的 `<kills>/<total_kills>` 整数对。"""
         return self.ocr.recognize_slash_pair(patch_rgb)
 
+    def _recognize_cost_roi_clamped(
+        self,
+        rgb: np.ndarray,
+        roi: tuple[int, int, int, int],
+        *,
+        max_valid_dp: int = 99,
+    ) -> tuple[int | None, float]:
+        """识别 DP 裁剪框并硬拒超物理上限（>99）的三位数伪前导误识（如 ``516~529``）。"""
+        val, conf = self.ocr.recognize_int(_crop_roi(rgb, roi))
+        if val is not None and 0 <= int(val) <= max_valid_dp:
+            return int(val), conf
+        # 若误把左侧 DP 徽标残留切作第 3 位前导数字（100..999），尝试收紧左边界裁除 ~26% 重读
+        rx, ry, rw, rh = roi
+        if val is not None and int(val) > max_valid_dp and rw >= 32:
+            trim = max(8, int(round(0.26 * float(rw))))
+            tight_roi = (rx + trim, ry, rw - trim, rh)
+            val_t, conf_t = self.ocr.recognize_int(_crop_roi(rgb, tight_roi))
+            if val_t is not None and 0 <= int(val_t) <= max_valid_dp:
+                return int(val_t), conf_t
+        return None, 0.0
+
     def _recognize_cost_adaptive(self, rgb: np.ndarray) -> tuple[int | None, float]:
         """兼容合成测试图 `cost_digit_roi` 与真机裁除左侧 DP 图标后的 `cost_live_digit_roi`。"""
         cfg = self.config
@@ -811,17 +832,17 @@ class HudRecognizer:
             )
             has_left_icon = left_icon.size > 0 and int((left_icon.max(axis=-1) > 165).sum()) >= 18
             if has_top_border or has_left_icon:
-                val, conf = self.ocr.recognize_int(_crop_roi(rgb, cfg.cost_live_digit_roi))
+                val, conf = self._recognize_cost_roi_clamped(rgb, cfg.cost_live_digit_roi)
                 if val is not None:
                     return val, conf
-        val_main, conf_main = self.ocr.recognize_int(_crop_roi(rgb, cfg.cost_digit_roi))
+        val_main, conf_main = self._recognize_cost_roi_clamped(rgb, cfg.cost_digit_roi)
         if val_main is not None:
             return val_main, conf_main
         if cfg.cost_live_digit_roi != cfg.cost_digit_roi:
-            val_live, conf_live = self.ocr.recognize_int(_crop_roi(rgb, cfg.cost_live_digit_roi))
+            val_live, conf_live = self._recognize_cost_roi_clamped(rgb, cfg.cost_live_digit_roi)
             if val_live is not None:
                 return val_live, conf_live
-        return val_main, conf_main
+        return None, 0.0
 
     def _recognize_life_adaptive(self, rgb: np.ndarray) -> tuple[int | None, float]:
         """按 `life_roi` 宽度比例通用裁除左侧盾标，兼容任意缩放/自定义 ROI 与合成图。"""
@@ -1452,7 +1473,8 @@ class PureVisualHudTracker:
     ) -> int | None:
         raw_c = obs.cost
         conf = float(obs.cost_confidence)
-        if raw_c is None or conf < self.min_confidence:
+        raw_out_of_range = raw_c is not None and (int(raw_c) < 0 or int(raw_c) > self.max_dp)
+        if raw_c is None or raw_out_of_range or conf < self.min_confidence:
             if (
                 self.cost is not None
                 and self._last_cost_ts is not None
@@ -1461,7 +1483,7 @@ class PureVisualHudTracker:
                 return self.cost
             return None
 
-        c_i = max(0, min(self.max_dp, int(raw_c)))
+        c_i = int(raw_c)
         if self.cost is None or self._last_cost_ts is None:
             self.cost = c_i
             self._last_cost_ts = t

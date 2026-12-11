@@ -16,7 +16,7 @@ import json
 import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -81,6 +81,7 @@ class BattleSessionConfig:
     mumu_path: str = ""
     enable_speedup: bool = True
     max_ticks: int = 10000
+    squad: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -253,10 +254,17 @@ class ClientAppController:
                 raise InputError(f"触控后端不可用: adb_addr={cfg.adb_addr}")
 
             dev_w, dev_h = 1280, 720
-            get_size_fn = getattr(capture_backend, "get_size", None)
-            if callable(get_size_fn):
-                size_res = get_size_fn()
-                if isinstance(size_res, tuple) and len(size_res) == 2:
+            size_fn = getattr(capture_backend, "get_native_size", None)
+            if not callable(size_fn):
+                size_fn = getattr(capture_backend, "get_size", None)
+            if callable(size_fn):
+                size_res = size_fn()
+                if (
+                    isinstance(size_res, tuple)
+                    and len(size_res) == 2
+                    and int(size_res[0]) > 0
+                    and int(size_res[1]) > 0
+                ):
                     dev_w, dev_h = int(size_res[0]), int(size_res[1])
 
             controller = ArknightsTouchController(
@@ -271,6 +279,7 @@ class ClientAppController:
                     enable_speedup=cfg.enable_speedup,
                     stage_code=cfg.stage_code,
                     data_dir=self.data_dir,
+                    squad=tuple(cfg.squad),
                 ),
             )
             try:
@@ -479,6 +488,7 @@ class ClientAppController:
         target_prob: float = 0.70,
         allow_support: int = 1,
         max_suggestions: int = 5,
+        observed_failure: bool = False,
     ) -> Any:
         """基于本机名册与阶段 4.5 参考包估算通关率并生成“一次改一处”练度/获取建议。"""
         self.require_risk_accepted()
@@ -490,12 +500,17 @@ class ClientAppController:
         stage_pack = self.stage45.pack_reader.get_stage(stage_id_or_code)
         if stage_pack is None:
             raise KeyError(f"参考包中未找到关卡: {stage_id_or_code}")
+        advise_kwargs: dict[str, Any] = {
+            "target_prob": float(target_prob),
+            "allow_support": int(allow_support),
+            "max_suggestions": int(max_suggestions),
+        }
+        if observed_failure:
+            advise_kwargs["observed_failure"] = True
         report = self.stage45.advisor.advise(
             stage_pack,
             self.stage45.roster,
-            target_prob=float(target_prob),
-            allow_support=int(allow_support),
-            max_suggestions=int(max_suggestions),
+            **advise_kwargs,
         )
         self.stage45.last_advice = report
         self.append_log(

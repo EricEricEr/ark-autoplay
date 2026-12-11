@@ -9,10 +9,13 @@ import pytest
 
 from ark_core.datapipe.stages_meta import family_of as datapipe_family_of
 from ark_core.evaluation.splits import (
+    ZONE_MAIN_1_4_STAGE_IDS,
     StageSplitConfig,
     assert_leak_free,
+    assert_no_permanent_holdout_leak,
     build_three_tier_split,
     family_of,
+    is_permanent_holdout,
     split_by_family,
 )
 
@@ -160,3 +163,78 @@ def test_three_tier_split_is_deterministic_and_leak_free() -> None:
     train_fams = {family_of(r["stage_id"]) for r in sp1.train}
     assert "main_01" not in train_fams
     assert "main_04" not in train_fams
+
+
+def test_zone_main_1_4_event_stages_are_permanent_holdout() -> None:
+    """挂接在 main_1/main_4 的 5 个活动关及其 #f# 变体/代号/level_id 必须被永久留出拦截。"""
+    expected_sids = (
+        "act4d0_01",
+        "act4d0_01#f#",
+        "act4d0_04",
+        "act4d0_04#f#",
+        "act6d5_03",
+        "act6d5_03#f#",
+        "act6d5_04",
+        "act6d5_04#f#",
+        "act7d5_03",
+        "act7d5_03#f#",
+    )
+    assert set(expected_sids).issubset(ZONE_MAIN_1_4_STAGE_IDS)
+    for sid in expected_sids:
+        assert is_permanent_holdout(sid) is True
+        with pytest.raises(AssertionError, match="永久留出"):
+            assert_no_permanent_holdout_leak([sid])
+
+    for code in ("SW-EV-1", "SW-EV-4", "AF-3", "AF-4", "SA-3"):
+        assert is_permanent_holdout(stage_code=code) is True
+        with pytest.raises(AssertionError, match="永久留出"):
+            assert_no_permanent_holdout_leak([], stage_codes=[code])
+
+    for lvl in (
+        "Activities/ACT4D0/level_act4d0_01",
+        "Activities/ACT4D0/level_act4d0_04",
+        "Activities/ACT6D5/level_act6d5_03",
+        "Activities/ACT6D5/level_act6d5_04",
+        "Activities/ACT7d5/level_act7d5_03",
+    ):
+        assert is_permanent_holdout(level_id=lvl) is True
+        with pytest.raises(AssertionError, match="永久留出"):
+            assert_no_permanent_holdout_leak([], level_ids=[lvl])
+
+    # 同系列非挂接关（如 act4d0_02、act6d5_01）不得误伤
+    assert is_permanent_holdout("act4d0_02") is False
+    assert is_permanent_holdout("act6d5_01") is False
+    assert is_permanent_holdout("act7d5_01") is False
+
+    # split_by_family 绝不能让这些挂接关进 train
+    mixed = [
+        {"episode_id": f"z_{i}", "stage_id": sid, "family": family_of(sid)}
+        for i, sid in enumerate((*expected_sids, "main_02-01", "main_03-01"))
+    ]
+    tr, te = split_by_family(mixed, "main_03")
+    assert_leak_free(tr, te)
+    tr_sids = {r["stage_id"] for r in tr}
+    assert tr_sids == {"main_02-01"}
+    assert set(expected_sids).issubset({r["stage_id"] for r in te})
+
+    # 若仅用于训练集剔除，非留出同系列活动关可留在训练集且不泄漏
+    mixed_with_other = [
+        *mixed,
+        {"episode_id": "z_other", "stage_id": "act4d0_02", "family": "act4d0"},
+    ]
+    tr2, te2 = split_by_family(mixed_with_other, "main_03", include_permanent_holdout_in_test=False)
+    assert_leak_free(tr2, te2)
+    assert {r["stage_id"] for r in tr2} == {"main_02-01", "act4d0_02"}
+
+
+def test_regression_tr_8_9_10_level_id_only_permanent_holdout() -> None:
+    """回归：仅传入 Obt/Training/level_training_8..10（无 stage_id）时也必须命中永久留出拦截。"""
+    for lvl in (
+        "Obt/Training/level_training_8",
+        "Obt/Training/level_training_9",
+        "Obt/Training/level_training_10",
+    ):
+        assert is_permanent_holdout(level_id=lvl) is True
+        with pytest.raises(AssertionError, match="永久留出"):
+            assert_no_permanent_holdout_leak([], level_ids=[lvl])
+

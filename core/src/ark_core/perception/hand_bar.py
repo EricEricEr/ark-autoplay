@@ -726,11 +726,14 @@ class VisualHandBarRecognizer:
                 std_score = float(np.mean(std_seams)) if std_seams else 0.0
                 cand_ns = tuple(n for n in (11, 12, 13, 14) if n <= upper_cap)
                 best_comp_score = max((_seam_score_for_n(n) for n in cand_ns), default=0.0)
-                # 仅当压缩卡缝未显著劣于标准步长（或左端极强顶框齐平）时才认压缩布局
-                if best_comp_score >= std_score - 5.0 or (
-                    left_max >= 45.0
-                    and abs(left_top_y - right_top_y) <= 2
-                    and best_comp_score >= std_score - 8.5
+                # 仅当压缩卡缝具备真实最低竖边强度 (>=12.0) 且未显著劣于标准步长时才认压缩布局
+                if best_comp_score >= 12.0 and (
+                    best_comp_score >= std_score - 5.0
+                    or (
+                        left_max >= 45.0
+                        and abs(left_top_y - right_top_y) <= 2
+                        and best_comp_score >= std_score - 8.5
+                    )
                 ):
                     left_has_card = True
 

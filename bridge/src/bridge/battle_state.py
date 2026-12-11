@@ -39,6 +39,16 @@ import numbers
 from collections.abc import Mapping
 from typing import Any
 
+from ark_core.features.mechanics_registry import (
+    MechanicsRegistry as _MechanicsRegistry,
+)
+from ark_core.features.mechanics_registry import (
+    derive_non_facing_token_ids as _derive_non_facing_token_ids,
+)
+from ark_core.features.mechanics_registry import (
+    get_compat_token_sets as _get_compat_token_sets,
+)
+
 from bridge.visual_tactical_perception import (
     normalize_coarse_visual_grid,
     quantize_ally_hp_ratio,
@@ -47,51 +57,12 @@ from bridge.visual_tactical_perception import (
 STATE_PROTOCOL_VERSION = "0.2.0-battlestate-v9"
 """battle_states.jsonl 的结构版本（字段变更必须升版）。"""
 
-# 免占部署位（slot_cost == 0）的已知关卡道具/陷阱标识（官方 character_table 核实）
-FREE_SLOT_TOKEN_IDS: frozenset[str] = frozenset(
-    {
-        "trap_001_crate",
-        "trap_002_emp",
-        "trap_005_sensor",
-        "trap_006_antidr",
-        "trap_008_farm",
-        "trap_009_battery",
-        "trap_012_mine",
-        "trap_013_blower",
-        "trap_016_peon",
-        "trap_018_bomb",
-        "trap_019_electric",
-        "trap_020_roadblock",
-        "trap_025_prison",
-        "trap_032_mound",
-        "trap_034_machst",
-        "trap_040_canoe",
-        "trap_043_dupilr",
-        "trap_044_duruin",
-        "trap_045_dublst",
-        "trap_046_oxygen",
-        "trap_069_buffcard",
-        "trap_071_recyclecard",
-        "trap_084_aidkit",
-        "trap_087_allady",
-        "trap_099_mhflsb",
-        "trap_143_rnfcar",
-        "trap_145_edd",
-        "trap_161_lrcage",
-        "trap_417_shielder",
-        "trap_419_enhancer",
-        "trap_421_repairman",
-        "trap_478_xbcanoe",
-        "token_10006_vodfox_doll",
-        "token_10013_robin_mine",
-        "token_10016_rfrost_mine",
-        "token_10018_robrta_mach",
-        "token_10025_doroth_recttp",
-        "token_10033_ela_grzmot",
-        "token_10044_wulfen_mine",
-    }
-)
+# 由 ark_core.features.mechanics_registry 通用属性驱动派生
+# （禁止在本文件维护硬编码 trap_id 集合）
+_COMPAT_TOKEN_SETS = _get_compat_token_sets()
+_DEFAULT_MECH_REGISTRY = _MechanicsRegistry()
 
+FREE_SLOT_TOKEN_IDS: frozenset[str] = _COMPAT_TOKEN_SETS["FREE_SLOT_TOKEN_IDS"]
 FREE_SLOT_BEHAVIORS: frozenset[str] = frozenset(
     {
         "roadblock",
@@ -110,256 +81,31 @@ FREE_SLOT_BEHAVIORS: frozenset[str] = frozenset(
         "terminal",
     }
 )
-
-# 具有单向攻击范围 / 面前作用格 / 推进方向的关卡道具（需二段朝向滑动）
-DIRECTIONAL_TOKEN_IDS: frozenset[str] = frozenset(
-    {
-        "trap_009_battery",
-        "trap_013_blower",
-        "trap_016_peon",
-        "trap_025_prison",
-        "trap_031_sleep",
-        "trap_034_machst",
-        "trap_045_dublst",
-        "trap_046_oxygen",
-        "trap_069_buffcard",
-        "trap_071_recyclecard",
-        "trap_084_aidkit",
-        "trap_087_allady",
-        "trap_099_mhflsb",
-        "trap_143_rnfcar",
-        "trap_145_edd",
-        "trap_166_muwork",
-        "trap_202_muworkg",
-        "trap_417_shielder",
-        "trap_419_enhancer",
-        "trap_421_repairman",
-    }
-)
-
-# 基础攻击范围为空或 (0,0)，但技能射程或机制具有单向方向性的召唤物 / 炮台排除集
-_EXPLICIT_DIRECTIONAL_SKILL_OR_TURRET_IDS: frozenset[str] = frozenset(
-    {
-        "token_10043_necras_skeltn",
-        "token_10069_mcnist_mcgraf",
-        "trap_007_ballis",
-        "trap_041_fcanon",
-        "trap_043_dupilr",
-        "trap_112_crsbow",
-        "trap_147_spblls",
-        "trap_148_amblls",
-        "trap_1509_lhbot",
-        "trap_1644_akbowf",
-        "trap_214_dqballis",
-        "trap_215_dqcrsbow",
-        "trap_338_almytw",
-        "trap_423_bondtw",
-        "trap_440_xbalis",
-        "trap_449_xbspgun",
-        "trap_630_xb2als",
-        "trap_742_gasbot",
-        "trap_743_gasbota",
-        "trap_744_gasbotb",
-        "trap_771_bqrnge",
-        "trap_772_bqrngea",
-        "trap_773_bqrngeb",
-        "trap_786_fxdtwr",
-        *DIRECTIONAL_TOKEN_IDS,
-    }
-)
-
-_DIRECTIONAL_TEXT_HINTS: tuple[str, ...] = (
-    "前方",
-    "身前",
-    "面前",
-    "弩炮",
-    "弩台",
-    "炮台",
-    "发射台",
-)
-
-# 官方 2.7.91 character_table + range_table 解析得到的全向/免朝向召唤物与关卡道具集合
-NON_FACING_SUMMON_TOKEN_IDS: frozenset[str] = frozenset(
-    {
-        "token_10000_silent_healrb",
-        "token_10001_deepcl_tentac",
-        "token_10003_cgbird_bird",
-        "token_10004_otter_motter",
-        "token_10005_mgllan_drone1",
-        "token_10005_mgllan_drone2",
-        "token_10006_vodfox_doll",
-        "token_10008_cqbw_box",
-        "token_10011_beewax_oblisk",
-        "token_10012_rosmon_shield",
-        "token_10013_robin_mine",
-        "token_10014_bstalk_crab",
-        "token_10015_dusk_drgn",
-        "token_10016_rfrost_mine",
-        "token_10017_skadi2_dedant",
-        "token_10019_nearl2_sword",
-        "token_10021_blkngt_hypnos",
-        "token_10022_kazema_shadow",
-        "token_10024_ebnhlz_rcube",
-        "token_10025_doroth_recttp",
-        "token_10028_vigil_wolf",
-        "token_10029_slent2_protrb",
-        "token_10030_mlyss_wtrman",
-        "token_10031_swire2_gdtrap",
-        "token_10032_jesca2_jckshd",
-        "token_10033_ela_grzmot",
-        "token_10034_ray_sndbst",
-        "token_10035_wisdel_wward",
-        "token_10037_mitm_trshrb",
-        "token_10039_ulpia_block",
-        "token_10040_siege2_vlion",
-        "token_10042_tecno_puppet",
-        "token_10044_wulfen_mine",
-        "token_10050_monstr_prosts",
-        "token_10051_radian_tower1",
-        "token_10054_phatm2_encdool",
-        "token_10055_phatm2_mndclv",
-        "token_10056_angel2_target",
-        "token_10057_svash2_eagle1",
-        "token_10057_svash2_eagle2",
-        "token_10058_sbell2_icetgt",
-        "token_10063_buddy_bddg",
-        "token_10064_wang_stone1",
-        "token_10065_demetr_dmtpos",
-        "token_10066_closur_ourbase",
-        "token_10067_toledo_tldptm",
-        "token_10070_aphris_pc",
-        "token_10071_aglna2_agairp",
-        "trap_001_crate",
-        "trap_002_emp",
-        "trap_005_sensor",
-        "trap_006_antidr",
-        "trap_008_farm",
-        "trap_012_mine",
-        "trap_018_bomb",
-        "trap_019_electric",
-        "trap_020_roadblock",
-        "trap_032_mound",
-        "trap_040_canoe",
-        "trap_044_duruin",
-        "trap_161_lrcage",
-        "trap_478_xbcanoe",
-    }
-)
-
-# 释放后立即触发/附着并消失（不持久化占用地图格）的瞬发道具集
-INSTANT_CONSUME_TOKEN_IDS: frozenset[str] = frozenset(
-    {
-        "trap_018_bomb",
-        "trap_045_dublst",
-        "trap_069_buffcard",
-        "trap_071_recyclecard",
-        "trap_084_aidkit",
-        "trap_087_allady",
-        "trap_099_mhflsb",
-        "trap_143_rnfcar",
-        "trap_419_enhancer",
-    }
-)
-
-# 部署后不可手动撤退的关卡道具集
-NON_RETREATABLE_TOKEN_IDS: frozenset[str] = frozenset(
-    {
-        "trap_012_mine",
-        "trap_040_canoe",
-        "trap_044_duruin",
-        "trap_161_lrcage",
-        "trap_478_xbcanoe",
-    }
-)
-
-# 允许干员上船部署的水上平台道具集
-WATER_PLATFORM_TOKEN_IDS: frozenset[str] = frozenset(
-    {
-        "trap_040_canoe",
-        "trap_478_xbcanoe",
-    }
-)
-
-# 局内通过击杀/阶段动态发牌进手牌栏右侧的典型关卡道具集
-DYNAMIC_GRANT_TOKEN_IDS: frozenset[str] = frozenset(
-    {
-        "trap_006_antidr",
-        "trap_012_mine",
-        "trap_018_bomb",
-        "trap_019_electric",
-        "trap_087_allady",
-    }
-)
-
-
-def _is_range_rot90_symmetric(
-    range_id: str | None,
-    range_table: Mapping[str, Any],
-) -> bool:
-    """判断 `range_id` 攻击范围是否为空、仅自身 `(0,0)` 或 90° 四向旋转对称。"""
-    if not range_id:
-        return True
-    r_entry = range_table.get(range_id)
-    if not isinstance(r_entry, Mapping):
-        return False
-    raw_grids = r_entry.get("grids")
-    if not isinstance(raw_grids, list) or not raw_grids:
-        return True
-    grids: set[tuple[int, int]] = set()
-    for g in raw_grids:
-        if isinstance(g, Mapping):
-            gr = g.get("row")
-            gc = g.get("col")
-            if (
-                isinstance(gr, numbers.Integral)
-                and not isinstance(gr, bool)
-                and isinstance(gc, numbers.Integral)
-                and not isinstance(gc, bool)
-            ):
-                grids.add((int(gr), int(gc)))
-    if not grids or grids == {(0, 0)}:
-        return True
-    rot1 = {(-c, r) for (r, c) in grids}
-    rot2 = {(-r, -c) for (r, c) in grids}
-    rot3 = {(c, -r) for (r, c) in grids}
-    return grids == rot1 == rot2 == rot3
+DIRECTIONAL_TOKEN_IDS: frozenset[str] = _COMPAT_TOKEN_SETS["DIRECTIONAL_TOKEN_IDS"]
+_EXPLICIT_DIRECTIONAL_SKILL_OR_TURRET_IDS: frozenset[str] = _COMPAT_TOKEN_SETS[
+    "EXPLICIT_DIRECTIONAL_SKILL_OR_TURRET_IDS"
+]
+NON_FACING_SUMMON_TOKEN_IDS: frozenset[str] = _COMPAT_TOKEN_SETS[
+    "NON_FACING_SUMMON_TOKEN_IDS"
+]
+INSTANT_CONSUME_TOKEN_IDS: frozenset[str] = _COMPAT_TOKEN_SETS[
+    "INSTANT_CONSUME_TOKEN_IDS"
+]
+NON_RETREATABLE_TOKEN_IDS: frozenset[str] = _COMPAT_TOKEN_SETS[
+    "NON_RETREATABLE_TOKEN_IDS"
+]
+WATER_PLATFORM_TOKEN_IDS: frozenset[str] = _COMPAT_TOKEN_SETS[
+    "WATER_PLATFORM_TOKEN_IDS"
+]
+DYNAMIC_GRANT_TOKEN_IDS: frozenset[str] = _COMPAT_TOKEN_SETS["DYNAMIC_GRANT_TOKEN_IDS"]
 
 
 def derive_non_facing_token_ids(
     character_table: Mapping[str, Any],
     range_table: Mapping[str, Any],
 ) -> frozenset[str]:
-    """从官方 `character_table` 与 `range_table` 推导全向/免朝向召唤物与装置集合。"""
-    derived: set[str] = set()
-    for cid_raw, info in character_table.items():
-        if not isinstance(info, Mapping):
-            continue
-        cid = str(cid_raw).strip()
-        if not cid or cid in _EXPLICIT_DIRECTIONAL_SKILL_OR_TURRET_IDS:
-            continue
-        prof = str(info.get("profession") or "").strip().upper()
-        if prof not in ("TOKEN", "TRAP"):
-            continue
-        desc = str(info.get("description") or "")
-        name = str(info.get("name") or "")
-        if any(kw in desc or kw in name for kw in _DIRECTIONAL_TEXT_HINTS):
-            continue
-        phases = info.get("phases")
-        if (
-            isinstance(phases, list)
-            and phases
-            and not all(
-                _is_range_rot90_symmetric(
-                    str(ph["rangeId"]) if ph.get("rangeId") else None,
-                    range_table,
-                )
-                for ph in phases
-                if isinstance(ph, Mapping)
-            )
-        ):
-            continue
-        derived.add(cid)
-    return frozenset(derived)
+    """委托 ``mechanics_registry.derive_non_facing_token_ids`` 推导免朝向集合。"""
+    return _derive_non_facing_token_ids(character_table, range_table)
 
 
 # 落盘字段白名单：上游 BattleState.details / 可见状态里保留的标量键
@@ -589,25 +335,10 @@ def _normalize_nonneg_int(val: Any) -> int | None:
 def infer_default_slot_cost(
     entry: dict[str, Any], *, default_for_operator: int = 1
 ) -> int:
-    """推断手牌/实体部署位消耗：常规干员默认为 1，免占槽位道具/陷阱为 0。"""
-    for key in ("slot_cost", "deployment_slot_cost"):
-        explicit = _normalize_nonneg_int(entry.get(key))
-        if explicit is not None:
-            return explicit
-    v9_kind = str(entry.get("v9_kind") or "").strip().lower()
-    if v9_kind in ("token", "stage_token"):
-        return 0
-    eid = str(entry.get("token_id") or entry.get("id") or "").strip()
-    beh = str(entry.get("behavior") or "").strip().lower()
-    name = str(entry.get("name") or "").strip().lower()
-    if (
-        eid in FREE_SLOT_TOKEN_IDS
-        or eid.startswith("trap_")
-        or beh in FREE_SLOT_BEHAVIORS
-        or name in ("roadblock", "障碍物")
-    ):
-        return 0
-    return int(default_for_operator)
+    """推断手牌/实体部署位消耗：委托 ``mechanics_registry`` 属性驱动判定。"""
+    return _DEFAULT_MECH_REGISTRY.is_free_slot(
+        entry, default_for_operator=default_for_operator
+    )
 
 
 def infer_default_choose_facing(
@@ -615,23 +346,10 @@ def infer_default_choose_facing(
     *,
     is_stage_token: bool = False,
 ) -> bool:
-    """推断部署时是否需要二段朝向选择。"""
-    raw_cf = entry.get("choose_facing")
-    if isinstance(raw_cf, bool):
-        return raw_cf
-    if raw_cf is not None:
-        return bool(raw_cf)
-    v9_kind = str(entry.get("v9_kind") or "").strip().lower()
-    eid = str(entry.get("token_id") or entry.get("id") or "").strip()
-    beh = str(entry.get("behavior") or "").strip().lower()
-    name = str(entry.get("name") or "").strip().lower()
-    if is_stage_token or v9_kind in ("token", "stage_token") or eid.startswith("trap_"):
-        return eid in DIRECTIONAL_TOKEN_IDS
-    if v9_kind == "summon" or eid.startswith("token_"):
-        return eid not in NON_FACING_SUMMON_TOKEN_IDS
-    if name in ("roadblock", "障碍物") or beh in FREE_SLOT_BEHAVIORS:
-        return eid in DIRECTIONAL_TOKEN_IDS
-    return True
+    """推断部署时是否需要二段朝向选择：委托 ``mechanics_registry`` 属性驱动判定。"""
+    return _DEFAULT_MECH_REGISTRY.infer_choose_facing(
+        entry, is_stage_token=is_stage_token
+    )
 
 
 _VIRTUAL_CARD_BOOL_FIELDS = (

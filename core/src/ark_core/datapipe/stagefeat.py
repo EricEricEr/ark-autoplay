@@ -56,6 +56,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import yaml
 
+from ..features.mechanics_registry import encode_special_tile
+from ..features.stage_geometry import compute_stage_geometry_priors
 from .sources import DataConfig, ResolvedSources, out_path
 from .stages_meta import normalize_stage_difficulty
 
@@ -446,3 +448,24 @@ def build_stagefeat(
     out.parent.mkdir(parents=True, exist_ok=True)
     pq.write_table(pa.Table.from_pylist(rows), out)
     return StagefeatBuildResult(n_stages=len(rows), out_path=out, stats=stats)
+
+
+def compute_stage_m1_geometry_summary(stage_row: dict[str, Any]) -> dict[str, Any]:
+    """基于 M1 统一几何与通用地形模块计算单关路径必经度/高台覆盖度与特殊地块摘要。"""
+    geom = compute_stage_geometry_priors(stage_row, routes_bottom_up=False)
+    special_counts = [0] * 8
+    for row_keys in geom.tile_keys_grid:
+        for tkey in row_keys:
+            vec = encode_special_tile(tkey)
+            for idx, val in enumerate(vec):
+                if val > 0.5:
+                    special_counts[idx] += 1
+    return {
+        "stage_id": geom.stage_id,
+        "route_must_pass": geom.route_must_pass,
+        "critical_chokepoint_score": geom.critical_chokepoint_score,
+        "highland_coverage_prior": geom.highland_coverage_prior,
+        "highland_route_intersection": geom.highland_route_intersection,
+        "stage_global_prior_16": geom.stage_global_prior_16,
+        "special_tile_counts": tuple(special_counts),
+    }

@@ -27,58 +27,17 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from ..features.operator_stats import (
+    OP_STAT_KEYS,
+    PLAY_PROFESSIONS,
+    RANGE_COORDS,
+)
+from ..features.operator_stats import (
+    extract_module_bonuses as _extract_module_bonuses,
+)
 from .sources import DataConfig, ResolvedSources, out_path
 
 FEATVEC_VERSION = "0.2.0"
-
-# 攻击范围统一网格边界（覆盖 range_table 全量 73 种官方范围：row∈[-3,3], col∈[-3,6]）
-RANGE_ROW_MIN = -3
-RANGE_ROW_MAX = 3
-RANGE_COL_MIN = -3
-RANGE_COL_MAX = 6
-RANGE_COORDS: tuple[tuple[int, int], ...] = tuple(
-    (r, c)
-    for r in range(RANGE_ROW_MIN, RANGE_ROW_MAX + 1)
-    for c in range(RANGE_COL_MIN, RANGE_COL_MAX + 1)
-)
-
-# battle_equip_table.attributeBlackboard 键名 → character_table 属性键名映射
-_MODULE_ATTR_MAP: dict[str, str] = {
-    "max_hp": "maxHp",
-    "atk": "atk",
-    "def": "def",
-    "magic_resistance": "magicResistance",
-    "cost": "cost",
-    "block_cnt": "blockCnt",
-    "base_attack_time": "baseAttackTime",
-    "attack_speed": "attackSpeed",
-    "respawn_time": "respawnTime",
-}
-
-# 8 个玩家职业（character_table 里大量 TRAP/TOKEN 非干员条目按此过滤）
-PLAY_PROFESSIONS: tuple[str, ...] = (
-    "PIONEER",
-    "WARRIOR",
-    "TANK",
-    "SNIPER",
-    "CASTER",
-    "MEDIC",
-    "SUPPORT",
-    "SPECIAL",
-)
-
-# 干员版块的数值属性（character_table attributesKeyFrames.data 里的键）
-OP_STAT_KEYS: tuple[str, ...] = (
-    "maxHp",
-    "atk",
-    "def",
-    "magicResistance",
-    "cost",
-    "blockCnt",
-    "baseAttackTime",
-    "attackSpeed",
-    "respawnTime",
-)
 
 # 敌人版块的数值属性（enemy_database attributes 里的键）
 ENEMY_STAT_KEYS: tuple[str, ...] = (
@@ -202,43 +161,9 @@ def _load_range_table(
                 phases = c.get("phases") or []
                 rid = phases[-1].get("rangeId") if phases else None
                 if rid and rid not in inferred:
-                    grids = [
-                        {"row": int(p[0]), "col": int(p[1])} for p in (op.get("range") or ())
-                    ]
+                    grids = [{"row": int(p[0]), "col": int(p[1])} for p in (op.get("range") or ())]
                     inferred[str(rid)] = {"id": str(rid), "grids": grids}
     return inferred
-
-
-def _extract_module_bonuses(
-    battle_equip_entry: dict[str, Any] | None,
-    module_stage: int,
-) -> tuple[dict[str, float], str | None]:
-    """提取指定模组及阶段（1..3）的属性加成与攻击范围覆盖 rangeId。"""
-    if not isinstance(battle_equip_entry, dict) or module_stage <= 0:
-        return {}, None
-    phases = battle_equip_entry.get("phases") or []
-    if not phases:
-        return {}, None
-    phase_obj = next(
-        (ph for ph in phases if int(ph.get("equipLevel") or 0) == module_stage),
-        phases[min(module_stage - 1, len(phases) - 1)],
-    )
-    deltas: dict[str, float] = {}
-    for kv in phase_obj.get("attributeBlackboard") or ():
-        k = str(kv.get("key") or "")
-        mapped = _MODULE_ATTR_MAP.get(k)
-        if mapped is not None and isinstance(kv.get("value"), (int, float)):
-            deltas[mapped] = deltas.get(mapped, 0.0) + float(kv["value"])
-
-    override_range_id: str | None = None
-    for part in phase_obj.get("parts") or ():
-        for bundle_key in ("overrideTraitDataBundle", "addOrOverrideTalentDataBundle"):
-            bundle = part.get(bundle_key) or {}
-            for cand in bundle.get("candidates") or ():
-                rid = cand.get("rangeId")
-                if rid:
-                    override_range_id = str(rid)
-    return deltas, override_range_id
 
 
 def _skill_tag_columns(

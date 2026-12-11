@@ -832,3 +832,217 @@ def test_compute_hand_slot_rect_720p_12_cards_and_left_scroll_deploy() -> None:
     assert swipes_14[0][2] > swipes_14[0][0]
     assert swipes_14[3][2] < swipes_14[3][0]
     assert ch_14.hand_scroll_offset_720p == pytest.approx(0.0)
+
+
+def test_pure_channel_cooldown_gate_virtual_slot_and_evidence_fields() -> None:
+    """集成校验：PurePythonActionChannel 冷却节流（含跨格）与 7 证据字段。"""
+    from ark_core.evaluation.attribution import (
+        STANDARD_EVIDENCE_FIELDS,
+        attribute_episode_failure,
+    )
+    from ark_core.protocol.action_cooldown import ActionCooldownGate
+
+    now = {"t": 100.0}
+    gate = ActionCooldownGate(
+        min_deploy_cooldown_s=1.0,
+        min_retreat_cooldown_s=1.5,
+        clock_fn=lambda: now["t"],
+    )
+    proj = _make_projector_1_12()
+    exp_720_x, exp_720_y = proj.scale_to_resolution(1280, 720).tile_to_pixel(
+        5, 7, side=True, calibrate_highland_drop=True
+    )
+    cx, cy = int(round(exp_720_x)), int(round(exp_720_y))
+    wheel_720 = np.full((720, 1280, 3), 38, dtype=np.uint8)
+    yy, xx = np.mgrid[cy - 40 : cy + 40, cx - 40 : cx + 40]
+    wheel_720[cy - 40 : cy + 40, cx - 40 : cx + 40][
+        ((xx - cx) ** 2 + (yy - cy) ** 2) <= 32**2
+    ] = (20, 20, 25)
+    for ax, ay in ((cx, cy - 72), (cx, cy + 72), (cx - 72, cy), (cx + 72, cy)):
+        wheel_720[ay - 12 : ay + 12, ax - 12 : ax + 12] = (245, 245, 245)
+    dark_720 = np.full((720, 1280, 3), 20, dtype=np.uint8)
+
+    frame_seq = [dark_720, dark_720, wheel_720]
+
+    def _cap() -> np.ndarray:
+        return frame_seq.pop(0) if frame_seq else wheel_720
+
+    spy = _SpyTouchBackend()
+    ctrl = ArknightsTouchController(
+        spy,
+        mapper=CoordinateMapper(1280, 720, 1280, 720),
+        sleep_fn=lambda _s: None,
+    )
+    ch = PurePythonActionChannel(
+        "1-12",
+        controller=ctrl,
+        projector=proj,
+        screencap_fn=_cap,
+        use_pause_for_deploy=False,
+        cooldown_gate=gate,
+    )
+
+    # 1. 费用不足导致未弹出朝向菱形：不记冷却，记录 blocked + cost_or_block_changed
+    ch.update_context(
+        {
+            "costs": 8,
+            "remaining_slots": 5,
+            "hand": [{"name": "克洛丝", "cost": 11, "index": 0}],
+            "deployed": [],
+            "in_speedup": False,
+        }
+    )
+    ok_fail_cost = ch.push_actions(
+        [{"type": "Deploy", "name": "克洛丝", "location": [7, 5], "direction": "Left"}]
+    )
+    assert ok_fail_cost is False
+    ev1 = ch.last_action_execution
+    assert ev1 is not None
+    for f in STANDARD_EVIDENCE_FIELDS:
+        assert f in ev1
+    assert ev1["pre_action_costs"] == 8.0
+    assert ev1["blocked_by_cost_or_limit"] is True
+    assert ev1["diamond_detect_reason"] == "cost_or_block_changed"
+    assert ev1["touch_dispatched"] is True
+    assert ev1["touch_error"] is None
+    assert ev1["action_cooldown_suppressed"] is False
+    # 未成功生效，冷却门控必须为空，允许立刻重试
+    assert gate.snapshot() == {}
+
+    # 2. 费用足够后立刻重试并成功部署：记录冷却；0.2s 后同卡抑制，2x 下 0.6s 放行
+    ch.update_context(
+        {
+            "costs": 15,
+            "remaining_slots": 5,
+            "hand": [{"name": "克洛丝", "cost": 11, "index": 0}],
+            "deployed": [],
+            "in_speedup": False,
+        }
+    )
+    assert (
+        ch.push_actions(
+            [
+                {
+                    "type": "Deploy",
+                    "name": "克洛丝",
+                    "location": [7, 5],
+                    "direction": "Left",
+                }
+            ]
+        )
+        is True
+    )
+    ev2 = ch.last_action_execution
+    assert (
+        ev2 is not None
+        and ev2["success"] is True
+        and ev2["post_action_costs"] == 4.0
+    )
+
+    # 模拟重入（手动把 克洛丝 放回手牌测试冷却抑制）
+    ch.update_context(
+        {
+            "costs": 20,
+            "remaining_slots": 5,
+            "hand": [{"name": "克洛丝", "cost": 11, "index": 0}],
+            "deployed": [],
+            "in_speedup": False,
+        }
+    )
+    now["t"] = 100.2
+    spy.events.clear()
+    assert (
+        ch.push_actions(
+            [
+                {
+                    "type": "Deploy",
+                    "name": "克洛丝",
+                    "location": [7, 5],
+                    "direction": "Left",
+                }
+            ]
+        )
+        is False
+    )
+    assert spy.events == []  # 被冷却门控拦截，零触控下发
+    assert ch.last_action_execution is not None
+    assert ch.last_action_execution["action_cooldown_suppressed"] is True
+    assert ch.last_action_execution["touch_dispatched"] is False
+
+    # 3. virtual_slot 箱子：跨格连续投放放行，同格连点抑制
+    ch.update_context(
+        {
+            "costs": 25,
+            "remaining_slots": 0,
+            "stage_tokens": [
+                {"id": "trap_001_crate", "name": "障碍物", "cost": 5, "count": 3}
+            ],
+            "hand": [],
+            "deployed": [],
+            "in_speedup": False,
+        }
+    )
+    crate_act_1 = {
+        "type": "DeployToken",
+        "id": "trap_001_crate",
+        "name": "障碍物",
+        "location": [3, 2],
+    }
+    crate_act_2 = {
+        "type": "DeployToken",
+        "id": "trap_001_crate",
+        "name": "障碍物",
+        "location": [4, 2],
+    }
+    now["t"] = 101.5
+    assert ch.push_actions([crate_act_1]) is True
+    now["t"] = 101.7
+    # 同格 [3, 2] 被抑制
+    assert ch.push_actions([crate_act_1]) is False
+    assert ch.last_action_execution is not None
+    assert ch.last_action_execution["action_cooldown_suppressed"] is True
+    # 跨格 [4, 2] 连续投放立刻放行！
+    assert ch.push_actions([crate_act_2]) is True
+
+    # 4. 触控硬件异常捕获并正确归因至 hand；而前面的费用不足未出菱形归因至 brain
+    lost_ep = {
+        "battle_result": "lost",
+        "fail_stage": "done",
+        "model_loop": {"terminal_cause": "out_of_battle"},
+    }
+    attr_brain = attribute_episode_failure(lost_ep, action_records=[ev1])
+    assert attr_brain.category == "brain"
+
+    class _ErrorBackend(_SpyTouchBackend):
+        def tap(self, x: int, y: int, *, hold_ms: int = 40) -> None:
+            del x, y, hold_ms
+            raise RuntimeError("adb input timeout")
+
+    err_ctrl = ArknightsTouchController(
+        _ErrorBackend(),
+        mapper=CoordinateMapper(1280, 720, 1280, 720),
+        sleep_fn=lambda _s: None,
+    )
+    ch_err = PurePythonActionChannel(
+        "1-12",
+        controller=err_ctrl,
+        projector=proj,
+        use_pause_for_deploy=False,
+        cooldown_gate=ActionCooldownGate(clock_fn=lambda: now["t"]),
+    )
+    ch_err.update_context(
+        {
+            "costs": 25,
+            "remaining_slots": 5,
+            "deployed": [{"name": "克洛丝", "row": 5, "col": 7}],
+        }
+    )
+    assert ch_err.push_actions([{"type": "Retreat", "name": "克洛丝"}]) is False
+    ev_err = ch_err.last_action_execution
+    assert ev_err is not None
+    assert ev_err["touch_dispatched"] is True
+    assert ev_err["touch_error"] == "RuntimeError: adb input timeout"
+    assert ch_err.cooldown_gate is not None and ch_err.cooldown_gate.snapshot() == {}
+    attr_hand = attribute_episode_failure(lost_ep, action_records=[ev_err])
+    assert attr_hand.category == "hand"
+

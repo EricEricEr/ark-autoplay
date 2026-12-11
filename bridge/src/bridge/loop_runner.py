@@ -89,6 +89,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from ark_core.evaluation.attribution import (
+    attribute_episode_failure,
+)
+from ark_core.protocol.action_cooldown import (
+    DEFAULT_DEPLOY_COOLDOWN_S,
+    DEFAULT_RETREAT_COOLDOWN_S,
+    ActionCooldownGate,
+    extract_action_cooldown_key,
+)
+
 from bridge.adaptive_decision import (
     DEFAULT_MAX_SKIP_TICKS,
     AdaptiveDecisionGate,
@@ -205,6 +215,14 @@ class LoopRunConfig:
     """自适应门控最长连续跳过拍数上限（到达后强制唤醒一次策略推理保底）。"""
     enable_episodic_memory: bool = True
     """是否向合成状态挂载双时间尺度战局里程碑记忆快照（非特权、纯视觉兼容）。"""
+    enable_action_cooldown: bool = False
+    """是否启用执行层 Deploy/Retreat 最小冷却节流（默认 False 保旧测兼容）。"""
+    min_deploy_cooldown_s: float = DEFAULT_DEPLOY_COOLDOWN_S
+    """Deploy 最小冷却秒数（1x 基准）。"""
+    min_retreat_cooldown_s: float = DEFAULT_RETREAT_COOLDOWN_S
+    """Retreat 最小冷却秒数（1x 基准）。"""
+    speedup_cooldown_scale: float = 0.5
+    """2x 倍速下的冷却时长缩放系数。"""
 
 
 @dataclass
@@ -272,6 +290,14 @@ def load_loop_config(path: str | Path) -> LoopConfig:
             r.get("adaptive_gate_max_skip", DEFAULT_MAX_SKIP_TICKS)
         ),
         enable_episodic_memory=bool(r.get("enable_episodic_memory", True)),
+        enable_action_cooldown=bool(r.get("enable_action_cooldown", True)),
+        min_deploy_cooldown_s=float(
+            r.get("min_deploy_cooldown_s", DEFAULT_DEPLOY_COOLDOWN_S)
+        ),
+        min_retreat_cooldown_s=float(
+            r.get("min_retreat_cooldown_s", DEFAULT_RETREAT_COOLDOWN_S)
+        ),
+        speedup_cooldown_scale=float(r.get("speedup_cooldown_scale", 0.5)),
     )
     stages = []
     for s in raw.get("stages") or []:
@@ -445,6 +471,10 @@ class LoopStats:
     """模型实际生效下发的作业形态动作序列（episode.model_actions 原样落盘）。"""
     adaptive_gate_skips: int = 0
     """自适应稀疏决策门控在平稳过渡拍跳过的策略前向推理次数。"""
+    cooldown_suppressed: int = 0
+    """被执行层最小冷却节流门控拦截的动作次数。"""
+    action_execution_records: list[dict[str, Any]] = field(default_factory=list)
+    """Deploy / Retreat 执行证据记录（含 7 个标准归因字段）。"""
 
 
 def _vitals_sig(state: dict[str, Any]) -> tuple[Any, Any, Any]:
@@ -1641,6 +1671,8 @@ def battle_decision_loop(
     stalemate_timeout_s: float = 150.0,
     blocked_tile_cooldown_ticks: int = 35,
     skill_repeat_window_ticks: int = 10,
+    cooldown_gate: ActionCooldownGate | None = None,
+    on_action_execution: Callable[[dict[str, Any]], None] | None = None,
 ) -> LoopStats:
     """战斗段决策循环状态机（**纯逻辑**，假 policy + 假状态流可全程驱动）。
 
@@ -1791,6 +1823,108 @@ def battle_decision_loop(
     change_streak = 0
     frozen_streak = 0
     pending_deploy: dict[str, Any] | None = None
+    pending_exec_record: dict[str, Any] | None = None
+
+    eff_cooldown_gate: ActionCooldownGate | None = cooldown_gate
+    if eff_cooldown_gate is None and bool(
+        getattr(cfg, "enable_action_cooldown", False)
+    ):
+        eff_cooldown_gate = ActionCooldownGate(
+            min_deploy_cooldown_s=float(
+                getattr(cfg, "min_deploy_cooldown_s", DEFAULT_DEPLOY_COOLDOWN_S)
+            ),
+            min_retreat_cooldown_s=float(
+                getattr(cfg, "min_retreat_cooldown_s", DEFAULT_RETREAT_COOLDOWN_S)
+            ),
+            clock_fn=clock,
+        )
+    if eff_cooldown_gate is not None:
+        set_cd_fn = getattr(channel, "set_cooldown_gate", None)
+        if callable(set_cd_fn):
+            set_cd_fn(eff_cooldown_gate, defer_cooldown_record=True)
+
+    def _emit_exec_record(
+        rec_dict: dict[str, Any], *, defer_callback: bool = False
+    ) -> dict[str, Any]:
+        stats.action_execution_records.append(rec_dict)
+        if len(stats.action_execution_records) > 2000:
+            stats.action_execution_records = stats.action_execution_records[-2000:]
+        if not defer_callback and on_action_execution is not None:
+            with contextlib.suppress(Exception):
+                on_action_execution(dict(rec_dict))
+        return rec_dict
+
+    def _build_exec_record(
+        act: dict[str, Any],
+        *,
+        tick_idx: int,
+        t_ms: Any,
+        success: bool,
+        pre_costs: float | None,
+        post_costs: float | None,
+        blocked_by_cost_or_limit: bool,
+        diamond_detect_reason: str | None,
+        touch_dispatched: bool,
+        touch_error: str | None,
+        action_cooldown_suppressed: bool,
+        expected_cost: float | None = None,
+        remaining_slots: int | None = None,
+        reverted_ghost_deploy: bool = False,
+    ) -> dict[str, Any]:
+        atype_r, slot_k, _, is_virt = extract_action_cooldown_key(act)
+        rc_r = _parse_action_grid_rc(act)
+        loc_r = [int(rc_r[1]), int(rc_r[0])] if rc_r is not None else None
+        return {
+            "action_type": atype_r,
+            "operator_name": str(act.get("name") or act.get("id") or ""),
+            "slot_key": slot_k,
+            "location": loc_r,
+            "tick": int(tick_idx),
+            "t_ms": (
+                t_ms if isinstance(t_ms, int) and not isinstance(t_ms, bool) else None
+            ),
+            "success": bool(success),
+            "is_virtual_slot": bool(is_virt),
+            "pre_action_costs": pre_costs,
+            "post_action_costs": post_costs,
+            "blocked_by_cost_or_limit": bool(blocked_by_cost_or_limit),
+            "diamond_detect_reason": diamond_detect_reason,
+            "touch_dispatched": bool(touch_dispatched),
+            "touch_error": touch_error,
+            "action_cooldown_suppressed": bool(action_cooldown_suppressed),
+            "reverted_ghost_deploy": bool(reverted_ghost_deploy),
+            "remaining_slots": remaining_slots,
+            "expected_cost": expected_cost,
+        }
+
+    def _opt_real_cost(val: Any) -> float | None:
+        if (
+            isinstance(val, numbers.Real)
+            and not isinstance(val, bool)
+            and math.isfinite(float(val))
+        ):
+            return float(val)
+        return None
+
+    def _resolve_expected_cost(
+        act: dict[str, Any], synth_obj: dict[str, Any]
+    ) -> float | None:
+        nm = str(act.get("name") or "")
+        if cost_by_name is not None and nm in cost_by_name:
+            return float(cost_by_name[nm])
+        c_act = _opt_real_cost(act.get("cost"))
+        if c_act is not None:
+            return c_act
+        v_card = _find_matching_card(
+            [
+                *(synth_obj.get("stage_tokens") or ()),
+                *(synth_obj.get("summon_cards") or ()),
+            ],
+            act,
+        )
+        if v_card is not None:
+            return _opt_real_cost(v_card.get("cost"))
+        return None
 
     battle_elapsed_s = 0.0
     prev_battle_t_ms: int | None = None
@@ -2316,14 +2450,53 @@ def battle_decision_loop(
                     stats.actions_sent = max(0, stats.actions_sent - 1)
                     stats.actions_lost += 1
                     stats.unverified_deploys_reverted += 1
+                    if eff_cooldown_gate is not None:
+                        eff_cooldown_gate.clear_action_record(_ghost_act)
+                    if pending_exec_record is not None:
+                        _pre_rem_sl = pending_deploy.get("pre_remaining_slots")
+                        _is_v_slot = bool(pending_exec_record.get("is_virtual_slot"))
+                        _blk_flag = bool(
+                            pending_exec_record.get("blocked_by_cost_or_limit")
+                            or (
+                                _prev_c_chk is not None
+                                and _exp_c_chk is not None
+                                and _prev_c_chk + 1e-6 < _exp_c_chk
+                            )
+                            or (
+                                isinstance(_pre_rem_sl, int)
+                                and _pre_rem_sl <= 0
+                                and not _is_v_slot
+                            )
+                        )
+                        pending_exec_record["success"] = False
+                        pending_exec_record["reverted_ghost_deploy"] = True
+                        pending_exec_record["post_action_costs"] = _cur_c_chk
+                        pending_exec_record["blocked_by_cost_or_limit"] = _blk_flag
+                        pending_exec_record["diamond_detect_reason"] = (
+                            "cost_or_block_changed"
+                            if _blk_flag
+                            else "unspent_ghost_deploy"
+                        )
+                        if on_action_execution is not None:
+                            with contextlib.suppress(Exception):
+                                on_action_execution(dict(pending_exec_record))
                     if callable(_notify_fn):
                         with contextlib.suppress(Exception):
                             _notify_fn(False)
                 else:
+                    if pending_exec_record is not None:
+                        pending_exec_record["success"] = True
+                        pending_exec_record["post_action_costs"] = _cur_c_chk
+                        if on_action_execution is not None:
+                            with contextlib.suppress(Exception):
+                                on_action_execution(dict(pending_exec_record))
+                    if eff_cooldown_gate is not None:
+                        eff_cooldown_gate.record_action_executed(_ghost_act)
                     if callable(_notify_fn):
                         with contextlib.suppress(Exception):
                             _notify_fn(True)
                 pending_deploy = None
+                pending_exec_record = None
 
         if (
             cfg.max_model_actions > 0
@@ -2603,6 +2776,50 @@ def battle_decision_loop(
                 synth_state, tick=stats.ticks
             )
 
+        if eff_cooldown_gate is not None and synth_state.get("hand"):
+            _cd_scale = (
+                float(getattr(cfg, "speedup_cooldown_scale", 0.5))
+                if bool(synth_state.get("in_speedup", False))
+                else 1.0
+            )
+            _hand_items = list(synth_state["hand"])
+            _base_hand_mask = [
+                bool(isinstance(h, dict) and h.get("available", True))
+                for h in _hand_items
+            ]
+            _masked_hand = eff_cooldown_gate.apply_cooldown_mask(
+                _hand_items,
+                _base_hand_mask,
+                action_type="Deploy",
+                slot_key_fn=lambda h: (
+                    h.get("slot_key")
+                    or h.get("card_key")
+                    or h.get("id")
+                    or h.get("name")
+                    or h.get("slot_index")
+                )
+                if isinstance(h, dict)
+                else h,
+                is_virtual_slot_fn=lambda _h: False,
+                speedup_scale=_cd_scale,
+            )
+            _cd_patched_hand: list[Any] = []
+            _any_cd_masked = False
+            for _h_raw, _base_ok, _cd_ok in zip(
+                _hand_items, _base_hand_mask, _masked_hand, strict=True
+            ):
+                if isinstance(_h_raw, dict) and _base_ok and not _cd_ok:
+                    _hc_cd = dict(_h_raw)
+                    _hc_cd["available"] = False
+                    _hc_cd["action_cooldown_suppressed"] = True
+                    _cd_patched_hand.append(_hc_cd)
+                    _any_cd_masked = True
+                else:
+                    _cd_patched_hand.append(_h_raw)
+            if _any_cd_masked:
+                synth_state = dict(synth_state)
+                synth_state["hand"] = _cd_patched_hand
+
         if adaptive_gate is not None:
             should_invoke, _gate_reason = adaptive_gate.should_invoke_policy(
                 synth_state, prev_action_sent=prev_tick_sent_action
@@ -2681,10 +2898,44 @@ def battle_decision_loop(
             prepared = attach_deployed_location(raw_action, synth_state)
             if prepared is None:
                 stats.actions_lost += 1
+                _raw_type = str(raw_action.get("type") or "")
+                if _raw_type in (
+                    "Deploy",
+                    "DeployToken",
+                    "DeploySummon",
+                    *_RETREAT_ACTION_TYPES,
+                ):
+                    _pre_c_rej = _opt_real_cost(state.get("costs"))
+                    _rem_sl_rej = _valid_int_val(synth_state.get("remaining_slots"))
+                    _exp_c_rej = _resolve_expected_cost(raw_action, synth_state)
+                    _emit_exec_record(
+                        _build_exec_record(
+                            raw_action,
+                            tick_idx=stats.ticks,
+                            t_ms=state.get("t_ms"),
+                            success=False,
+                            pre_costs=_pre_c_rej,
+                            post_costs=_pre_c_rej,
+                            blocked_by_cost_or_limit=False,
+                            diamond_detect_reason="blind_action_rejected",
+                            touch_dispatched=False,
+                            touch_error=None,
+                            action_cooldown_suppressed=False,
+                            expected_cost=_exp_c_rej,
+                            remaining_slots=_rem_sl_rej,
+                        )
+                    )
                 continue
             batch = [prepared]
 
-        # 屏外格永久屏蔽 / 动态封锁格冷却跳过 / 暖机自动技能防狂点退避
+        # 屏外格永久屏蔽 / 动态封锁格冷却跳过 / 暖机自动技能防狂点退避 / 执行层冷却节流
+        _pre_batch_costs = _opt_real_cost(state.get("costs"))
+        _pre_batch_rem_slots = _valid_int_val(synth_state.get("remaining_slots"))
+        _eff_cd_scale = (
+            float(getattr(cfg, "speedup_cooldown_scale", 0.5))
+            if bool(synth_state.get("in_speedup", False))
+            else 1.0
+        )
         _filtered_batch: list[dict[str, Any]] = []
         for _cand_act in batch:
             _cand_type = str(_cand_act.get("type") or "")
@@ -2693,11 +2944,101 @@ def battle_decision_loop(
                 if isinstance(_loc_raw, (list, tuple)) and len(_loc_raw) >= 2:
                     _tile_key = (int(_loc_raw[0]), int(_loc_raw[1]))
                     if _tile_key in _offscreen_tiles:
+                        _emit_exec_record(
+                            _build_exec_record(
+                                _cand_act,
+                                tick_idx=stats.ticks,
+                                t_ms=state.get("t_ms"),
+                                success=False,
+                                pre_costs=_pre_batch_costs,
+                                post_costs=_pre_batch_costs,
+                                blocked_by_cost_or_limit=False,
+                                diamond_detect_reason="offscreen_tile_rejected",
+                                touch_dispatched=False,
+                                touch_error=None,
+                                action_cooldown_suppressed=False,
+                                expected_cost=_resolve_expected_cost(
+                                    _cand_act, synth_state
+                                ),
+                                remaining_slots=_pre_batch_rem_slots,
+                            )
+                        )
                         continue
                     if stats.ticks < _blocked_tile_cooldown_until_tick.get(
                         _tile_key, -1
                     ):
+                        _emit_exec_record(
+                            _build_exec_record(
+                                _cand_act,
+                                tick_idx=stats.ticks,
+                                t_ms=state.get("t_ms"),
+                                success=False,
+                                pre_costs=_pre_batch_costs,
+                                post_costs=_pre_batch_costs,
+                                blocked_by_cost_or_limit=False,
+                                diamond_detect_reason="blocked_tile_cooldown",
+                                touch_dispatched=False,
+                                touch_error=None,
+                                action_cooldown_suppressed=False,
+                                expected_cost=_resolve_expected_cost(
+                                    _cand_act, synth_state
+                                ),
+                                remaining_slots=_pre_batch_rem_slots,
+                            )
+                        )
                         continue
+                if (
+                    eff_cooldown_gate is not None
+                    and eff_cooldown_gate.is_action_suppressed(
+                        _cand_act, speedup_scale=_eff_cd_scale
+                    )
+                ):
+                    stats.cooldown_suppressed += 1
+                    _emit_exec_record(
+                        _build_exec_record(
+                            _cand_act,
+                            tick_idx=stats.ticks,
+                            t_ms=state.get("t_ms"),
+                            success=False,
+                            pre_costs=_pre_batch_costs,
+                            post_costs=_pre_batch_costs,
+                            blocked_by_cost_or_limit=False,
+                            diamond_detect_reason="action_cooldown_suppressed",
+                            touch_dispatched=False,
+                            touch_error=None,
+                            action_cooldown_suppressed=True,
+                            expected_cost=_resolve_expected_cost(
+                                _cand_act, synth_state
+                            ),
+                            remaining_slots=_pre_batch_rem_slots,
+                        )
+                    )
+                    continue
+            elif _cand_type in _RETREAT_ACTION_TYPES:
+                if (
+                    eff_cooldown_gate is not None
+                    and eff_cooldown_gate.is_action_suppressed(
+                        _cand_act, speedup_scale=_eff_cd_scale
+                    )
+                ):
+                    stats.cooldown_suppressed += 1
+                    _emit_exec_record(
+                        _build_exec_record(
+                            _cand_act,
+                            tick_idx=stats.ticks,
+                            t_ms=state.get("t_ms"),
+                            success=False,
+                            pre_costs=_pre_batch_costs,
+                            post_costs=_pre_batch_costs,
+                            blocked_by_cost_or_limit=False,
+                            diamond_detect_reason="action_cooldown_suppressed",
+                            touch_dispatched=False,
+                            touch_error=None,
+                            action_cooldown_suppressed=True,
+                            remaining_slots=_pre_batch_rem_slots,
+                        )
+                    )
+                    continue
             elif _cand_type in _SKILL_ACTION_TYPES:
                 _sk_key = str(_cand_act.get("name") or _cand_act.get("id") or "")
                 if _sk_key and stats.ticks < _skill_cooldown_until_tick.get(
@@ -2719,6 +3060,7 @@ def battle_decision_loop(
             # 计入丢失、不入台账，并按原因精准施加屏外屏蔽 / 封锁格分级冷却 / 干员短退避
             _rej_reason = getattr(channel, "last_deploy_reject_reason", None)
             _rej_tile = getattr(channel, "last_deploy_reject_tile", None)
+            _ch_last_exec = getattr(channel, "last_action_execution", None)
             if _rej_reason == "offscreen_tile_rejected" and isinstance(
                 _rej_tile, tuple
             ):
@@ -2749,6 +3091,76 @@ def battle_decision_loop(
                             _deploy_backoff_until_tick[_fnm] = (
                                 stats.ticks + int(deploy_abort_backoff_ticks)
                             )
+            for _fail_act in batch:
+                _fa_type = str(_fail_act.get("type") or "")
+                if _fa_type in (
+                    "Deploy",
+                    "DeployToken",
+                    "DeploySummon",
+                    *_RETREAT_ACTION_TYPES,
+                ):
+                    _, _, _, _fa_virt = extract_action_cooldown_key(_fail_act)
+                    _fa_exp_c = _resolve_expected_cost(_fail_act, synth_state)
+                    _fa_slot_c = _valid_int_val(_fail_act.get("slot_cost"))
+                    if _fa_slot_c is None:
+                        _fa_slot_c = 0 if _fa_virt else 1
+                    _fa_cost_blk = (
+                        _fa_type in ("Deploy", "DeployToken", "DeploySummon")
+                        and _pre_batch_costs is not None
+                        and _fa_exp_c is not None
+                        and _pre_batch_costs + 1e-6 < _fa_exp_c
+                    )
+                    _fa_lim_blk = (
+                        _fa_type in ("Deploy", "DeployToken", "DeploySummon")
+                        and _fa_slot_c >= 1
+                        and _pre_batch_rem_slots is not None
+                        and _pre_batch_rem_slots <= 0
+                    )
+                    _fa_blk = bool(_fa_cost_blk or _fa_lim_blk)
+                    if isinstance(_ch_last_exec, dict) and str(
+                        _ch_last_exec.get("action_type") or ""
+                    ) == _fa_type:
+                        _fa_touch_disp = bool(
+                            _ch_last_exec.get("touch_dispatched", False)
+                        )
+                        _fa_touch_err = _ch_last_exec.get("touch_error")
+                        _fa_diamond = _ch_last_exec.get("diamond_detect_reason")
+                        _fa_blk = bool(
+                            _fa_blk
+                            or _ch_last_exec.get("blocked_by_cost_or_limit", False)
+                        )
+                        _fa_cd_sup = bool(
+                            _ch_last_exec.get("action_cooldown_suppressed", False)
+                        )
+                    else:
+                        _fa_touch_disp = _rej_reason != "offscreen_tile_rejected"
+                        _fa_touch_err = None
+                        _fa_cd_sup = _rej_reason == "action_cooldown_suppressed"
+                        if _rej_reason == "missing_aborted" and _fa_blk:
+                            _fa_diamond = "cost_or_block_changed"
+                        else:
+                            _fa_diamond = (
+                                str(_rej_reason) if _rej_reason else "channel_rejected"
+                            )
+                    if _fa_cd_sup:
+                        stats.cooldown_suppressed += 1
+                    _emit_exec_record(
+                        _build_exec_record(
+                            _fail_act,
+                            tick_idx=stats.ticks,
+                            t_ms=state.get("t_ms"),
+                            success=False,
+                            pre_costs=_pre_batch_costs,
+                            post_costs=_pre_batch_costs,
+                            blocked_by_cost_or_limit=_fa_blk,
+                            diamond_detect_reason=_fa_diamond,
+                            touch_dispatched=_fa_touch_disp,
+                            touch_error=_fa_touch_err,
+                            action_cooldown_suppressed=_fa_cd_sup,
+                            expected_cost=_fa_exp_c,
+                            remaining_slots=_pre_batch_rem_slots,
+                        )
+                    )
             stats.actions_lost += len(batch)
             _notify_fail_fn = getattr(policy, "notify_action_result", None)
             if callable(_notify_fail_fn):
@@ -2825,6 +3237,31 @@ def battle_decision_loop(
                     _skill_last_sent_tick.pop(ret_name, None)
                     _skill_repeat_streak.pop(ret_name, None)
                     _skill_cooldown_until_tick.pop(ret_name, None)
+                if eff_cooldown_gate is not None:
+                    eff_cooldown_gate.record_action_executed(act)
+                _ch_ok_ret = getattr(channel, "last_action_execution", None)
+                _ret_diamond = (
+                    _ch_ok_ret.get("diamond_detect_reason")
+                    if isinstance(_ch_ok_ret, dict)
+                    and str(_ch_ok_ret.get("action_type") or "") == atype
+                    else "retreat_confirmed"
+                )
+                _emit_exec_record(
+                    _build_exec_record(
+                        act,
+                        tick_idx=stats.ticks,
+                        t_ms=state.get("t_ms"),
+                        success=True,
+                        pre_costs=_pre_batch_costs,
+                        post_costs=_pre_batch_costs,
+                        blocked_by_cost_or_limit=False,
+                        diamond_detect_reason=_ret_diamond,
+                        touch_dispatched=True,
+                        touch_error=None,
+                        action_cooldown_suppressed=False,
+                        remaining_slots=_pre_batch_rem_slots,
+                    )
+                )
             elif atype in ("Deploy", "DeployToken", "DeploySummon"):
                 dep_name = str(act.get("name") or "")
                 dep_v9 = str(act.get("v9_kind") or "").strip().lower()
@@ -2857,6 +3294,7 @@ def battle_decision_loop(
                     "potential_cost_tolerance": pot_tol,
                     "disable_natural_cost_regen": meta_disable_regen,
                     "cost_regen_scale": meta_regen_scale,
+                    "pre_remaining_slots": _pre_batch_rem_slots,
                 }
                 if cost_by_name is not None and dep_name in cost_by_name:
                     pend["expected_cost"] = cost_by_name[dep_name]
@@ -2884,6 +3322,101 @@ def battle_decision_loop(
                 if _last_hand_bar_snap is not None:
                     pend["pre_hand_snap"] = _last_hand_bar_snap
                 pending_deploy = pend
+
+                _, _, _, _dep_is_virt = extract_action_cooldown_key(act)
+                _dep_exp_cost = _opt_real_cost(pend.get("expected_cost"))
+                _dep_slot_cost = _valid_int_val(act.get("slot_cost"))
+                if _dep_slot_cost is None:
+                    _dep_slot_cost = 0 if _dep_is_virt else 1
+                _dep_cost_blk = (
+                    _pre_batch_costs is not None
+                    and _dep_exp_cost is not None
+                    and _pre_batch_costs + 1e-6 < _dep_exp_cost
+                )
+                _dep_lim_blk = (
+                    _dep_slot_cost >= 1
+                    and _pre_batch_rem_slots is not None
+                    and _pre_batch_rem_slots <= 0
+                )
+                _dep_pre_blk = bool(_dep_cost_blk or _dep_lim_blk)
+                _ch_ok_dep = getattr(channel, "last_action_execution", None)
+                _dep_diamond = (
+                    _ch_ok_dep.get("diamond_detect_reason")
+                    if isinstance(_ch_ok_dep, dict)
+                    and str(_ch_ok_dep.get("action_type") or "") == atype
+                    else "confirmed"
+                )
+                _dep_touch_disp = (
+                    bool(_ch_ok_dep.get("touch_dispatched", True))
+                    if isinstance(_ch_ok_dep, dict)
+                    and str(_ch_ok_dep.get("action_type") or "") == atype
+                    else True
+                )
+                _can_defer_verify = bool(
+                    (
+                        cfg.verify_deploy_dp
+                        and _opt_real_cost(pend.get("prev_costs")) is not None
+                        and isinstance(pend.get("prev_t_ms"), numbers.Integral)
+                        and not isinstance(pend.get("prev_t_ms"), bool)
+                    )
+                    or (
+                        hand_bar_recognizer is not None
+                        and hasattr(hand_bar_recognizer, "verify_operator_left_hand")
+                    )
+                )
+                if _can_defer_verify:
+                    pending_exec_record = _emit_exec_record(
+                        _build_exec_record(
+                            act,
+                            tick_idx=stats.ticks,
+                            t_ms=state.get("t_ms"),
+                            success=True,
+                            pre_costs=_pre_batch_costs,
+                            post_costs=None,
+                            blocked_by_cost_or_limit=_dep_pre_blk,
+                            diamond_detect_reason=_dep_diamond,
+                            touch_dispatched=_dep_touch_disp,
+                            touch_error=None,
+                            action_cooldown_suppressed=False,
+                            expected_cost=_dep_exp_cost,
+                            remaining_slots=_pre_batch_rem_slots,
+                        ),
+                        defer_callback=True,
+                    )
+                else:
+                    _est_post = (
+                        max(0.0, _pre_batch_costs - _dep_exp_cost)
+                        if (
+                            _pre_batch_costs is not None
+                            and _dep_exp_cost is not None
+                            and not _dep_pre_blk
+                        )
+                        else None
+                    )
+                    if eff_cooldown_gate is not None and not _dep_pre_blk:
+                        eff_cooldown_gate.record_action_executed(act)
+                    _emit_exec_record(
+                        _build_exec_record(
+                            act,
+                            tick_idx=stats.ticks,
+                            t_ms=state.get("t_ms"),
+                            success=not _dep_pre_blk,
+                            pre_costs=_pre_batch_costs,
+                            post_costs=_est_post,
+                            blocked_by_cost_or_limit=_dep_pre_blk,
+                            diamond_detect_reason=(
+                                "cost_or_block_changed"
+                                if _dep_pre_blk
+                                else _dep_diamond
+                            ),
+                            touch_dispatched=_dep_touch_disp,
+                            touch_error=None,
+                            action_cooldown_suppressed=False,
+                            expected_cost=_dep_exp_cost,
+                            remaining_slots=_pre_batch_rem_slots,
+                        )
+                    )
+                    pending_exec_record = None
         if pending_deploy is None:
             _notify_ok_fn = getattr(policy, "notify_action_result", None)
             if callable(_notify_ok_fn):
@@ -2892,6 +3425,9 @@ def battle_decision_loop(
         prev_tick_sent_action = True
     else:
         stats.terminal_cause = "stream_end"
+    if pending_exec_record is not None and on_action_execution is not None:
+        with contextlib.suppress(Exception):
+            on_action_execution(dict(pending_exec_record))
     stats.idle_restarts = max(0, channel.opens - 1)
     return stats
 
@@ -4467,6 +5003,7 @@ class LoopRunner:
                 if res_wh is not None:
                     channel_kwargs["device_width"] = res_wh[0]
                     channel_kwargs["device_height"] = res_wh[1]
+            channel_kwargs["enable_action_cooldown"] = cfg.enable_action_cooldown
         channel = make_channel(
             cfg.channel_mode,
             self._driver,
@@ -4630,6 +5167,9 @@ class LoopRunner:
             on_tick=None if use_pure_visual_hb else sentry.poll,
             stage_meta=stage_meta or None,
             skill_ready_detector=skill_ready_detector,
+            on_action_execution=lambda exec_rec: rec(
+                "ActionExecution", record=exec_rec
+            ),
         )
         print(
             f"{tag} 闭环收尾 cause={stats.terminal_cause} 采状态拍={stats.ticks} "
@@ -4819,6 +5359,7 @@ class LoopRunner:
             "prts_detected": prts_seen,
             # 模型闭环附加段：实际下发动作序列 + 闭环统计（结果 JSON 同口径）
             "model_actions": stats.model_actions,
+            "action_execution_records": stats.action_execution_records,
             "model_loop": {
                 "terminal_cause": stats.terminal_cause,
                 "observed_terminal_result": stats.terminal_result,
@@ -4834,6 +5375,7 @@ class LoopRunner:
                 "no_state_max_streak": stats.no_state_max_streak,
                 "battle_started": stats.battle_started,
                 "actions_lost": stats.actions_lost,
+                "cooldown_suppressed": stats.cooldown_suppressed,
                 "total_proxy": stage.total_proxy,
             },
             "shot_files": None,
@@ -4842,6 +5384,12 @@ class LoopRunner:
             "settled_back_to_briefing": settled,
             "shots_dropped_black": logger.shots_dropped_black,
         }
+        ep_attr = attribute_episode_failure(
+            episode,
+            action_records=stats.action_execution_records,
+            events=records,
+        )
+        episode["attribution"] = ep_attr.to_dict()
         ep_path = self._writer.write_episode(run_dir, episode)
         summary.update(
             ok=True,
@@ -4860,6 +5408,9 @@ class LoopRunner:
             idle_restarts=stats.idle_restarts,
             battle_started=stats.battle_started,
             actions_lost=stats.actions_lost,
+            cooldown_suppressed=stats.cooldown_suppressed,
+            attribution_category=ep_attr.category,
+            attribution_subreason=ep_attr.subreason,
             blockers_dismissed=len(sentry.events()),
             settled=settled,
         )

@@ -2051,3 +2051,125 @@ def test_pure_visual_tick_stream_zero_maa_calls_and_lazy_fft_observer(
     assert pv_stream_called["n"] == 1
     # 编队壳启动时 True，进入纯视觉战斗闭环前立即置 False 暂停后台竞争截屏
     assert logger_active_history[:2] == [True, False]
+
+
+def test_loop_cooldown_gate_deferred_confirm_virtual_slot_and_attribution() -> None:
+    """集成校验：loop_runner 延迟扣费确认记账、冷却抑制、7 字段落盘与 4 路归因。"""
+    from ark_core.evaluation.attribution import (
+        STANDARD_EVIDENCE_FIELDS,
+        attribute_episode_failure,
+    )
+
+    now = {"t": 10.0}
+
+    def _clk() -> float:
+        return now["t"]
+
+    ch = _FakeChannel()
+    crate_a = {
+        "type": "DeployToken",
+        "id": "trap_001_crate",
+        "name": "障碍物",
+        "location": [3, 2],
+    }
+    crate_b = {
+        "type": "DeployToken",
+        "id": "trap_001_crate",
+        "name": "障碍物",
+        "location": [4, 2],
+    }
+    policy = _FakePolicy(
+        [
+            dict(_DEPLOY),  # 拍 1 (costs=8): 费用不足幽灵部署 -> 下一拍回滚，不记冷却
+            dict(_DEPLOY),  # 拍 2 (costs=20): 立即允许重部署并真实扣费至 10
+            dict(crate_a),  # 拍 3 (costs=10): 部署箱子于 [3, 2]，下拍确认扣费至 5
+            dict(crate_a),  # 拍 4 (0.2s 后): 同格箱子 [3, 2] 必须被冷却拦截！
+            dict(crate_b),  # 拍 5 (0.4s 后): 跨格箱子 [4, 2] 必须放行，下拍扣费至 1
+        ]
+    )
+
+    # 使用可控样本生成器推进时钟，验证真实扣费确认后才记冷却
+    def _sample_gen() -> Iterable[TickSample]:
+        yield TickSample(_state(in_battle=True, costs=8, t_ms=1000))
+        now["t"] = 10.2
+        yield TickSample(_state(costs=20, t_ms=1200))  # 拍1未扣费 -> 回滚
+        now["t"] = 10.4
+        yield TickSample(_state(costs=10, t_ms=1400))  # 拍2扣费至10 -> 记录冷却
+        now["t"] = 10.6
+        yield TickSample(_state(costs=5, t_ms=1600))   # 拍3箱子扣费至5 -> 记[3,2]冷却
+        now["t"] = 10.8
+        yield TickSample(_state(costs=6, t_ms=1800))   # 拍5跨格投放[4,2]
+        now["t"] = 11.0
+        yield TickSample(_state(costs=1, t_ms=2000))   # 拍5箱子扣费至1确认
+
+    emitted_events: list[dict[str, Any]] = []
+    cfg = _cfg(
+        freeze_ticks=0,
+        enable_action_cooldown=True,
+        min_deploy_cooldown_s=1.0,
+        min_retreat_cooldown_s=1.5,
+    )
+    stats = battle_decision_loop(
+        channel=ch,
+        policy=policy,
+        tick_samples=_sample_gen(),
+        cfg=cfg,
+        squad_names=list(_SQUAD),
+        clock=_clk,
+        stage_meta={
+            "cost_by_name": {"芬": 10},
+            "stage_tokens": [
+                {"id": "trap_001_crate", "name": "障碍物", "cost": 5, "count": 3}
+            ],
+        },
+        on_action_execution=emitted_events.append,
+    )
+    assert stats.unverified_deploys_reverted == 1
+    assert stats.cooldown_suppressed == 1
+    assert stats.actions_sent == 3  # 拍2(芬) + 拍3(crate_a) + 拍5(crate_b)
+    assert ch.pushes == [
+        [_DEPLOY],
+        [_DEPLOY],
+        [crate_a],
+        [crate_b],
+    ]
+    assert len(stats.action_execution_records) == 5
+    for rec in stats.action_execution_records:
+        for f in STANDARD_EVIDENCE_FIELDS:
+            assert f in rec
+    # 拍1幽灵回滚记录
+    r0 = stats.action_execution_records[0]
+    assert r0["reverted_ghost_deploy"] is True
+    assert r0["blocked_by_cost_or_limit"] is True
+    assert r0["diamond_detect_reason"] == "cost_or_block_changed"
+    assert r0["post_action_costs"] == 20.0
+    # 拍2成功记录
+    r1 = stats.action_execution_records[1]
+    assert r1["success"] is True and r1["post_action_costs"] == 10.0
+    # 拍4同格冷却抑制记录
+    r3 = stats.action_execution_records[3]
+    assert r3["action_cooldown_suppressed"] is True
+    assert r3["touch_dispatched"] is False
+    assert r3["diamond_detect_reason"] == "action_cooldown_suppressed"
+    # 拍5跨格投放成功确认记录
+    r4 = stats.action_execution_records[4]
+    assert r4["success"] is True and r4["post_action_costs"] == 1.0
+    # 回调事件均已触发
+    assert len(emitted_events) == 5
+
+    # 归因器应把本局归因至 brain（费用阻塞+冷却抑制），而非 hand
+    attr = attribute_episode_failure(
+        {
+            "battle_result": "lost",
+            "fail_stage": "done",
+            "model_loop": {
+                "terminal_cause": "out_of_battle",
+                "actions_sent": stats.actions_sent,
+            },
+        },
+        action_records=stats.action_execution_records,
+    )
+    assert attr.category == "brain"
+    assert attr.action_counts["hand"] == 0
+    assert attr.action_counts["cooldown_suppressed"] == 1
+

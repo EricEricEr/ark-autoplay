@@ -17,6 +17,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from ark_core.protocol.action_cooldown import (
+    ActionCooldownGate,
+    extract_action_cooldown_key,
+)
+
 from bridge.battle_state import (
     DIRECTIONAL_TOKEN_IDS,
     FREE_SLOT_BEHAVIORS,
@@ -59,6 +64,12 @@ def assert_non_official_package(package_name: str | None) -> None:
         f"{FORBIDDEN_OFFICIAL_PACKAGE}."
     ):
         raise ValueError(f"安全拦截：严禁触碰官方客户端 {FORBIDDEN_OFFICIAL_PACKAGE}")
+
+
+def _valid_real(val: Any) -> float | None:
+    if isinstance(val, numbers.Real) and not isinstance(val, bool):
+        return float(val)
+    return None
 
 
 def _valid_pos_int(val: Any) -> int | None:
@@ -364,6 +375,9 @@ class PurePythonActionChannel:
         enable_hand_scroll: bool = True,
         reset_hand_scroll_after_deploy: bool = True,
         hand_scroll_min_visible_width_720p: float = 52.0,
+        cooldown_gate: ActionCooldownGate | None = None,
+        enable_action_cooldown: bool = True,
+        defer_cooldown_record: bool = False,
     ) -> None:
         drv_cfg = getattr(driver, "_cfg", None) if driver is not None else None
         cfg_dict = drv_cfg if isinstance(drv_cfg, dict) else {}
@@ -454,6 +468,42 @@ class PurePythonActionChannel:
         self.panel_identity_swaps: list[dict[str, Any]] = []
         self.last_deploy_reject_reason: str | None = None
         self.last_deploy_reject_tile: tuple[int, int] | None = None
+        self._cooldown_gate: ActionCooldownGate | None = (
+            cooldown_gate
+            if cooldown_gate is not None
+            else (ActionCooldownGate() if enable_action_cooldown else None)
+        )
+        self._defer_cooldown_record: bool = bool(defer_cooldown_record)
+        self._context_costs: float | None = None
+        self._context_remaining_slots: int | None = None
+        self._context_blocked_tiles: set[tuple[int, int]] = set()
+        self._context_occupied_tiles: set[tuple[int, int]] = set()
+        self.last_action_execution: dict[str, Any] | None = None
+        self.action_execution_records: list[dict[str, Any]] = []
+
+    @property
+    def cooldown_gate(self) -> ActionCooldownGate | None:
+        """当前通道绑定的执行层冷却节流门控。"""
+        return self._cooldown_gate
+
+    def set_cooldown_gate(
+        self,
+        cooldown_gate: ActionCooldownGate | None,
+        *,
+        defer_cooldown_record: bool | None = None,
+    ) -> None:
+        """绑定或替换冷却节流门控（可选切换是否由外层循环延迟确认记账）。"""
+        self._cooldown_gate = cooldown_gate
+        if defer_cooldown_record is not None:
+            self._defer_cooldown_record = bool(defer_cooldown_record)
+
+    def _record_execution_evidence(self, record: dict[str, Any]) -> dict[str, Any]:
+        snap = dict(record)
+        self.last_action_execution = snap
+        self.action_execution_records.append(snap)
+        if len(self.action_execution_records) > 2000:
+            self.action_execution_records = self.action_execution_records[-2000:]
+        return snap
 
     def attach_hand_bar_recognizer(self, recognizer: Any | None) -> None:
         """挂载运行期视觉手牌识别器，启用同费干员部署面板实名核验与无损自纠。"""
@@ -654,6 +704,30 @@ class PurePythonActionChannel:
             self._context_in_speedup = bool(synth_state["in_speedup"])
         if "paused" in synth_state:
             self._paused_hint = bool(synth_state["paused"])
+        self._context_costs = _valid_real(synth_state.get("costs"))
+        self._context_remaining_slots = _valid_int(synth_state.get("remaining_slots"))
+        blocked_set: set[tuple[int, int]] = set()
+        raw_blocked = synth_state.get("blocked_tiles")
+        if isinstance(raw_blocked, (list, tuple)):
+            for item in raw_blocked:
+                if isinstance(item, (list, tuple)) and len(item) >= 2:
+                    bc = _valid_int(item[0])
+                    br = _valid_int(item[1])
+                    if bc is not None and br is not None:
+                        blocked_set.add((bc, br))
+        self._context_blocked_tiles = blocked_set
+        occupied_set: set[tuple[int, int]] = set()
+        for pool in (
+            self._context_deployed,
+            self._context_deployed_tokens,
+            self._context_deployed_summons,
+        ):
+            for ent in pool:
+                er = _valid_int(ent.get("row"))
+                ec = _valid_int(ent.get("col"))
+                if er is not None and ec is not None:
+                    occupied_set.add((er, ec))
+        self._context_occupied_tiles = occupied_set
 
     def open_stage(self) -> int:
         """满足 `SingleStepChannel` 协议，无 MAA 任务链开链开销。"""
@@ -964,6 +1038,7 @@ class PurePythonActionChannel:
         return True, True
 
     def _execute_deploy(self, act: dict[str, Any]) -> bool:
+        atype = str(act.get("type") or "Deploy")
         op_name = str(
             act.get("name")
             or act.get("token_id")
@@ -972,17 +1047,112 @@ class PurePythonActionChannel:
             or ""
         )
         parsed = _parse_action_coords(act)
+        pre_costs = self._context_costs
+        rem_slots = self._context_remaining_slots
+        _, cd_slot_key, cd_cell_idx, cd_is_virtual = extract_action_cooldown_key(act)
+        if not cd_slot_key and op_name:
+            cd_slot_key = op_name
         if not op_name or parsed is None:
+            self._record_execution_evidence(
+                {
+                    "action_type": atype,
+                    "operator_name": op_name,
+                    "slot_key": cd_slot_key,
+                    "location": None,
+                    "success": False,
+                    "is_virtual_slot": cd_is_virtual,
+                    "pre_action_costs": pre_costs,
+                    "post_action_costs": pre_costs,
+                    "blocked_by_cost_or_limit": False,
+                    "diamond_detect_reason": "invalid_deploy_args",
+                    "touch_dispatched": False,
+                    "touch_error": None,
+                    "action_cooldown_suppressed": False,
+                    "remaining_slots": rem_slots,
+                }
+            )
             return False
         row, col = parsed
+        loc_list = [int(col), int(row)]
 
         slot_idx, card_xy, total_cards, src_kind, matched_card = (
             self._find_hand_slot_and_rect_with_meta(op_name, action=act)
         )
+        is_virtual = cd_is_virtual or src_kind in ("stage_token", "summon_card")
+        if cd_cell_idx is None:
+            cd_cell_idx = (int(row), int(col))
+
+        exp_cost = _valid_real(act.get("cost"))
+        if exp_cost is None and matched_card is not None:
+            exp_cost = _valid_real(matched_card.get("cost"))
+        eff_slot_cost = _valid_int(act.get("slot_cost"))
+        if eff_slot_cost is None and matched_card is not None:
+            eff_slot_cost = _valid_int(matched_card.get("slot_cost"))
+        if eff_slot_cost is None:
+            eff_slot_cost = 0 if is_virtual else 1
+        cost_blocked = (
+            pre_costs is not None
+            and exp_cost is not None
+            and pre_costs + 1e-6 < exp_cost
+        )
+        limit_blocked = (
+            eff_slot_cost >= 1 and rem_slots is not None and rem_slots <= 0
+        )
+        pre_blocked = bool(cost_blocked or limit_blocked)
+
+        if self._cooldown_gate is not None and self._cooldown_gate.is_suppressed(
+            atype,
+            cd_slot_key,
+            cell_idx=cd_cell_idx,
+            is_virtual_slot=is_virtual,
+            in_speedup=self._context_in_speedup,
+        ):
+            self.last_deploy_reject_reason = "action_cooldown_suppressed"
+            self.last_deploy_reject_tile = (int(col), int(row))
+            self._record_execution_evidence(
+                {
+                    "action_type": atype,
+                    "operator_name": op_name,
+                    "slot_key": cd_slot_key,
+                    "location": loc_list,
+                    "success": False,
+                    "is_virtual_slot": is_virtual,
+                    "pre_action_costs": pre_costs,
+                    "post_action_costs": pre_costs,
+                    "blocked_by_cost_or_limit": pre_blocked,
+                    "diamond_detect_reason": "action_cooldown_suppressed",
+                    "touch_dispatched": False,
+                    "touch_error": None,
+                    "action_cooldown_suppressed": True,
+                    "expected_cost": exp_cost,
+                    "remaining_slots": rem_slots,
+                }
+            )
+            return False
+
         valid_dir, choose_facing = self._resolve_deploy_choose_facing(
             act, src_kind, matched_card
         )
         if not valid_dir:
+            self._record_execution_evidence(
+                {
+                    "action_type": atype,
+                    "operator_name": op_name,
+                    "slot_key": cd_slot_key,
+                    "location": loc_list,
+                    "success": False,
+                    "is_virtual_slot": is_virtual,
+                    "pre_action_costs": pre_costs,
+                    "post_action_costs": pre_costs,
+                    "blocked_by_cost_or_limit": pre_blocked,
+                    "diamond_detect_reason": "missing_direction",
+                    "touch_dispatched": False,
+                    "touch_error": None,
+                    "action_cooldown_suppressed": False,
+                    "expected_cost": exp_cost,
+                    "remaining_slots": rem_slots,
+                }
+            )
             return False
 
         if slot_idx is None:
@@ -992,6 +1162,25 @@ class PurePythonActionChannel:
                 card_xy = _extract_rect_center(act.get("rect"))
             else:
                 _LOG.warning("PurePythonActionChannel: 手牌中未找到目标卡 %r", op_name)
+                self._record_execution_evidence(
+                    {
+                        "action_type": atype,
+                        "operator_name": op_name,
+                        "slot_key": cd_slot_key,
+                        "location": loc_list,
+                        "success": False,
+                        "is_virtual_slot": is_virtual,
+                        "pre_action_costs": pre_costs,
+                        "post_action_costs": pre_costs,
+                        "blocked_by_cost_or_limit": pre_blocked,
+                        "diamond_detect_reason": "card_not_in_hand",
+                        "touch_dispatched": False,
+                        "touch_error": None,
+                        "action_cooldown_suppressed": False,
+                        "expected_cost": exp_cost,
+                        "remaining_slots": rem_slots,
+                    }
+                )
                 return False
 
         self.last_deploy_reject_reason = None
@@ -1015,6 +1204,25 @@ class PurePythonActionChannel:
                 )
                 self.last_deploy_reject_reason = "offscreen_tile_rejected"
                 self.last_deploy_reject_tile = (int(col), int(row))
+                self._record_execution_evidence(
+                    {
+                        "action_type": atype,
+                        "operator_name": op_name,
+                        "slot_key": cd_slot_key,
+                        "location": loc_list,
+                        "success": False,
+                        "is_virtual_slot": is_virtual,
+                        "pre_action_costs": pre_costs,
+                        "post_action_costs": pre_costs,
+                        "blocked_by_cost_or_limit": pre_blocked,
+                        "diamond_detect_reason": "offscreen_tile_rejected",
+                        "touch_dispatched": False,
+                        "touch_error": None,
+                        "action_cooldown_suppressed": False,
+                        "expected_cost": exp_cost,
+                        "remaining_slots": rem_slots,
+                    }
+                )
                 return False
         except Exception:  # noqa: BLE001
             pass
@@ -1031,6 +1239,8 @@ class PurePythonActionChannel:
 
         n_cards = max(int(total_cards or 0), int(slot_idx) + 1, 1)
         scrolled_this_deploy = False
+        touch_dispatched = False
+        touch_error: str | None = None
         if card_xy is None:
             vis_rect = compute_hand_slot_rect_720p(
                 slot_idx,
@@ -1058,7 +1268,31 @@ class PurePythonActionChannel:
                 unscrolled_x1 = HAND_BAR_RIGHT_X_720P - (int(slot_idx) + 1) * step
                 desired_offset = 36.0 - unscrolled_x1 if unscrolled_x1 < 36.0 else 0.0
                 prev_off = self._hand_scroll_offset_720p
-                self.scroll_hand_bar_720p(desired_offset, total_cards=n_cards)
+                try:
+                    touch_dispatched = True
+                    self.scroll_hand_bar_720p(desired_offset, total_cards=n_cards)
+                except Exception as exc:  # noqa: BLE001
+                    touch_error = f"{type(exc).__name__}: {exc}"
+                    self._record_execution_evidence(
+                        {
+                            "action_type": atype,
+                            "operator_name": op_name,
+                            "slot_key": cd_slot_key,
+                            "location": loc_list,
+                            "success": False,
+                            "is_virtual_slot": is_virtual,
+                            "pre_action_costs": pre_costs,
+                            "post_action_costs": pre_costs,
+                            "blocked_by_cost_or_limit": pre_blocked,
+                            "diamond_detect_reason": "touch_error",
+                            "touch_dispatched": True,
+                            "touch_error": touch_error,
+                            "action_cooldown_suppressed": False,
+                            "expected_cost": exp_cost,
+                            "remaining_slots": rem_slots,
+                        }
+                    )
+                    return False
                 scrolled_this_deploy = (
                     abs(self._hand_scroll_offset_720p - prev_off) >= 1.0
                 )
@@ -1176,6 +1410,7 @@ class PurePythonActionChannel:
                 }
                 if v_fn is not None:
                     deploy_kwargs["verify_panel_fn"] = v_fn
+                touch_dispatched = True
                 res = ctrl.deploy_operator_pure(
                     cur_slot_idx,
                     row,
@@ -1225,18 +1460,70 @@ class PurePythonActionChannel:
                 cur_card_xy = corrected.center_xy_720p
             if swap_events and isinstance(res, dict):
                 res["panel_identity_swaps"] = swap_events
+        except Exception as exc:  # noqa: BLE001
+            touch_error = f"{type(exc).__name__}: {exc}"
+            self.last_deploy_reject_reason = "touch_error"
+            self.last_deploy_reject_tile = (int(col), int(row))
+            self._record_execution_evidence(
+                {
+                    "action_type": atype,
+                    "operator_name": op_name,
+                    "slot_key": cd_slot_key,
+                    "location": loc_list,
+                    "success": False,
+                    "is_virtual_slot": is_virtual,
+                    "pre_action_costs": pre_costs,
+                    "post_action_costs": pre_costs,
+                    "blocked_by_cost_or_limit": pre_blocked,
+                    "diamond_detect_reason": "touch_error",
+                    "touch_dispatched": touch_dispatched,
+                    "touch_error": touch_error,
+                    "action_cooldown_suppressed": False,
+                    "expected_cost": exp_cost,
+                    "remaining_slots": rem_slots,
+                }
+            )
+            return False
         finally:
             if (
                 self._hand_scroll_offset_720p > 1e-3
                 and self._reset_hand_scroll_after_deploy
                 and (scrolled_this_deploy or self._enable_hand_scroll)
             ):
-                self.reset_hand_scroll(total_cards=n_cards)
+                with contextlib.suppress(Exception):
+                    self.reset_hand_scroll(total_cards=n_cards)
         if res.get("aborted"):
-            self.last_deploy_reject_reason = str(
-                res.get("diamond_source") or "missing_aborted"
-            )
+            raw_reject_reason = str(res.get("diamond_source") or "missing_aborted")
+            self.last_deploy_reject_reason = raw_reject_reason
             self.last_deploy_reject_tile = (int(col), int(row))
+            tile_blocked_hint = (
+                (int(row), int(col)) in self._context_occupied_tiles
+                or (int(col), int(row)) in self._context_blocked_tiles
+            )
+            eff_diamond_reason = raw_reject_reason
+            if raw_reject_reason == "missing_aborted" and (
+                pre_blocked or tile_blocked_hint
+            ):
+                eff_diamond_reason = "cost_or_block_changed"
+            self._record_execution_evidence(
+                {
+                    "action_type": atype,
+                    "operator_name": op_name,
+                    "slot_key": cd_slot_key,
+                    "location": loc_list,
+                    "success": False,
+                    "is_virtual_slot": is_virtual,
+                    "pre_action_costs": pre_costs,
+                    "post_action_costs": pre_costs,
+                    "blocked_by_cost_or_limit": pre_blocked,
+                    "diamond_detect_reason": eff_diamond_reason,
+                    "touch_dispatched": touch_dispatched,
+                    "touch_error": None,
+                    "action_cooldown_suppressed": False,
+                    "expected_cost": exp_cost,
+                    "remaining_slots": rem_slots,
+                }
+            )
             return False
 
         atype = str(act.get("type") or "")
@@ -1301,6 +1588,43 @@ class PurePythonActionChannel:
             self._context_hand = [
                 h for h in self._context_hand if str(h.get("name") or "") != op_name
             ]
+        est_post_costs = (
+            max(0.0, pre_costs - exp_cost)
+            if (pre_costs is not None and exp_cost is not None and not pre_blocked)
+            else None
+        )
+        if (
+            self._cooldown_gate is not None
+            and not self._defer_cooldown_record
+            and not pre_blocked
+        ):
+            self._cooldown_gate.record_executed(
+                atype,
+                cd_slot_key,
+                cell_idx=cd_cell_idx,
+                is_virtual_slot=is_virtual,
+            )
+        self._record_execution_evidence(
+            {
+                "action_type": atype,
+                "operator_name": op_name,
+                "slot_key": cd_slot_key,
+                "location": loc_list,
+                "success": True,
+                "is_virtual_slot": is_virtual,
+                "pre_action_costs": pre_costs,
+                "post_action_costs": est_post_costs,
+                "blocked_by_cost_or_limit": pre_blocked,
+                "diamond_detect_reason": str(
+                    res.get("diamond_source") or "confirmed"
+                ),
+                "touch_dispatched": touch_dispatched,
+                "touch_error": None,
+                "action_cooldown_suppressed": False,
+                "expected_cost": exp_cost,
+                "remaining_slots": rem_slots,
+            }
+        )
         return True
 
     def _remove_retreated_entity(
@@ -1394,57 +1718,171 @@ class PurePythonActionChannel:
     def _execute_skill_or_retreat(
         self, act: dict[str, Any], *, is_retreat: bool
     ) -> bool:
+        atype = str(act.get("type") or ("Retreat" if is_retreat else "Skill"))
         op_name = str(act.get("name") or act.get("id") or "")
         explicit_rc = _parse_action_coords(act)
         parsed = explicit_rc
         if parsed is None:
             parsed = self._find_deployed_rc(op_name, action=act)
+        pre_costs = self._context_costs
+        rem_slots = self._context_remaining_slots
+        _, cd_slot_key, cd_cell_idx, cd_is_virtual = extract_action_cooldown_key(act)
+        if not cd_slot_key and op_name:
+            cd_slot_key = op_name
+        if cd_cell_idx is None and parsed is not None:
+            cd_cell_idx = (int(parsed[0]), int(parsed[1]))
+
+        if (
+            is_retreat
+            and self._cooldown_gate is not None
+            and self._cooldown_gate.is_suppressed(
+                atype,
+                cd_slot_key,
+                cell_idx=cd_cell_idx,
+                is_virtual_slot=cd_is_virtual,
+                in_speedup=self._context_in_speedup,
+            )
+        ):
+                self._record_execution_evidence(
+                    {
+                        "action_type": atype,
+                        "operator_name": op_name,
+                        "slot_key": cd_slot_key,
+                        "location": [int(parsed[1]), int(parsed[0])]
+                        if parsed is not None
+                        else None,
+                        "success": False,
+                        "is_virtual_slot": cd_is_virtual,
+                        "pre_action_costs": pre_costs,
+                        "post_action_costs": pre_costs,
+                        "blocked_by_cost_or_limit": False,
+                        "diamond_detect_reason": "action_cooldown_suppressed",
+                        "touch_dispatched": False,
+                        "touch_error": None,
+                        "action_cooldown_suppressed": True,
+                        "remaining_slots": rem_slots,
+                    }
+                )
+                return False
+
         if parsed is None:
+            if is_retreat:
+                self._record_execution_evidence(
+                    {
+                        "action_type": atype,
+                        "operator_name": op_name,
+                        "slot_key": cd_slot_key,
+                        "location": None,
+                        "success": False,
+                        "is_virtual_slot": cd_is_virtual,
+                        "pre_action_costs": pre_costs,
+                        "post_action_costs": pre_costs,
+                        "blocked_by_cost_or_limit": False,
+                        "diamond_detect_reason": "target_not_deployed",
+                        "touch_dispatched": False,
+                        "touch_error": None,
+                        "action_cooldown_suppressed": False,
+                        "remaining_slots": rem_slots,
+                    }
+                )
             return False
         row, col = parsed
+        loc_list = [int(col), int(row)]
         ctrl = self._ensure_controller()
         proj = self._ensure_projector()
         tile_xy = self._project_tile_720p(proj, row, col, side=False)
-        if hasattr(proj, "skill_button_pixel") and hasattr(
-            proj, "retreat_button_pixel"
-        ):
-            proj720 = (
-                proj.scale_to_resolution(1280, 720)
-                if hasattr(proj, "scale_to_resolution")
-                else proj
-            )
-            has_multi = bool(act.get("has_multi_stages", self._has_multi_stages))
-            btn_xy = (
-                proj720.retreat_button_pixel(has_multi_stages=has_multi)
-                if is_retreat
-                else proj720.skill_button_pixel(has_multi_stages=has_multi)
-            )
-            ctrl.tap_logical(tile_xy[0], tile_xy[1])
-            sleep_fn = getattr(ctrl, "_sleep", None)
-            if callable(sleep_fn):
-                sleep_fn(0.08)
-            ctrl.tap_logical(btn_xy[0], btn_xy[1])
-            if is_retreat:
-                self._remove_retreated_entity(
-                    act,
-                    op_name,
-                    row,
-                    col,
-                    has_explicit_coords=explicit_rc is not None,
+        touch_dispatched = False
+        try:
+            if hasattr(proj, "skill_button_pixel") and hasattr(
+                proj, "retreat_button_pixel"
+            ):
+                proj720 = (
+                    proj.scale_to_resolution(1280, 720)
+                    if hasattr(proj, "scale_to_resolution")
+                    else proj
                 )
-            return True
+                has_multi = bool(act.get("has_multi_stages", self._has_multi_stages))
+                btn_xy = (
+                    proj720.retreat_button_pixel(has_multi_stages=has_multi)
+                    if is_retreat
+                    else proj720.skill_button_pixel(has_multi_stages=has_multi)
+                )
+                touch_dispatched = True
+                ctrl.tap_logical(tile_xy[0], tile_xy[1])
+                sleep_fn = getattr(ctrl, "_sleep", None)
+                if callable(sleep_fn):
+                    sleep_fn(0.08)
+                ctrl.tap_logical(btn_xy[0], btn_xy[1])
+                if is_retreat:
+                    self._remove_retreated_entity(
+                        act,
+                        op_name,
+                        row,
+                        col,
+                        has_explicit_coords=explicit_rc is not None,
+                    )
+            else:
+                touch_dispatched = True
+                if is_retreat:
+                    ctrl.retreat_operator(tile_xy)
+                    self._remove_retreated_entity(
+                        act,
+                        op_name,
+                        row,
+                        col,
+                        has_explicit_coords=explicit_rc is not None,
+                    )
+                else:
+                    ctrl.activate_skill(tile_xy)
+        except Exception as exc:  # noqa: BLE001
+            touch_err = f"{type(exc).__name__}: {exc}"
+            if is_retreat:
+                self._record_execution_evidence(
+                    {
+                        "action_type": atype,
+                        "operator_name": op_name,
+                        "slot_key": cd_slot_key,
+                        "location": loc_list,
+                        "success": False,
+                        "is_virtual_slot": cd_is_virtual,
+                        "pre_action_costs": pre_costs,
+                        "post_action_costs": pre_costs,
+                        "blocked_by_cost_or_limit": False,
+                        "diamond_detect_reason": "touch_error",
+                        "touch_dispatched": touch_dispatched,
+                        "touch_error": touch_err,
+                        "action_cooldown_suppressed": False,
+                        "remaining_slots": rem_slots,
+                    }
+                )
+            return False
 
         if is_retreat:
-            ctrl.retreat_operator(tile_xy)
-            self._remove_retreated_entity(
-                act,
-                op_name,
-                row,
-                col,
-                has_explicit_coords=explicit_rc is not None,
+            if self._cooldown_gate is not None and not self._defer_cooldown_record:
+                self._cooldown_gate.record_executed(
+                    atype,
+                    cd_slot_key,
+                    cell_idx=cd_cell_idx,
+                    is_virtual_slot=cd_is_virtual,
+                )
+            self._record_execution_evidence(
+                {
+                    "action_type": atype,
+                    "operator_name": op_name,
+                    "slot_key": cd_slot_key,
+                    "location": loc_list,
+                    "success": True,
+                    "is_virtual_slot": cd_is_virtual,
+                    "pre_action_costs": pre_costs,
+                    "post_action_costs": pre_costs,
+                    "blocked_by_cost_or_limit": False,
+                    "diamond_detect_reason": "retreat_confirmed",
+                    "touch_dispatched": touch_dispatched,
+                    "touch_error": None,
+                    "action_cooldown_suppressed": False,
+                    "remaining_slots": rem_slots,
+                }
             )
-        else:
-            ctrl.activate_skill(tile_xy)
         return True
 
     def push_actions(self, actions: list[dict[str, Any]]) -> bool:

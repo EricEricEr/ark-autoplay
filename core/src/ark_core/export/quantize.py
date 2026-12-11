@@ -38,10 +38,12 @@ from ark_core.export.to_onnx import (
     UnifiedPolicyExportWrapper,
     UnifiedPolicyV10_4CausalExportWrapper,
     UnifiedPolicyV10_4ExportWrapper,
+    UnifiedPolicyV11CausalExportWrapper,
     build_ort_feed,
     compute_head_metrics,
     create_ort_session,
     data_dict_to_v10_4_wrapper_tuple,
+    data_dict_to_v11_wrapper_tuple,
     data_dict_to_wrapper_tuple,
     measure_ort_latency,
 )
@@ -437,8 +439,21 @@ def quantize_and_evaluate(
         q_inp_names = {str(i.name) for i in q_session.get_inputs()}
         explicit_act = "action_type" in q_inp_names
         causal_gather = "chosen_slot" in q_inp_names
-        is_v10_4 = "coarse_vis_grid" in q_inp_names
-        if is_v10_4:
+        is_v11 = ("cell_mech_extras" in q_inp_names) or ("range_route_cov" in q_inp_names)
+        is_v10_4 = (not is_v11) and ("coarse_vis_grid" in q_inp_names)
+        if is_v11:
+            eff_ml = (
+                int(eval_data["max_legal"])
+                if eval_data.get("max_legal") is not None
+                else int(getattr(policy, "eval_max_legal", 24))
+            )
+            wrapper = UnifiedPolicyV11CausalExportWrapper(
+                policy,
+                grid_hw=grid_hw,
+                max_legal=eff_ml,
+            ).eval()
+            inp_tuple = data_dict_to_v11_wrapper_tuple(eval_data)
+        elif is_v10_4:
             eff_ml = (
                 int(eval_data["max_legal"])
                 if eval_data.get("max_legal") is not None

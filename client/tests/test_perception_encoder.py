@@ -342,3 +342,23 @@ def test_capture_chain_native_size_and_controller_passthrough(tmp_path: Path) ->
     ctrl.stage45.roster = {"own_opers": []}
     ctrl.advise_for_stage("2-5", observed_failure=True)
     assert seen_kwargs.get("observed_failure") is True
+
+
+def test_scan_bottom_hand_bar_unpacks_tuples_and_breaks_at_empty_slot() -> None:
+    """手牌扫描必须解包冷却/召唤物二元组首元素，并在右对齐空槽处中断避免误扫左下底图。"""
+    from client.perception_encoder import _scan_bottom_hand_bar_slots
+
+    rng = np.random.default_rng(7)
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    # 槽位 0、1 放入冷色调高纹理假立绘（非冷却、非召唤物）
+    patch_r = rng.integers(50, 190, size=(114, 108, 3), dtype=np.uint8)
+    patch_r[..., 0] = np.clip(patch_r[..., 0] // 2, 20, 95)
+    frame[602:716, 1168:1276] = patch_r
+    frame[602:716, 1054:1162] = patch_r
+    # 槽位 2..7 保持全黑空槽，槽位 8 放入高纹理亮地板干扰
+    frame[602:716, 232:340] = patch_r
+
+    slots = _scan_bottom_hand_bar_slots(frame, max_slots=10)
+    assert [s["slot_index"] for s in slots] == [0, 1]
+    assert all(s["is_cooling"] is False for s in slots)
+    assert all(s["is_token"] is False for s in slots)

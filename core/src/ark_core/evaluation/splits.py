@@ -25,10 +25,51 @@ _ACT_RE = re.compile(r"^act[0-9a-z]+")
 _TOKEN_RE = re.compile(r"^(camp|wk|sub|pro|tr|a|rogue)")
 _CODE_MAIN_RE = re.compile(r"^(?:[SH])?(\d+)-\d+", re.IGNORECASE)
 _CODE_TR_HOLDOUT_RE = re.compile(r"^tr-(?:0?8|0?9|10)$", re.IGNORECASE)
-_LEVEL_HOLDOUT_RE = re.compile(r"(?:^|/)(?:main|sub|hard|tough)_(?:01|04)(?:[-_#]|$)")
+_TR_HOLDOUT_RE = re.compile(r"^tr_0?(?:8|9|10)(?:$|[-_#])")
+_LEVEL_TRAINING_HOLDOUT_RE = re.compile(r"^training_0?(?:8|9|10)(?:$|[-_#])")
+_LEVEL_HOLDOUT_RE = re.compile(
+    r"(?:^|/)(?:level_)?(?:(?:main|sub|hard|tough)_(?:01|04|[14](?!\d))|training_0?(?:8|9|10))(?:[-_#]|$)"
+)
 
 PERMANENT_HOLDOUT_FAMILIES: frozenset[str] = frozenset({"main_01", "main_04"})
 _PERMANENT_HOLDOUT_TR_IDS: frozenset[str] = frozenset({"tr_08", "tr_09", "tr_10"})
+# 官方 stage_table.json 中 zoneId in {"main_1", "main_4"} 挂接活动关（含 #f# 变体）
+ZONE_MAIN_1_4_STAGE_IDS: frozenset[str] = frozenset(
+    {
+        "act4d0_01",
+        "act4d0_01#f#",
+        "act4d0_04",
+        "act4d0_04#f#",
+        "act6d5_03",
+        "act6d5_03#f#",
+        "act6d5_04",
+        "act6d5_04#f#",
+        "act7d5_03",
+        "act7d5_03#f#",
+    }
+)
+_ZONE_MAIN_1_4_STAGE_CODES: frozenset[str] = frozenset(
+    {"sw-ev-1", "sw-ev-4", "af-3", "af-4", "sa-3"}
+)
+_ZONE_MAIN_1_4_LEVEL_IDS: frozenset[str] = frozenset(
+    {
+        "activities/act4d0/level_act4d0_01",
+        "activities/act4d0/level_act4d0_04",
+        "activities/act6d5/level_act6d5_03",
+        "activities/act6d5/level_act6d5_04",
+        "activities/act7d5/level_act7d5_03",
+    }
+)
+
+
+def _strip_variant_suffix(raw: str) -> str:
+    s = raw.strip().lower()
+    for suf in ("_challenge_mode", "#f#", "#s#", "#s"):
+        if s.endswith(suf):
+            s = s[: -len(suf)]
+    if s.startswith("code_"):
+        s = s[5:]
+    return s
 
 
 def family_of(stage_id: str) -> str:
@@ -60,16 +101,33 @@ def is_permanent_holdout(
     guarded_fams = {str(f).strip().lower() for f in holdout_families if str(f).strip()}
     guarded_lvls = {str(lv).strip().lower() for lv in holdout_levels if str(lv).strip()}
 
+    has_main_1_4 = bool({"main_01", "main_04"} & guarded_fams)
+
     sid = str(stage_id or "").strip().lower()
     if sid:
-        if sid in _PERMANENT_HOLDOUT_TR_IDS and ({"main_01", "main_04"} & guarded_fams):
+        sid_base = _strip_variant_suffix(sid)
+        if has_main_1_4 and (
+            sid in _PERMANENT_HOLDOUT_TR_IDS
+            or sid_base in _PERMANENT_HOLDOUT_TR_IDS
+            or bool(_TR_HOLDOUT_RE.match(sid_base))
+            or sid in ZONE_MAIN_1_4_STAGE_IDS
+            or sid_base in ZONE_MAIN_1_4_STAGE_IDS
+            or sid_base in _ZONE_MAIN_1_4_STAGE_CODES
+        ):
             return True
-        if family_of(sid) in guarded_fams:
+        if family_of(sid) in guarded_fams or (
+            sid_base != sid and family_of(sid_base) in guarded_fams
+        ):
             return True
 
     code = str(stage_code or "").strip()
     if code:
-        if _CODE_TR_HOLDOUT_RE.match(code) and ({"main_01", "main_04"} & guarded_fams):
+        code_base = _strip_variant_suffix(code)
+        if has_main_1_4 and (
+            _CODE_TR_HOLDOUT_RE.match(code)
+            or code_base in _ZONE_MAIN_1_4_STAGE_CODES
+            or code_base in ZONE_MAIN_1_4_STAGE_IDS
+        ):
             return True
         mc = _CODE_MAIN_RE.match(code)
         if mc and f"main_{mc.group(1).zfill(2)}" in guarded_fams:
@@ -79,12 +137,25 @@ def is_permanent_holdout(
     if lvl:
         if lvl in guarded_lvls:
             return True
+        if has_main_1_4 and lvl in _ZONE_MAIN_1_4_LEVEL_IDS:
+            return True
         base = lvl.rsplit("/", 1)[-1]
         if base.startswith("level_"):
             base = base[len("level_") :]
-        if family_of(base) in guarded_fams:
+        base_clean = _strip_variant_suffix(base)
+        if has_main_1_4 and (
+            base in ZONE_MAIN_1_4_STAGE_IDS
+            or base_clean in ZONE_MAIN_1_4_STAGE_IDS
+            or base_clean in _PERMANENT_HOLDOUT_TR_IDS
+            or bool(_TR_HOLDOUT_RE.match(base_clean))
+            or bool(_LEVEL_TRAINING_HOLDOUT_RE.match(base_clean))
+        ):
             return True
-        if ({"main_01", "main_04"} & guarded_fams) and _LEVEL_HOLDOUT_RE.search(lvl):
+        if family_of(base) in guarded_fams or (
+            base_clean != base and family_of(base_clean) in guarded_fams
+        ):
+            return True
+        if has_main_1_4 and _LEVEL_HOLDOUT_RE.search(lvl):
             return True
     return False
 
@@ -255,13 +326,16 @@ def build_three_tier_split(
     for idx, raw in enumerate(episodes):
         rec = dict(raw)
         ep_id, sid, code, lvl, fam = _extract_record_fields(rec)
-        if is_permanent_holdout(
-            sid,
-            stage_code=code,
-            level_id=lvl,
-            holdout_families=perm,
-            holdout_levels=hold_lvls,
-        ) or fam in unseen_fams:
+        if (
+            is_permanent_holdout(
+                sid,
+                stage_code=code,
+                level_id=lvl,
+                holdout_families=perm,
+                holdout_levels=hold_lvls,
+            )
+            or fam in unseen_fams
+        ):
             unseen_family_list.append(rec)
             continue
         if sid and sid in unseen_stages:
@@ -391,9 +465,7 @@ def assert_leak_free(
         if report.permanent_holdout_in_train:
             reasons.append(f"永久留出关卡泄漏进训练集={list(report.permanent_holdout_in_train)}")
         if report.shared_families_train_vs_unseen_family:
-            reasons.append(
-                f"关卡家族泄漏={list(report.shared_families_train_vs_unseen_family)}"
-            )
+            reasons.append(f"关卡家族泄漏={list(report.shared_families_train_vs_unseen_family)}")
         if report.shared_stages_train_vs_unseen_stage:
             reasons.append(f"同关卡泄漏={list(report.shared_stages_train_vs_unseen_stage)}")
         if report.shared_level_ids_train_vs_unseen:
@@ -422,6 +494,7 @@ def assert_no_permanent_holdout_leak(
 
 __all__ = [
     "PERMANENT_HOLDOUT_FAMILIES",
+    "ZONE_MAIN_1_4_STAGE_IDS",
     "StageSplitConfig",
     "ThreeTierLeakReport",
     "ThreeTierSplit",

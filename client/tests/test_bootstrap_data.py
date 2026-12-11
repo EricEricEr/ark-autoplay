@@ -203,11 +203,17 @@ def test_bootstrap_local_source_idempotent_cache_and_zero_pyarrow(tmp_path: Path
     assert events[-1][1] == 1.0
 
     with np.load(data_dir / "features" / "operators_feat.npz") as ops_npz:
-        assert ops_npz["features"].shape[0] == 1
+        assert ops_npz["features"].shape == (1, 205)
         assert list(ops_npz["char_ids"]) == ["char_118_yuki"]
+        assert "loadout_features" in ops_npz
+        assert ops_npz["loadout_features"].shape[1] == 304
 
     with np.load(data_dir / "features" / "stage_grids.npz") as grids_npz:
         assert "main_00-01" in grids_npz
+
+    with np.load(data_dir / "features" / "stage_priors.npz") as priors_npz:
+        assert "main_00-01__cells45" in priors_npz
+        assert priors_npz["main_00-01__cells45"].shape == (4, 45)
 
     # 第二次调用必须命中 SHA-256 幂等缓存
     res2 = initialize_public_game_data(
@@ -285,3 +291,25 @@ def test_bootstrap_remote_http_download(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_bootstrap_injects_local_text_sem_pack_and_verifies_sha256(tmp_path: Path) -> None:
+    src_dir = tmp_path / "src_public"
+    _create_synthetic_public_sources(src_dir)
+    tp_path = src_dir / "text_sem_pack.npz"
+    np.savez_compressed(
+        tp_path,
+        op_keys=np.asarray(["char_118_yuki#s1#mnone"], dtype=np.str_),
+        op_emb=np.ones((1, 64), dtype=np.float16) * np.float16(0.125),
+        meta_json=np.asarray(json.dumps({"dim": 64})),
+    )
+    data_dir = tmp_path / "client_data"
+    res = initialize_public_game_data(
+        BootstrapConfig(data_dir=data_dir, local_source_dir=src_dir, use_cache=True)
+    )
+    assert "features/text_sem_pack.npz" in res.generated_artifacts
+    assert (data_dir / "features" / "text_sem_pack.npz").is_file()
+    res_cached = initialize_public_game_data(
+        BootstrapConfig(data_dir=data_dir, local_source_dir=src_dir, use_cache=True)
+    )
+    assert res_cached.cache_hit is True

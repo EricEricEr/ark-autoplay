@@ -275,23 +275,37 @@ def build_three_tier_split(
     perm = {str(f).strip().lower() for f in cfg.permanent_holdout_families if str(f).strip()}
     hold_lvls = {str(lv).strip().lower() for lv in cfg.holdout_levels if str(lv).strip()}
 
-    # 先收集非永久留出、非强制留出家族，按确定性哈希切出 unseen_family
+    # 先收集非永久留出、非强制留出家族，按确定性哈希切出 unseen_family；
+    # 同一 level_id（如普通关与 #f# 突袭变体）必须绑定为同一地图单元，防止跨集共享 level_id 泄漏
+    def _unit_key(sid_val: str, lvl_val: str) -> str:
+        nl = str(lvl_val or "").strip().lower().replace("\\", "/")
+        if nl:
+            return f"lvl:{nl}"
+        ns = _strip_variant_suffix(str(sid_val or ""))
+        return f"sid:{ns}" if ns else ""
+
     candidate_fams: set[str] = set()
-    by_family_stage: dict[str, set[str]] = {}
-    for raw in episodes:
-        _, sid, code, lvl, fam = _extract_record_fields(raw)
-        if is_permanent_holdout(
+    by_family_units: dict[str, set[str]] = {}
+    raw_items: list[tuple[dict[str, Any], str, str, str, str, str, bool]] = []
+    for idx, raw in enumerate(episodes):
+        rec = dict(raw)
+        ep_id, sid, code, lvl, fam = _extract_record_fields(rec)
+        rec.setdefault("episode_id", ep_id or f"row_{idx}")
+        is_perm = is_permanent_holdout(
             sid,
             stage_code=code,
             level_id=lvl,
             holdout_families=perm,
             holdout_levels=hold_lvls,
-        ):
+        )
+        ukey = _unit_key(sid, lvl)
+        raw_items.append((rec, ep_id, sid, code, lvl, fam, is_perm))
+        if is_perm:
             continue
         if fam and fam not in forced:
             candidate_fams.add(fam)
-        if fam and sid:
-            by_family_stage.setdefault(fam, set()).add(sid)
+        if fam and ukey:
+            by_family_units.setdefault(fam, set()).add(ukey)
 
     ranked_fams = sorted(
         candidate_fams,
@@ -304,18 +318,29 @@ def build_three_tier_split(
     )
     unseen_fams = set(ranked_fams[:n_unseen_fams]) | forced | perm
 
-    # 在剩余训练家族内，若家族含 >=2 个关卡，确定性抽出一部分关卡进 unseen_stage_same_family
-    unseen_stages: set[str] = set()
+    unseen_family_units: set[str] = set()
+    for _, _, sid, _, lvl, fam, is_perm in raw_items:
+        if is_perm or fam in unseen_fams:
+            ukey = _unit_key(sid, lvl)
+            if ukey:
+                unseen_family_units.add(ukey)
+
+    # 在剩余训练家族内，若家族含 >=2 个独立地图单元（按 level_id 聚合），
+    # 确定性抽出一部分单元进 unseen_stage_same_family
+    unseen_units: set[str] = set()
     if cfg.unseen_stage_ratio > 0.0:
-        for fam, stage_set in sorted(by_family_stage.items()):
-            if fam in unseen_fams or len(stage_set) < 2:
+        for fam, unit_set in sorted(by_family_units.items()):
+            if fam in unseen_fams:
+                continue
+            avail_units = [u for u in unit_set if u not in unseen_family_units]
+            if len(avail_units) < 2:
                 continue
             ranked_st = sorted(
-                stage_set, key=lambda s: (_stable_unit_float(f"stg:{s}", cfg.seed), s)
+                avail_units, key=lambda u: (_stable_unit_float(f"stg:{u}", cfg.seed), u)
             )
             n_hold = max(1, int(round(len(ranked_st) * cfg.unseen_stage_ratio)))
             n_hold = min(n_hold, len(ranked_st) - 1)
-            unseen_stages.update(ranked_st[:n_hold])
+            unseen_units.update(ranked_st[:n_hold])
 
     train_list: list[dict[str, Any]] = []
     seen_stage_list: list[dict[str, Any]] = []
@@ -323,26 +348,15 @@ def build_three_tier_split(
     unseen_family_list: list[dict[str, Any]] = []
     train_stage_buckets: dict[str, list[dict[str, Any]]] = {}
 
-    for idx, raw in enumerate(episodes):
-        rec = dict(raw)
-        ep_id, sid, code, lvl, fam = _extract_record_fields(rec)
-        if (
-            is_permanent_holdout(
-                sid,
-                stage_code=code,
-                level_id=lvl,
-                holdout_families=perm,
-                holdout_levels=hold_lvls,
-            )
-            or fam in unseen_fams
-        ):
+    for idx, (rec, _ep_id, sid, _code, lvl, fam, is_perm) in enumerate(raw_items):
+        ukey = _unit_key(sid, lvl)
+        if is_perm or fam in unseen_fams or (ukey and ukey in unseen_family_units):
             unseen_family_list.append(rec)
             continue
-        if sid and sid in unseen_stages:
+        if ukey and ukey in unseen_units:
             unseen_stage_list.append(rec)
             continue
         key_sid = sid or f"__row_{idx}"
-        rec.setdefault("episode_id", ep_id or f"row_{idx}")
         train_stage_buckets.setdefault(key_sid, []).append(rec)
 
     for sid, bucket in sorted(train_stage_buckets.items()):
@@ -402,7 +416,21 @@ def check_split_leakage(
             if sid and declared_fam and declared_fam != fam:
                 mismatches.add(f"{sid}:declared={declared_fam}!=actual={fam}")
             if fam:
-                fams.add(fam)
+                # 单个挂接在 main_1/main_4 的活动子关与 TR-8..10 属单关级永久留出，
+                # 不代表其所属家族（如 act4d0 / tr）整族留出，避免误伤同族非挂接训练关
+                is_sub_perm_in_uf = (
+                    split_name == "unseen_family"
+                    and fam not in perm
+                    and is_permanent_holdout(
+                        sid,
+                        stage_code=code,
+                        level_id=lvl,
+                        holdout_families=perm,
+                        holdout_levels=hold_lvls,
+                    )
+                )
+                if not is_sub_perm_in_uf:
+                    fams.add(fam)
             if sid:
                 stages.add(sid.lower())
             if lvl:

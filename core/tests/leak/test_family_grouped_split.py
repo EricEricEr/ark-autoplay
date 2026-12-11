@@ -238,3 +238,58 @@ def test_regression_tr_8_9_10_level_id_only_permanent_holdout() -> None:
         with pytest.raises(AssertionError, match="永久留出"):
             assert_no_permanent_holdout_leak([], level_ids=[lvl])
 
+
+def test_three_tier_split_binds_normal_and_challenge_sharing_level_id() -> None:
+    """回归：共享 level_id 的普通关与 #f# 突袭变体必须绑定划分，不得跨集泄漏。"""
+    episodes: list[dict[str, str]] = []
+    for fam in ("main_00", "main_02", "act11d0"):
+        for idx in range(1, 6):
+            sid = f"{fam}-0{idx}" if fam.startswith("main_") else f"{fam}_0{idx}"
+            lvl = f"obt/main/level_{sid}"
+            episodes.append({"episode_id": f"{sid}_n", "stage_id": sid, "level_id": lvl})
+            episodes.append({"episode_id": f"{sid}_c", "stage_id": f"{sid}#f#", "level_id": lvl})
+    cfg = StageSplitConfig(seed=20261211, unseen_family_ratio=0.20, unseen_stage_ratio=0.25)
+    sp = build_three_tier_split(episodes, cfg)
+    rep = assert_leak_free(
+        sp.train,
+        sp.unseen_family,
+        unseen_stage_same_family=sp.unseen_stage_same_family,
+    )
+    assert rep.passed is True
+    assert sp.total_count == len(episodes)
+
+
+def test_three_tier_split_allows_non_holdout_siblings_of_tr8_10_and_zone14() -> None:
+    """回归：TR-8..10 与 main_1/4 挂接关入留出时，同族非留出关不得误判泄漏。"""
+    episodes = [
+        {"episode_id": "t1", "stage_id": "tr_01", "level_id": "obt/training/level_training_1"},
+        {"episode_id": "t8", "stage_id": "tr_08", "level_id": "obt/training/level_training_8"},
+        {
+            "episode_id": "a2",
+            "stage_id": "act4d0_02",
+            "level_id": "activities/act4d0/level_act4d0_02",
+        },
+        {
+            "episode_id": "a1",
+            "stage_id": "act4d0_01",
+            "level_id": "activities/act4d0/level_act4d0_01",
+        },
+        {"episode_id": "m2", "stage_id": "main_02-01", "level_id": "obt/main/level_main_02-01"},
+        {"episode_id": "m3", "stage_id": "main_03-01", "level_id": "obt/main/level_main_03-01"},
+        {"episode_id": "m1", "stage_id": "main_01-01", "level_id": "obt/main/level_main_01-01"},
+    ]
+    cfg = StageSplitConfig(seed=20261211, unseen_family_ratio=0.20, unseen_stage_ratio=0.0)
+    sp = build_three_tier_split(episodes, cfg)
+    rep = assert_leak_free(
+        sp.train,
+        sp.unseen_family,
+        unseen_stage_same_family=sp.unseen_stage_same_family,
+    )
+    assert rep.passed is True
+    train_sids = {r["stage_id"] for r in sp.train}
+    uf_sids = {r["stage_id"] for r in sp.unseen_family}
+    assert {"tr_08", "act4d0_01", "main_01-01"}.issubset(uf_sids)
+    assert not (train_sids & {"tr_08", "act4d0_01", "main_01-01"})
+
+
+

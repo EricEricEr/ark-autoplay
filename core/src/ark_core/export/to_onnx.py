@@ -146,6 +146,70 @@ UNIFIED_ONNX_OUTPUT_NAMES: tuple[str, ...] = (
     "threshold",
 )
 
+# v11 无因果倒置 36 路契约（SPEC §1.2）：对齐 UnifiedFeatureBuilder v11 输出 Schema
+UNIFIED_V11_CAUSAL_ONNX_INPUT_NAMES: tuple[str, ...] = (
+    "cells",
+    "cell_mask",
+    "roster",
+    "roster_mask",
+    "squad_position",
+    "state",
+    "pair",
+    "legal",
+    "grid_index",
+    "cell_rc",
+    "ray_neighbors",
+    "slot_cell",
+    "slot_dir",
+    "deploy_recency",
+    "roster_ids",
+    "roster_range_id",
+    "chirality",
+    "dyn_state",
+    "slot_dyn",
+    "roster_loadout",
+    "roster_skill_range_id",
+    "roster_combat_flags",
+    "cell_mech_extras",
+    "roster_mech_matchup",
+    "range_route_cov",
+    "v8_stage_vec",
+    "v9_stage_vec",
+    "coarse_vis_grid",
+    "coarse_ally_hp",
+    "ally_skill_active",
+    "episodic_tokens",
+    "episodic_mask",
+    "recent_summary",
+    "has_stage_crates",
+    "action_type",
+    "chosen_slot",
+)
+
+_V11_STATE36_ACTIVE_COLS: tuple[int, ...] = (
+    0,
+    1,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    10,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+)
+
 
 @dataclass(frozen=True)
 class HeadAccuracyMetrics:
@@ -519,20 +583,86 @@ def data_dict_to_v10_4_wrapper_tuple(
     return tuple(tensors)
 
 
+def _resolve_v11_field_raw(data: Mapping[str, Any], name: str) -> Any:
+    """按 v11 张量契约从输入字典读取字段，支持兼容默认值与 state 36->21 裁剪。"""
+    if name == "chosen_slot" and "chosen_slot" not in data and "from_roster_slot" in data:
+        return data["from_roster_slot"]
+    for cand in _V10_4_KEY_ALIASES.get(name, (name,)):
+        if cand in data and data[cand] is not None:
+            return data[cand]
+
+    cells = data["cells"]
+    b_sz = int(cells.shape[0])
+    s_len = int(data["roster"].shape[1])
+    c_len = int(cells.shape[1])
+    dev = cells.device if isinstance(cells, Tensor) else None
+    dt = cells.dtype if isinstance(cells, Tensor) else torch.float32
+
+    def _zeros(shape: tuple[int, ...], dtype: torch.dtype | None = None) -> Tensor:
+        return torch.zeros(shape, dtype=dtype or dt, device=dev)
+
+    if name == "cell_mech_extras":
+        return _zeros((b_sz, c_len, 32))
+    if name == "roster_mech_matchup":
+        return _zeros((b_sz, s_len, 64))
+    if name == "range_route_cov":
+        return _zeros((b_sz, s_len, c_len, 4))
+    if name == "roster_loadout":
+        return _zeros((b_sz, s_len, 368))
+    if name == "v8_stage_vec":
+        return _zeros((b_sz, 18))
+    if name == "v9_stage_vec":
+        return _zeros((b_sz, 12))
+    return _resolve_v10_4_field_raw(data, name)
+
+
+def _normalize_v11_tensor(
+    name: str, val: Any, batch_size: int, ref_dev: torch.device | None
+) -> Tensor:
+    t = _normalize_v10_4_tensor(name, val, batch_size, ref_dev)
+    if name == "state" and t.ndim == 2 and t.shape[-1] == 36:
+        idx = torch.tensor(_V11_STATE36_ACTIVE_COLS, dtype=torch.long, device=t.device)
+        return t.index_select(-1, idx).contiguous()
+    return t
+
+
+def data_dict_to_v11_wrapper_tuple(data: Mapping[str, Any]) -> tuple[Tensor, ...]:
+    """将 ``UnifiedTacticalPolicyV11`` 字典输入转换为 36 路位置张量元组。"""
+    cells = data["cells"]
+    b_sz = int(cells.shape[0])
+    ref_dev = cells.device if isinstance(cells, Tensor) else None
+    return tuple(
+        _normalize_v11_tensor(name, _resolve_v11_field_raw(data, name), b_sz, ref_dev)
+        for name in UNIFIED_V11_CAUSAL_ONNX_INPUT_NAMES
+    )
+
+
 def build_ort_feed(
     session: ort.InferenceSession,
     data: Mapping[str, Any],
 ) -> dict[str, np.ndarray]:
-    """从策略输入字典中按 ONNX Session 实际输入名构造 numpy feed 字典（兼容 v1 与 v10_4）。"""
+    """从策略输入字典中按 ONNX Session 实际输入名构造 numpy feed 字典（兼容 v1、v10_4 与 v11）。"""
     inputs = session.get_inputs()
-    is_v10_4 = any(str(i.name) == "coarse_vis_grid" for i in inputs)
+    inp_names_set = {str(i.name) for i in inputs}
+    is_v11 = ("cell_mech_extras" in inp_names_set) or ("range_route_cov" in inp_names_set)
+    is_v10_4 = (not is_v11) and ("coarse_vis_grid" in inp_names_set)
     cells = data.get("cells")
     b_sz = int(cells.shape[0]) if cells is not None else 1
 
     feed: dict[str, np.ndarray] = {}
     for inp in inputs:
         inp_name = str(inp.name)
-        if is_v10_4:
+        if is_v11:
+            val = _resolve_v11_field_raw(data, inp_name)
+            if isinstance(val, Tensor):
+                arr = val.detach().cpu().numpy()
+            elif isinstance(val, bool):
+                arr = np.full((b_sz,), val, dtype=np.bool_)
+            else:
+                arr = np.asarray(val)
+            if inp_name == "state" and arr.ndim == 2 and arr.shape[-1] == 36:
+                arr = np.ascontiguousarray(arr[:, _V11_STATE36_ACTIVE_COLS])
+        elif is_v10_4:
             val = _resolve_v10_4_field_raw(data, inp_name)
             if isinstance(val, Tensor):
                 arr = val.detach().cpu().numpy()
@@ -2383,6 +2513,7 @@ def export_v10_4_policy_to_onnx(
     causal_roster_gather: bool = True,
     dynamic_batch: bool = True,
     dynamic_squad: bool = True,
+    dynamic_cell: bool = True,
     intra_op_num_threads: int = 4,
     inter_op_num_threads: int = 1,
     benchmark_runs: int = 60,
@@ -2440,6 +2571,7 @@ def export_v10_4_policy_to_onnx(
         "squad_position",
         "slot_cell",
         "slot_dir",
+        "deploy_recency",
         "roster_ids",
         "roster_range_id",
         "slot_dyn",
@@ -2514,6 +2646,291 @@ def export_v10_4_policy_to_onnx(
             if not np.isfinite(m.max_abs_diff) or m.max_abs_diff > max_fp32_diff_threshold:
                 raise RuntimeError(
                     f"v10_4 ONNX 导出数值校验超阈值: head={name}, "
+                    f"max_abs_diff={m.max_abs_diff:.6e} > {max_fp32_diff_threshold:.6e}"
+                )
+
+        latency = measure_ort_latency(
+            session,
+            feed,
+            runs=benchmark_runs,
+            intra_op_threads=intra_op_num_threads,
+            inter_op_threads=inter_op_num_threads,
+        )
+        active_inputs = tuple(i.name for i in session.get_inputs())
+        return OnnxExportReport(
+            onnx_path=out_file,
+            file_size_bytes=out_file.stat().st_size,
+            opset_version=opset_version,
+            grid_hw=grid_hw_2,
+            max_legal=eff_max_legal,
+            input_names=active_inputs,
+            output_names=UNIFIED_ONNX_OUTPUT_NAMES,
+            head_metrics=head_metrics,
+            latency=latency,
+        )
+    finally:
+        if was_training:
+            policy.train()
+
+
+class UnifiedPolicyV11CausalExportWrapper(nn.Module):
+    """v11 无因果倒置 36 路输入包装器：图内按 `action_type / chosen_slot` 自动或显式重汇聚。"""
+
+    def __init__(
+        self,
+        policy: nn.Module,
+        grid_hw: tuple[int, int] | None = None,
+        max_legal: int | None = None,
+    ) -> None:
+        super().__init__()
+        self.policy = policy
+        self.grid_hw = (int(grid_hw[0]), int(grid_hw[1])) if grid_hw is not None else None
+        eff_ml = (
+            int(max_legal)
+            if max_legal is not None
+            else int(getattr(policy, "eval_max_legal", 24))
+        )
+        self.max_legal = max(1, min(64, eff_ml))
+
+    def forward(
+        self,
+        cells: Tensor,
+        cell_mask: Tensor,
+        roster: Tensor,
+        roster_mask: Tensor,
+        squad_position: Tensor,
+        state: Tensor,
+        pair: Tensor,
+        legal: Tensor,
+        grid_index: Tensor,
+        cell_rc: Tensor,
+        ray_neighbors: Tensor,
+        slot_cell: Tensor,
+        slot_dir: Tensor,
+        deploy_recency: Tensor,
+        roster_ids: Tensor,
+        roster_range_id: Tensor,
+        chirality: Tensor,
+        dyn_state: Tensor,
+        slot_dyn: Tensor,
+        roster_loadout: Tensor,
+        roster_skill_range_id: Tensor,
+        roster_combat_flags: Tensor,
+        cell_mech_extras: Tensor,
+        roster_mech_matchup: Tensor,
+        range_route_cov: Tensor,
+        v8_stage_vec: Tensor,
+        v9_stage_vec: Tensor,
+        coarse_vis_grid: Tensor,
+        coarse_ally_hp: Tensor,
+        ally_skill_active: Tensor,
+        episodic_tokens: Tensor,
+        episodic_mask: Tensor,
+        recent_summary: Tensor,
+        has_stage_crates: Tensor,
+        action_type: Tensor,
+        chosen_slot: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        data: dict[str, Any] = {
+            "cells": cells,
+            "cell_mask": cell_mask,
+            "roster": roster,
+            "roster_mask": roster_mask,
+            "squad_position": squad_position,
+            "state": state,
+            "pair": pair,
+            "legal": legal,
+            "grid_index": grid_index,
+            "grid_hw": (
+                None
+                if torch.jit.is_tracing() or torch.onnx.is_in_onnx_export()
+                else self.grid_hw
+            ),
+            "cell_rc": cell_rc,
+            "ray_neighbors": ray_neighbors,
+            "slot_cell": slot_cell,
+            "slot_dir": slot_dir,
+            "deploy_recency": deploy_recency,
+            "roster_ids": roster_ids,
+            "roster_range_id": roster_range_id,
+            "chirality": chirality,
+            "dyn_state": dyn_state,
+            "slot_dyn": slot_dyn,
+            "roster_loadout": roster_loadout,
+            "roster_skill_range_id": roster_skill_range_id,
+            "roster_combat_flags": roster_combat_flags,
+            "cell_mech_extras": cell_mech_extras,
+            "roster_mech_matchup": roster_mech_matchup,
+            "range_route_cov": range_route_cov,
+            "v8_stage_vec": v8_stage_vec,
+            "v9_stage_vec": v9_stage_vec,
+            "coarse_vis_grid": coarse_vis_grid,
+            "coarse_ally_hp": coarse_ally_hp,
+            "ally_skill_active": ally_skill_active,
+            "episodic_tokens": episodic_tokens,
+            "episodic_mask": episodic_mask,
+            "recent_summary": recent_summary,
+            "has_stage_crates": has_stage_crates,
+            "action_type": action_type,
+            "chosen_slot": chosen_slot,
+            "max_legal": self.max_legal,
+        }
+        try:
+            out = self.policy(data, export_mode=True)
+        except TypeError:
+            out = self.policy(data)
+        return (
+            out["action"],
+            out["operator"],
+            out["cell"],
+            out["cell_func"],
+            out["direction"],
+            out["trigger"],
+            out["threshold"],
+        )
+
+
+def export_v11_policy_to_onnx(
+    policy: nn.Module,
+    sample_data: Mapping[str, Any],
+    output_path: str | Path,
+    *,
+    opset_version: int = 17,
+    max_legal: int | None = None,
+    dynamic_batch: bool = True,
+    dynamic_squad: bool = True,
+    dynamic_cell: bool = True,
+    intra_op_num_threads: int = 4,
+    inter_op_num_threads: int = 1,
+    benchmark_runs: int = 60,
+    max_fp32_diff_threshold: float = 1e-3,
+) -> OnnxExportReport:
+    """导出 ``UnifiedTacticalPolicyV11*`` 到 ONNX 并完成数值校验与 4 核 CPU 延迟基准测试。"""
+    out_file = Path(output_path)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+
+    grid_hw = tuple(int(v) for v in sample_data["grid_hw"])
+    if len(grid_hw) != 2:
+        raise ValueError(f"grid_hw 必须为二元组，收到 {grid_hw!r}")
+    grid_hw_2 = (grid_hw[0], grid_hw[1])
+
+    eff_max_legal = (
+        int(max_legal)
+        if max_legal is not None
+        else (
+            int(sample_data["max_legal"])
+            if sample_data.get("max_legal") is not None
+            else int(getattr(policy, "eval_max_legal", 24))
+        )
+    )
+
+    was_training = policy.training
+    policy.eval()
+    wrapper = UnifiedPolicyV11CausalExportWrapper(
+        policy,
+        grid_hw=None if dynamic_cell else grid_hw_2,
+        max_legal=eff_max_legal,
+    ).eval()
+    input_names = list(UNIFIED_V11_CAUSAL_ONNX_INPUT_NAMES)
+    input_tuple = data_dict_to_v11_wrapper_tuple(sample_data)
+
+    squad_axis_names = {
+        "roster",
+        "roster_mask",
+        "squad_position",
+        "slot_cell",
+        "slot_dir",
+        "roster_ids",
+        "roster_range_id",
+        "slot_dyn",
+        "roster_loadout",
+        "roster_skill_range_id",
+        "roster_combat_flags",
+        "roster_mech_matchup",
+        "range_route_cov",
+        "coarse_ally_hp",
+        "ally_skill_active",
+    }
+    cell_axis1_names = {
+        "cells",
+        "cell_mask",
+        "pair",
+        "legal",
+        "grid_index",
+        "cell_rc",
+        "ray_neighbors",
+        "deploy_recency",
+        "cell_mech_extras",
+        "coarse_vis_grid",
+    }
+    ep_axis_names = {"episodic_tokens", "episodic_mask"}
+
+    dynamic_axes: dict[str, dict[int, str]] | None = None
+    if dynamic_batch or dynamic_squad or dynamic_cell:
+        dynamic_axes = {}
+        for name in input_names:
+            axes: dict[int, str] = {}
+            if dynamic_batch:
+                axes[0] = "batch"
+            if dynamic_squad and name in squad_axis_names:
+                axes[1] = "squad"
+            if dynamic_cell and name in cell_axis1_names:
+                axes[1] = "cell"
+            if dynamic_cell and name == "range_route_cov":
+                axes[2] = "cell"
+            if dynamic_batch and name in ep_axis_names:
+                axes[1] = "episodes"
+            if axes:
+                dynamic_axes[name] = axes
+        for out_name in UNIFIED_ONNX_OUTPUT_NAMES:
+            out_ax: dict[int, str] = {}
+            if dynamic_batch:
+                out_ax[0] = "batch"
+            if dynamic_squad and out_name == "operator":
+                out_ax[1] = "squad"
+            if dynamic_cell and out_name in ("cell", "cell_func"):
+                out_ax[1] = "cell"
+            if out_ax:
+                dynamic_axes[out_name] = out_ax
+
+    try:
+        with torch.inference_mode(), _onnx_export_compat(), warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            warnings.simplefilter("ignore", UserWarning)
+            torch.onnx.export(
+                wrapper,
+                input_tuple,
+                str(out_file),
+                opset_version=opset_version,
+                input_names=input_names,
+                output_names=list(UNIFIED_ONNX_OUTPUT_NAMES),
+                dynamic_axes=dynamic_axes,
+                do_constant_folding=True,
+                dynamo=False,
+            )
+
+        session = create_ort_session(
+            out_file,
+            intra_op_num_threads=intra_op_num_threads,
+            inter_op_num_threads=inter_op_num_threads,
+        )
+        feed = build_ort_feed(session, sample_data)
+
+        with torch.inference_mode():
+            pt_tuple = wrapper(*input_tuple)
+        pt_dict = dict(zip(UNIFIED_ONNX_OUTPUT_NAMES, pt_tuple, strict=True))
+
+        ort_list = session.run(list(UNIFIED_ONNX_OUTPUT_NAMES), feed)
+        ort_dict: dict[str, np.ndarray] = {
+            k: np.asarray(v)
+            for k, v in zip(UNIFIED_ONNX_OUTPUT_NAMES, ort_list, strict=True)
+        }
+
+        head_metrics = compute_head_metrics(pt_dict, ort_dict, UNIFIED_ONNX_OUTPUT_NAMES)
+        for name, m in head_metrics.items():
+            if not np.isfinite(m.max_abs_diff) or m.max_abs_diff > max_fp32_diff_threshold:
+                raise RuntimeError(
+                    f"v11 ONNX 导出数值校验超阈值: head={name}, "
                     f"max_abs_diff={m.max_abs_diff:.6e} > {max_fp32_diff_threshold:.6e}"
                 )
 

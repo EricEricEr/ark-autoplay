@@ -273,17 +273,17 @@ def _scan_bottom_hand_bar_slots(
             break
         mean_lum = float(crop.mean())
         std_val = float(crop.std())
-        # 全黑空槽或低纹理均匀底栏视为无卡
+        # 全黑空槽或低纹理均匀底栏视为右对齐手牌栏左边界，立即终止避免误扫左下地图
         if mean_lum < 22.0 or std_val < 14.0:
-            continue
-        is_cooling = bool(detect_card_cooling(crop))
-        is_token = bool(detect_card_token_badge(crop))
+            break
+        cool_flag, _ = detect_card_cooling(crop)
+        token_flag, _ = detect_card_token_badge(crop)
         slots.append(
             {
                 "slot_index": idx,
                 "visual_present": True,
-                "is_cooling": is_cooling,
-                "is_token": is_token,
+                "is_cooling": bool(cool_flag),
+                "is_token": bool(token_flag),
                 "cost": 0.0,
             }
         )

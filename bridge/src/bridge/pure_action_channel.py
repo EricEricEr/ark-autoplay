@@ -789,9 +789,23 @@ class PurePythonActionChannel:
             explicit_si = _valid_int(item.get("slot_index"))
             legacy_idx = _valid_int(item.get("index"))
             if explicit_si is not None:
-                resolved_slot = explicit_si
+                if total >= 2 and card_xy is None and not (0 <= explicit_si < total):
+                    _LOG.warning(
+                        "PurePythonActionChannel: 无框槽位越界 %s slot=%d/%d，"
+                        "回退压缩序 merged_idx=%d",
+                        op_name,
+                        explicit_si,
+                        total,
+                        merged_idx,
+                    )
+                    resolved_slot = merged_idx
+                else:
+                    resolved_slot = explicit_si
             elif not has_virtual_mix and legacy_idx is not None:
-                resolved_slot = legacy_idx
+                if total >= 2 and card_xy is None and not (0 <= legacy_idx < total):
+                    resolved_slot = merged_idx
+                else:
+                    resolved_slot = legacy_idx
             else:
                 resolved_slot = merged_idx
             return resolved_slot, card_xy, total or None, src_kind, item
@@ -1088,6 +1102,11 @@ class PurePythonActionChannel:
                     scroll_offset_720p=self._hand_scroll_offset_720p,
                     max_visible_slots=self._hand_max_visible_slots,
                 )
+            # 10~12 卡宽手牌公式兜底时避开极左系统边缘手势热区（x < 44@720p）与右屏边
+            card_xy = (
+                float(min(HAND_BAR_RIGHT_X_720P - 24.0, max(44.0, float(card_xy[0])))),
+                float(card_xy[1]),
+            )
 
         direction = act.get("direction")
         hb_rec = self._hand_bar_recognizer

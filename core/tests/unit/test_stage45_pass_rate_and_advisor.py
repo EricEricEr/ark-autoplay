@@ -479,3 +479,74 @@ def test_advisor_never_emits_negative_gain_from_suboptimal_job() -> None:
         assert act.prob_gain >= 0.0
         assert act.projected_prob >= report.current_best_prob
         assert act.reference_job_id != 82871
+
+
+def test_advisor_observed_failure_and_elite_skill_cap() -> None:
+    """验证 observed_failure=True 强制给建议及精英化技能等级上限约束（精0<=4 / 精1<=7）。"""
+    pack = _sample_stage_pack()
+    advisor = StageAdvisor(PassRateEstimator.heuristic_default())
+
+    # 1) 轻度等级缺口：先验 >= target_prob 时默认判可通过，observed_failure=True 必须给建议
+    roster_mild = [
+        {"name": "桃金娘", "elite": 1, "level": 45, "skill_level": 7},
+        {"name": "棘刺", "elite": 2, "level": 60, "skill_level": 10},
+        {"name": "阿米娅", "elite": 1, "level": 50, "skill_level": 7},
+    ]
+    rep_prior = advisor.advise(pack, roster_mild, target_prob=0.50, allow_support=1)
+    assert rep_prior.can_clear_now is True
+    assert rep_prior.suggestions == []
+
+    rep_obs = advisor.advise(
+        pack,
+        roster_mild,
+        target_prob=0.50,
+        allow_support=1,
+        observed_failure=True,
+    )
+    assert rep_obs.can_clear_now is False
+    assert any(
+        s.kind == "upgrade_level" and s.operator_name == "桃金娘" for s in rep_obs.suggestions
+    )
+
+    # 2) 精 0 干员绝不得建议直升 Lv.10 技能
+    roster_e0 = [
+        {"name": "桃金娘", "elite": 1, "level": 55, "skill_level": 7},
+        {"name": "棘刺", "elite": 0, "level": 1, "skill_level": 1},
+        {"name": "阿米娅", "elite": 1, "level": 50, "skill_level": 7},
+    ]
+    rep_e0 = advisor.advise(pack, roster_e0, target_prob=0.70, allow_support=1, max_suggestions=10)
+    for act in rep_e0.suggestions:
+        if act.kind == "upgrade_skill" and act.operator_name == "棘刺":
+            assert int(act.to_state["skill_level"]) <= 4
+
+
+def test_pass_rate_sparse_mastery_unknown_skill_not_diluted() -> None:
+    """仅少数核心槽位要求专三 (10) 且技能未知时，惩罚不得被无技能要求的其余槽位过度稀释。"""
+    members = [
+        ReferenceLineupMember(char_id=f"char_00{i}_pad", name=f"辅助{i}") for i in range(6)
+    ]
+    members.append(
+        ReferenceLineupMember(
+            char_id="char_999_carry",
+            name="专三核心",
+            req_elite=2,
+            req_level=60,
+            req_skill_level=10,
+        )
+    )
+    job = ReferenceJob(job_id="sparse_m3", stage_id="stage_gt2", lineup=members)
+    est = PassRateEstimator.heuristic_default()
+
+    roster_full = [
+        {"name": m.name, "elite": 2, "level": 60, "skill_level": 10 if m.req_skill_level else 7}
+        for m in members
+    ]
+    roster_unk = [
+        {"name": m.name, "elite": 2, "level": 60, "skill_level": None if m.req_skill_level else 7}
+        for m in members
+    ]
+    pred_full = est.predict_job(job, roster_full, allow_support=1)
+    pred_unk = est.predict_job(job, roster_unk, allow_support=1)
+    assert pred_full.prob - pred_unk.prob >= 0.15
+    assert pred_unk.confidence < pred_full.confidence
+    assert any(d["status"] == "skill_unknown" for d in pred_unk.deficit_summary)

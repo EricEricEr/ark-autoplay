@@ -562,3 +562,83 @@ def test_pre_offscreen_tiles_fade_deferral_and_notify_action_result() -> None:
     # 第 3 拍为过渡帧未盲查；直到第 4 拍才核验 1 次；回调包含 [False, True]
     assert hrec.verify_calls == 1
     assert notify_events == [False, True]
+
+
+def test_hud_dp_glitch_above_99_rejected_and_not_clamped() -> None:
+    """回归：DP 三位数误识（如 518）在识别与滤波两层均被拒收，绝不钳位成 99。"""
+    from dataclasses import replace
+
+    from ark_core.perception.hud import (
+        HudRecognizer,
+        PureVisualHudTracker,
+    )
+
+    rec = HudRecognizer()
+
+    class _GlitchOcr:
+        def recognize_int(self, patch: np.ndarray) -> tuple[int | None, float]:
+            return (518 if patch.shape[1] >= 70 else 18), 0.91
+
+    rec.ocr = _GlitchOcr()  # type: ignore[assignment]
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    val, conf = rec._recognize_cost_roi_clamped(frame, (1199, 494, 78, 44))
+    assert val == 18
+    assert conf > 0.8
+
+    class _AlwaysGlitchOcr:
+        def recognize_int(self, _patch: np.ndarray) -> tuple[int | None, float]:
+            return 529, 0.95
+
+    rec.ocr = _AlwaysGlitchOcr()  # type: ignore[assignment]
+    assert rec._recognize_cost_roi_clamped(frame, (1199, 494, 78, 44)) == (None, 0.0)
+
+    base_obs = rec.recognize(frame)
+    tracker = PureVisualHudTracker(max_dp=99)
+    obs1 = replace(base_obs, in_battle=True, cost=16, cost_confidence=0.9)
+    st1 = tracker.update(obs1, now_s=1.0)
+    assert st1.cost == 16
+    obs_glitch = replace(base_obs, in_battle=True, cost=518, cost_confidence=0.95)
+    st2 = tracker.update(obs_glitch, now_s=1.4)
+    assert st2.cost == 16
+
+
+def test_right_edge_clipped_pause_white_diamond_detected() -> None:
+    """回归：14-18 极右缘部署格（x_720≈1220）右半纯白菱形被屏边裁切时仍能定位中心。"""
+    from ark_core.perception.tile_map import detect_deploy_diamond_center
+
+    h, w = 1080, 1920
+    frame = np.full((h, w, 3), 30, dtype=np.uint8)
+    cx, cy = 1831, 492
+    a, b = 205.0, 200.0
+    yy, xx = np.ogrid[:h, :w]
+    l1 = np.abs(xx - cx) / a + np.abs(yy - cy) / b
+    ring = (l1 >= 0.94) & (l1 <= 1.06)
+    frame[ring] = (250, 250, 250)
+
+    hit = detect_deploy_diamond_center(
+        frame, expected_xy=(1220.8, 327.7), coord_space="720p"
+    )
+    assert hit is not None
+    assert hit.mode == "pause_white_diamond"
+    assert abs(hit.center_xy[0] - cx) <= 15.0
+    assert abs(hit.center_xy[1] - cy) <= 15.0
+
+
+def test_pure_action_channel_oob_rectless_slot_falls_back_to_merged_idx() -> None:
+    """回归：无视觉像素框且显式 slot_index >= total 时回退压缩序 merged_idx。"""
+    from bridge.pure_action_channel import PurePythonActionChannel
+
+    ch = PurePythonActionChannel(
+        stage_code="0-3",
+        controller=object(),  # type: ignore[arg-type]
+        projector=object(),  # type: ignore[arg-type]
+    )
+    ch._context_hand = [
+        {"name": "A", "slot_index": 0},
+        {"name": "B", "slot_index": 1},
+        {"name": "C", "slot_index": 5},
+    ]
+    slot_idx, card_xy, total, _, _ = ch._find_hand_slot_and_rect_with_meta("C")
+    assert total == 3
+    assert card_xy is None
+    assert slot_idx == 2

@@ -326,6 +326,10 @@ class NemuCaptureBackend(CaptureBackend):
     def close(self) -> None:
         self.client.close()
 
+    def get_native_size(self) -> tuple[int, int]:
+        """返回模拟器渲染层未经 ``target_size`` 缩放的物理分辨率 ``(width, height)``。"""
+        return self.client.get_size()
+
     def get_size(self) -> tuple[int, int]:
         if self.target_size is not None:
             return self.target_size

@@ -1228,13 +1228,14 @@ def _detect_pause_white_diamond_roi(
         return None
     ex, ey = float(exp_frame_xy[0]), float(exp_frame_xy[1])
     is_left_col = ex < 0.40 * w_img
+    is_right_col = ex > 0.86 * w_img
     if is_left_col:
         left_bound = max(int(round(0.11 * w_img)), int(round(ex - 175.0 * sx)))
     else:
         left_bound = int(round(min(float(exclude_left_panel_ratio), 0.33) * w_img))
     bot_bound = int(round(max(float(exclude_bottom_cards_ratio), 0.85) * h_img))
     x1 = max(left_bound, int(round(ex - 290.0 * sx)))
-    x2 = min(int(round(0.99 * w_img)), int(round(ex + 290.0 * sx)))
+    x2 = w_img if is_right_col else min(int(round(0.99 * w_img)), int(round(ex + 290.0 * sx)))
     y1 = max(int(round(0.11 * h_img)), int(round(ey - 255.0 * sy)))
     y2 = min(bot_bound, int(round(ey + 255.0 * sy)))
     if x2 <= x1 or y2 <= y1:
@@ -1244,22 +1245,30 @@ def _detect_pause_white_diamond_roi(
     if float(white.mean()) > 0.65:
         return None
     wy, wx = np.nonzero(white)
-    min_px = max(400, int(round(800.0 * sx * sy)))
+    base_min_px = 520.0 if is_right_col else 800.0
+    min_px = max(300 if is_right_col else 400, int(round(base_min_px * sx * sy)))
     if len(wx) < min_px:
         return None
     bx1, bx2 = int(wx.min() + x1), int(wx.max() + x1)
     by1, by2 = int(wy.min() + y1), int(wy.max() + y1)
-    if (bx2 - bx1) < int(round(160.0 * sx)) or (by2 - by1) < int(round(135.0 * sy)):
+    right_clipped = is_right_col and bx2 >= w_img - int(round(8.0 * sx))
+    min_bw = int(round(85.0 * sx)) if right_clipped else int(round(160.0 * sx))
+    if (bx2 - bx1) < min_bw or (by2 - by1) < int(round(135.0 * sy)):
         return None
     if is_left_col and abs(0.5 * float(bx1 + bx2) - ex) > 145.0 * sx:
         return None
     # 几何形状校验：真正的纯白 45° 大菱形外框，白色像素集中在四条斜边环带
-    # |x - cx| / a + |y - cy| / b ≈ 1.0，且四个象限斜边均有连续边缘；
-    # 常规战斗帧中散落的干员白发/特效白块无法满足空心 45° 菱形几何分布，直接拒判
-    cx_box = 0.5 * float(bx1 + bx2)
+    # |x - cx| / a + |y - cy| / b ≈ 1.0；极右缘右半被裁切时以预期 X 重建对称轴并校验左两象限
     cy_box = 0.5 * float(by1 + by2)
-    half_w = max(1.0, 0.5 * float(bx2 - bx1))
     half_h = max(1.0, 0.5 * float(by2 - by1))
+    if right_clipped:
+        if abs(cy_box - ey) > 120.0 * sy or (ex - float(bx1)) < 75.0 * sx:
+            return None
+        cx_box = ex
+        half_w = max(half_h, ex - float(bx1))
+    else:
+        cx_box = 0.5 * float(bx1 + bx2)
+        half_w = max(1.0, 0.5 * float(bx2 - bx1))
     wx_f = wx.astype(np.float64) + float(x1)
     wy_f = wy.astype(np.float64) + float(y1)
     l1_norm = np.abs(wx_f - cx_box) / half_w + np.abs(wy_f - cy_box) / half_h
@@ -1267,7 +1276,7 @@ def _detect_pause_white_diamond_roi(
     ring_ratio = float(ring_mask.mean())
     if ring_ratio < 0.42:
         return None
-    # 核验四个象限（TL/TR/BL/BR）均有斜边支撑，避免单侧白色 UI 框/技能光柱误触发
+    # 核验四个象限（TL/TR/BL/BR）斜边支撑（右缘截断时核验可见的 TL/BL 两象限）
     dx_r = wx_f[ring_mask] - cx_box
     dy_r = wy_f[ring_mask] - cy_box
     n_ring = max(1, int(ring_mask.sum()))
@@ -1277,13 +1286,16 @@ def _detect_pause_white_diamond_roi(
         int(((dx_r <= 0.0) & (dy_r >= 0.0)).sum()),
         int(((dx_r >= 0.0) & (dy_r >= 0.0)).sum()),
     )
-    if min(q_counts) < max(30, int(0.08 * n_ring)):
+    if right_clipped:
+        if min(q_counts[0], q_counts[2]) < max(30, int(0.16 * n_ring)):
+            return None
+    elif min(q_counts) < max(30, int(0.08 * n_ring)):
         return None
     # 中心内部必须为空心/非纯白实心块（排除大面积白色提示框）
     inner_ratio = float((l1_norm < 0.55).mean())
     if inner_ratio > 0.35:
         return None
-    cx = 0.5 * (float(wx_f[ring_mask].mean()) + cx_box)
+    cx = ex if right_clipped else 0.5 * (float(wx_f[ring_mask].mean()) + cx_box)
     cy = 0.5 * (float(wy_f[ring_mask].mean()) + cy_box)
     return DeployDiamondResult(
         center_xy=(cx, cy),
@@ -1347,6 +1359,8 @@ def detect_deploy_diamond_center(
         if ex < (float(exclude_left_panel_ratio) + 0.08) * w_img:
             local_left = max(int(round(0.11 * w_img)), int(round(ex - 155.0 * sx)))
             lx1 = min(left_cut, local_left)
+        elif ex > 0.86 * w_img:
+            lx1 = max(left_cut, int(round(ex - 200.0 * sx)))
         else:
             lx1 = max(left_cut, int(round(ex - 140.0 * sx)))
         lx2 = min(w_img, int(round(ex + 380.0 * sx)))
@@ -1384,7 +1398,8 @@ def detect_deploy_diamond_center(
             if wheel is not None:
                 dx = wheel.center_xy[0] - ex
                 dy = wheel.center_xy[1] - ey
-                if -150.0 * sx <= dx <= 200.0 * sx and abs(dy) <= 95.0 * sy:
+                min_dx = -190.0 * sx if ex > 0.86 * w_img else -150.0 * sx
+                if min_dx <= dx <= 200.0 * sx and abs(dy) <= 95.0 * sy:
                     return wheel
 
         pause_diamond = _detect_pause_white_diamond_roi(
@@ -1411,10 +1426,10 @@ def detect_deploy_diamond_center(
                 sy=sy,
                 expected_xy=exp_frame_xy,
             )
-            if local_cluster is not None:
+            if local_cluster is not None and local_cluster.confidence >= 0.52:
                 dx = local_cluster.center_xy[0] - ex
                 dy = local_cluster.center_xy[1] - ey
-                if -180.0 * sx <= dx <= 220.0 * sx and abs(dy) <= 160.0 * sy:
+                if -165.0 * sx <= dx <= 200.0 * sx and abs(dy) <= 140.0 * sy:
                     return local_cluster
         return None
 

@@ -2253,9 +2253,12 @@ def battle_decision_loop(
                     and not isinstance(_exp_c_raw, bool)
                     else None
                 )
+                _dp_cap = float(_hud_max_dp) if _hud_max_dp is not None else 99.0
                 _cost_dropped_ok = (
                     _prev_c_chk is not None
                     and _cur_c_chk is not None
+                    and 0.0 <= _prev_c_chk <= _dp_cap
+                    and 0.0 <= _cur_c_chk <= _dp_cap
                     and _exp_c_chk is not None
                     and _exp_c_chk >= 4.0
                     and (_prev_c_chk - _cur_c_chk) >= max(2.0, _exp_c_chk - 4.0)

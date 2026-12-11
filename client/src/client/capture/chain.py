@@ -78,6 +78,27 @@ class FallbackCaptureChain:
                 errors.append(f"{backend.name}: {exc}")
         raise CaptureError(f"所有截图后端抓帧失败: {'; '.join(errors)}")
 
+    def _active_backend(self) -> CaptureBackend:
+        if self.active_backend_name is not None:
+            for backend in self.backends:
+                if backend.name == self.active_backend_name:
+                    return backend
+        return self.backends[0]
+
+    def get_size(self) -> tuple[int, int]:
+        """返回当前活跃截图后端的输出尺寸 ``(width, height)``。"""
+        return self._active_backend().get_size()
+
+    def get_native_size(self) -> tuple[int, int]:
+        """返回当前活跃截图后端的设备物理分辨率（不受下采样 ``target_size`` 影响）。"""
+        backend = self._active_backend()
+        native_fn = getattr(backend, "get_native_size", None)
+        if callable(native_fn):
+            size = native_fn()
+            if isinstance(size, tuple) and len(size) == 2:
+                return int(size[0]), int(size[1])
+        return backend.get_size()
+
     def close(self) -> None:
         for backend in self.backends:
             try:

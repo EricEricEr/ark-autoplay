@@ -212,3 +212,133 @@ def test_frame_encoder_consumes_public_data_bundle_and_tracks_frame_delta(tmp_pa
         out0.state_tensors["coarse_vis_grid"].sum()
     )
     assert not np.array_equal(out0.state_tensors["state"], out1.state_tensors["state"])
+
+
+def test_onnx_spatial_alignment_non_8x12_padding_and_truncation() -> None:
+    """验证静态 96 格 ONNX 对 6×10 (=60) 补零与哨兵重映射，以及超 96 格安全裁剪。"""
+    import os
+
+    from client.runtime.onnx_policy import OnnxUnifiedPolicyRunner
+
+    enc60 = FrameToV10_4ContextEncoder(grid_hw=(6, 10), squad_size=12)
+    f0 = np.full((720, 1280, 3), 80, dtype=np.uint8)
+    hud = replace(HudRecognizer().recognize(f0), in_battle=True, cost=18, life=3)
+    out60 = enc60(f0, hud, {"in_battle": True, "costs": 18.0, "life": 3.0})
+    aligned = OnnxUnifiedPolicyRunner._align_spatial_feed(
+        dict(out60.state_tensors),
+        raw_c_len=60,
+        target_c_len=96,
+    )
+    assert aligned["cells"].shape == (1, 96, 37)
+    assert aligned["cell_mask"].shape == (1, 96)
+    assert int(aligned["cell_mask"].sum()) == 60
+    assert bool(aligned["legal"][0, 60:].any()) is False
+    # (row=1, col=2) 在 6×10 中是 token 12，应映射到 8×12 网格的 1*12+2 = 14；填充位为哨兵 96
+    assert int(aligned["grid_index"][0, 12]) == 14
+    assert bool((aligned["grid_index"][0, 60:] == 96).all())
+    # 原越界哨兵 60 必须同步重映射为 96，有效邻居保持 0..59
+    assert int(aligned["ray_neighbors"][0, 0, 2, 0]) == 96
+    assert int(aligned["ray_neighbors"][0, 0, 0, 0]) == 1
+    assert bool((aligned["ray_neighbors"][0, 60:] == 96).all())
+
+    # 超 96 格（9×13 = 117）安全裁剪，不留越界索引
+    enc117 = FrameToV10_4ContextEncoder(grid_hw=(9, 13), squad_size=12)
+    out117 = enc117(
+        f0,
+        hud,
+        {"in_battle": True, "costs": 18.0, "life": 3.0, "deployed": [{"cell": 110, "dir": 0}]},
+    )
+    trimmed = OnnxUnifiedPolicyRunner._align_spatial_feed(
+        dict(out117.state_tensors),
+        raw_c_len=117,
+        target_c_len=96,
+    )
+    assert trimmed["cells"].shape == (1, 96, 37)
+    assert int(trimmed["slot_cell"][0, 0]) == -1
+    assert int(trimmed["ray_neighbors"].max()) <= 96
+
+    onnx_env = os.environ.get("ARK_TEST_ONNX_V10_4", "").strip()
+    if onnx_env and Path(onnx_env).is_file():
+        runner = OnnxUnifiedPolicyRunner(Path(onnx_env), intra_op_num_threads=4)
+        dec = runner.infer(
+            out60.state_tensors,
+            legal_action_mask=out60.legal_action_mask,
+            legal_slot_mask=out60.legal_slot_mask,
+            legal_cell_mask=out60.legal_cell_mask,
+        )
+        assert dec.cell_logits.shape == (60,)
+        assert 0 <= int(dec.cell_index) < 60
+
+
+def test_capture_chain_native_size_and_controller_passthrough(tmp_path: Path) -> None:
+    """验证下采样 720p 时仍上报 1920×1080 设备原生分辨率，且 squad / observed_failure 透传。"""
+    from dataclasses import dataclass
+
+    from client.capture.base import CaptureFrame
+    from client.capture.chain import FallbackCaptureChain
+    from client.risk_notice import RiskNoticeStore
+    from client.ui.app import BattleSessionConfig, ClientAppController
+
+    class _Fake1080pDownscaledBackend:
+        name = "fake_nemu"
+
+        def is_available(self) -> bool:
+            return True
+
+        def connect(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+        def get_size(self) -> tuple[int, int]:
+            return (1280, 720)
+
+        def get_native_size(self) -> tuple[int, int]:
+            return (1920, 1080)
+
+        def capture(self) -> CaptureFrame:
+            return CaptureFrame(
+                image=np.zeros((720, 1280, 3), dtype=np.uint8),
+                width=1280,
+                height=720,
+                timestamp_ns=0,
+                backend=self.name,
+            )
+
+    chain = FallbackCaptureChain([_Fake1080pDownscaledBackend()])  # type: ignore[list-item]
+    assert chain.connect() == "fake_nemu"
+    assert chain.get_size() == (1280, 720)
+    assert chain.get_native_size() == (1920, 1080)
+
+    cfg = BattleSessionConfig(stage_code="0-3", squad=["黑角", "巡林者"])
+    assert cfg.squad == ["黑角", "巡林者"]
+
+    @dataclass
+    class _DummyRep:
+        current_best_prob: float = 0.9
+        can_clear_now: bool = False
+        suggestions: tuple[str, ...] = ("upgrade",)
+
+    seen_kwargs: dict[str, object] = {}
+
+    class _DummyAdvisor:
+        def advise(self, pack: object, roster: object, **kwargs: object) -> _DummyRep:
+            del pack, roster
+            seen_kwargs.update(kwargs)
+            return _DummyRep()
+
+    class _DummyReader:
+        def get_stage(self, code: str) -> dict[str, str]:
+            return {"code": code}
+
+    ctrl = ClientAppController(
+        risk_store=RiskNoticeStore(tmp_path / "risk.json"),
+        data_dir=tmp_path / "data",
+        stage45_pack_reader=_DummyReader(),
+        stage45_advisor=_DummyAdvisor(),
+    )
+    ctrl.accept_risk_notice("test")
+    ctrl.stage45.roster = {"own_opers": []}
+    ctrl.advise_for_stage("2-5", observed_failure=True)
+    assert seen_kwargs.get("observed_failure") is True

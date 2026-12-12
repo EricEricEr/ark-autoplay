@@ -38,11 +38,10 @@ from ark_core.perception.enemy_det import (
     CoarseEnemyGridObservation,
 )
 from ark_core.perception.hand_bar import (
-    STANDARD_CARD_STEP_720P,
-    detect_card_cooling,
-    detect_card_token_badge,
+    VisualHandBarRecognizer,
 )
 from ark_core.perception.hud import HudObservation, normalize_frame_720p
+from ark_core.runtime.battle_ledger import direction_to_index
 
 from client.bootstrap.data_init import TILE_KEY_VOCAB
 
@@ -479,59 +478,36 @@ class PublicGameDataBundle:
         )
 
 
+_SHARED_HAND_BAR_RECOGNIZER = VisualHandBarRecognizer()
+
+
 def _scan_bottom_hand_bar_slots(
     frame_720p: np.ndarray,
-    max_slots: int = 10,
+    max_slots: int = 12,
 ) -> list[dict[str, Any]]:
-    """无显式手牌元数据时，扫描 720p 底部右对齐手牌栏中的可见卡片槽位。"""
+    """无显式手牌元数据时，委托 ``VisualHandBarRecognizer`` 检测可见卡片槽位。"""
     fh, fw = frame_720p.shape[:2]
     if fh < 640 or fw < 800:
         return []
-    gray = frame_720p.astype(np.float32).mean(axis=2)
-    gx_arr = np.abs(gray[605:715, 2:] - gray[605:715, :-2]).mean(axis=0)
-    slots: list[dict[str, Any]] = []
-    y1, y2 = 602, min(fh, 716)
-    limit = max(1, min(10, int(max_slots)))
-    for idx in range(limit):
-        x2 = int(round(fw - idx * STANDARD_CARD_STEP_720P))
-        x1 = int(round(x2 - STANDARD_CARD_STEP_720P + 4.0))
-        if x1 < 0 or x2 - x1 < 48:
-            break
-        crop = frame_720p[y1:y2, x1:x2]
-        if crop.size == 0:
-            break
-        mean_lum = float(crop.mean())
-        std_val = float(crop.std())
-        # 全黑空槽、低纹理均匀底栏或平滑亮地板视为右对齐手牌栏左边界，立即终止避免误扫左下地图
-        if mean_lum < 22.0 or std_val < 14.0:
-            break
-        diff_y = np.abs(np.diff(crop.astype(np.int16), axis=0))
-        edge_energy = float(diff_y.mean())
-        if edge_energy < 1.2 or (edge_energy < 3.0 and int(diff_y.max()) < 25):
-            break
-        cool_flag, _ = detect_card_cooling(crop)
-        token_flag, _ = detect_card_token_badge(crop)
-        if not cool_flag and not token_flag:
-            top_gy = float(
-                np.abs(gray[595:614, x1 + 6 : x2 - 6] - gray[593:612, x1 + 6 : x2 - 6])
-                .mean(axis=1)
-                .max()
-            )
-            lo_x = max(0, x1 - 8)
-            hi_x = min(len(gx_arr), x1 + 14)
-            seam_x = float(gx_arr[lo_x:hi_x].max()) if hi_x > lo_x else 0.0
-            if top_gy < 15.0 or seam_x < 16.0:
-                break
-        slots.append(
+    limit = max(1, min(14, int(max_slots)))
+    vis_slots, _feats, _step = _SHARED_HAND_BAR_RECOGNIZER.detect_visible_slots(
+        frame_720p,
+        max_possible_cards=limit,
+    )
+    out: list[dict[str, Any]] = []
+    for sl in vis_slots[:limit]:
+        out.append(
             {
-                "slot_index": idx,
+                "slot_index": int(sl.slot_index),
                 "visual_present": True,
-                "is_cooling": bool(cool_flag),
-                "is_token": bool(token_flag),
+                "is_cooling": bool(sl.is_cooling),
+                "is_token": bool(sl.is_token),
+                "is_dimmed": bool(sl.is_dimmed),
+                "center_xy_720p": sl.center_xy_720p,
                 "cost": 0.0,
             }
         )
-    return slots
+    return out
 
 
 def _build_static_cell_features(
@@ -761,13 +737,19 @@ class FrameToV11ContextEncoder:
 
         deployed_cells: list[int] = []
         cell_to_slot: dict[int, int] = {}
+        cols = max(1, int(self.grid_hw[1]))
         for idx, dep in enumerate(deployed_list[:s_len]):
             if not isinstance(dep, Mapping):
                 continue
             cell_v = int(dep.get("cell_index", dep.get("cell", -1)))
+            if cell_v < 0 and "row" in dep and "col" in dep:
+                cell_v = int(dep["row"]) * cols + int(dep["col"])
+            slot_v = int(dep.get("slot_index", idx))
+            if not (0 <= slot_v < s_len):
+                slot_v = idx
             if 0 <= cell_v < c_len:
                 deployed_cells.append(cell_v)
-                cell_to_slot[cell_v] = idx
+                cell_to_slot[cell_v] = slot_v
 
         vis_obs = self.enemy_detector.observe(frame_720p, deployed_cells=deployed_cells)
         self.last_visual_observation = vis_obs
@@ -1028,16 +1010,22 @@ class FrameToV11ContextEncoder:
             if not isinstance(dep, Mapping):
                 continue
             cell_v = int(dep.get("cell_index", dep.get("cell", -1)))
-            dir_v = int(dep.get("direction_index", dep.get("dir", 0)))
+            if cell_v < 0 and "row" in dep and "col" in dep:
+                cell_v = int(dep["row"]) * cols + int(dep["col"])
+            raw_dir = dep.get("direction_index", dep.get("dir", dep.get("direction", 0)))
+            dir_v = direction_to_index(raw_dir)
+            slot_v = int(dep.get("slot_index", idx))
+            if not (0 <= slot_v < s_len):
+                slot_v = idx
             if 0 <= cell_v < c_len:
-                slot_cell[0, idx] = cell_v
-                slot_dir[0, idx] = dir_v if 0 <= dir_v < 4 else 0
-            slot_dyn[0, idx, 0] = 1.0
+                slot_cell[0, slot_v] = cell_v
+                slot_dir[0, slot_v] = dir_v
+            slot_dyn[0, slot_v, 0] = 1.0
             if dep.get("skill_ready"):
-                slot_dyn[0, idx, 1] = 1.0
-                slot_dyn[0, idx, 6] = 1.0
+                slot_dyn[0, slot_v, 1] = 1.0
+                slot_dyn[0, slot_v, 6] = 1.0
             if dep.get("skill_active"):
-                ally_skill_active[0, idx, 0] = 1.0
+                ally_skill_active[0, slot_v, 0] = 1.0
 
         roster_205 = np.zeros((1, s_len, 205), dtype=np.float32)
         roster_269 = np.zeros((1, s_len, 269), dtype=np.float32)

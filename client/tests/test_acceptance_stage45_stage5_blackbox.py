@@ -1020,13 +1020,14 @@ def test_stage5_real_onnx_51_input_scheduler_e2e_loop() -> None:
     assert len(runner.input_names) == 38
     assert len(runner.output_names) == 7
 
-    # 帧 1：均匀灰绿战场底图 + 底部 2 张可见手牌色块；帧 2：新增带黑底槽敌方红血条与移动目标
+    # 帧 1：均匀底图 + 底部 2 张 720p 标准步长手牌；帧 2：新增敌方红血条与移动目标
     frame_base = np.full((720, 1280, 3), (96, 108, 98), dtype=np.uint8)
     for k in range(2):
         x2 = int(round(1280 - k * 118.67))
-        x1 = x2 - 110
-        frame_base[610:712, x1:x2] = (140, 165, 195)
+        x1 = int(round(1280 - (k + 1) * 118.67))
+        frame_base[600:716, x1:x2] = (140, 165, 195)
         frame_base[625:675, x1 + 18 : x2 - 18] = (235, 220, 185)
+        frame_base[600:716, x1 : x1 + 2] = (25, 25, 30)
     frame_enemy = frame_base.copy()
     # 在中央地面格区域绘制显著运动块与标准水平敌方红橙血条（配纯黑底框）
     frame_enemy[300:352, 585:645] = (48, 42, 62)

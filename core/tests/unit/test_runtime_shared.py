@@ -19,6 +19,15 @@ from ark_core.runtime.adaptive_decision import (
     _extract_ready_skill_keys,
     _extract_visual_metrics,
 )
+from ark_core.runtime.battle_ledger import (
+    BattleLedger,
+    is_dp_drop_confirmed,
+    synthesize_operator_deployments,
+)
+from ark_core.runtime.post_battle import (
+    classify_post_battle_screen,
+    is_mission_accomplished_banner,
+)
 from ark_core.runtime.zero_maa import check_zero_maacore
 
 
@@ -136,9 +145,12 @@ def test_check_zero_maacore_passes_and_detects_forbidden_module(
 
 
 def test_bridge_reexports_the_single_core_implementation() -> None:
-    """防漂移：bridge 不得再持有门控/追踪器/零 MaaCore 自检的独立副本。"""
+    """防漂移：bridge 与 client 不得再持有门控/追踪器/台账/结算判定的独立副本。"""
     bridge_ad = pytest.importorskip("bridge.adaptive_decision")
     bridge_ppb = pytest.importorskip("bridge.pure_post_battle")
+    bridge_bw = pytest.importorskip("bridge.blocker_watchdog")
+    bridge_lr = pytest.importorskip("bridge.loop_runner")
+    client_sched = pytest.importorskip("client.scheduler")
     from ark_core.runtime import zero_maa as core_zero_maa
 
     assert bridge_ad.AdaptiveDecisionGate is AdaptiveDecisionGate
@@ -147,12 +159,120 @@ def test_bridge_reexports_the_single_core_implementation() -> None:
         bridge_ppb._list_loaded_process_dll_names_windows
         is core_zero_maa.list_loaded_dll_names_windows
     )
+    assert bridge_ppb.classify_post_battle_screen is classify_post_battle_screen
+    assert bridge_bw.is_mission_accomplished_banner is is_mission_accomplished_banner
+    assert bridge_lr.BattleLedger is BattleLedger
+    assert client_sched.BattleLedger is BattleLedger
+
+
+def test_battle_ledger_deploy_retreat_and_ghost_rollback() -> None:
+    """验证跨拍台账的部署生效核验、DP 脏读保护、幽灵回滚与撤退清理。"""
+    assert is_dp_drop_confirmed(20, 10, expected_cost=12) is True
+    assert is_dp_drop_confirmed(150, 10) is False  # >99 脏读必须拒绝
+    assert is_dp_drop_confirmed(20, 21) is False
+
+    ledger = BattleLedger()
+    ledger.record_deploy(
+        slot_index=0,
+        row=2,
+        col=4,
+        direction="RIGHT",
+        name="德克萨斯",
+        dp_before=15,
+        hand_count_before=6,
+        expected_cost=11,
+        tick_index=1,
+    )
+    assert ledger.occupied_cells(cols=12) == {2 * 12 + 4}
+    # 下一拍 DP 未下降且手牌未减少 -> 触发幽灵部署回滚
+    rolled = ledger.verify_or_rollback_pending_deploy(dp_now=16, hand_count_now=6)
+    assert rolled is True
+    assert ledger.ghost_rollbacks == 1
+    assert ledger.occupied_cells(cols=12) == set()
+
+    # 重新部署后 DP 真实下降 -> 确认生效并保留在场
+    ledger.record_deploy(
+        slot_index=0,
+        row=2,
+        col=4,
+        direction="DOWN",
+        name="德克萨斯",
+        dp_before=18,
+        hand_count_before=6,
+        expected_cost=11,
+        tick_index=2,
+    )
+    assert ledger.verify_or_rollback_pending_deploy(dp_now=7, hand_count_now=5) is False
+    recs = ledger.deployed_records(cols=12)
+    assert len(recs) == 1
+    assert recs[0]["cell_index"] == 2 * 12 + 4
+    assert recs[0]["direction_index"] == 1
+
+    # 撤退后在场格清空
+    removed = ledger.record_retreat(slot_index=0)
+    assert removed is not None and removed.name == "德克萨斯"
+    assert ledger.occupied_cells(cols=12) == set()
+
+
+def test_bridge_and_client_ledger_legal_mask_equivalence() -> None:
+    """同一批部署/撤退动作序列上，bridge 与 client 输出的在场坐标与合法部署掩码必须一致。"""
+    bridge_lr = pytest.importorskip("bridge.loop_runner")
+    client_enc = pytest.importorskip("client.perception_encoder")
+    from ark_core.perception.hud import HudRecognizer
+
+    rows, cols = 6, 10
+    squad = ["德克萨斯", "能天使"]
+    history = [
+        {"type": "Deploy", "name": "德克萨斯", "location": [3, 2], "direction": "RIGHT"},
+        {"type": "Deploy", "name": "能天使", "location": [5, 1], "direction": "LEFT"},
+        {"type": "Retreat", "name": "德克萨斯"},
+    ]
+
+    # 1) bridge 闭环合成在场集合
+    bridge_state = bridge_lr.synthesize_battle_state(
+        {"costs": 20, "kills": 2, "total_kills": 10},
+        squad,
+        history,
+    )
+    bridge_occ = {(int(d["row"]), int(d["col"])) for d in bridge_state["deployed"]}
+    core_occ = {
+        (int(d["row"]), int(d["col"]))
+        for d in synthesize_operator_deployments(squad, history).values()
+    }
+    assert bridge_occ == core_occ == {(1, 5)}
+
+    # 2) client 闭环经 BattleLedger + FrameToV10_4ContextEncoder 输出合法格掩码与在场槽位
+    ledger = BattleLedger()
+    ledger.record_deploy(slot_index=0, row=2, col=3, direction="RIGHT", name="德克萨斯")
+    ledger.record_deploy(slot_index=1, row=1, col=5, direction="LEFT", name="能天使")
+    ledger.record_retreat(slot_index=0)
+
+    enc = client_enc.FrameToV10_4ContextEncoder(grid_hw=(rows, cols), squad_size=12)
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    hud = HudRecognizer().recognize(frame)
+    out = enc(
+        frame,
+        hud,
+        {
+            "in_battle": True,
+            "costs": 20.0,
+            "life": 3.0,
+            "deployed": ledger.deployed_records(cols=cols),
+        },
+    )
+    occ_cell = 1 * cols + 5
+    assert out.legal_cell_mask is not None
+    assert bool(out.legal_cell_mask[occ_cell]) is False
+    assert bool(out.legal_cell_mask[2 * cols + 3]) is True
+    assert int(out.state_tensors["slot_cell"][0, 1]) == occ_cell
+    assert int(out.state_tensors["slot_dir"][0, 1]) == 2  # LEFT
 
 
 def test_runtime_package_has_no_heavy_imports() -> None:
     code = (
         "import sys\n"
-        "import ark_core.runtime.adaptive_decision, ark_core.runtime.zero_maa\n"
+        "import ark_core.runtime.adaptive_decision, ark_core.runtime.battle_ledger, "
+        "ark_core.runtime.post_battle, ark_core.runtime.zero_maa\n"
         "bad = [m for m in ('torch','cv2','pyarrow','bridge','client','asst')"
         " if m in sys.modules]\n"
         "assert not bad, bad\n"

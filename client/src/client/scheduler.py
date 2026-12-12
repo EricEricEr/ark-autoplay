@@ -16,7 +16,9 @@
 
 from __future__ import annotations
 
+import inspect
 import json
+import sys
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -30,13 +32,58 @@ import numpy as np
 from ark_core.perception.hud import HudObservation, HudRecognizer, normalize_frame_720p
 from ark_core.perception.state_builder import PerceptionStateBuilder
 from ark_core.perception.tile_map import BattleCameraModel
+from ark_core.protocol.action_cooldown import (
+    DEFAULT_DEPLOY_COOLDOWN_S,
+    DEFAULT_RETREAT_COOLDOWN_S,
+    ActionCooldownGate,
+)
+from ark_core.runtime.adaptive_decision import (
+    DEFAULT_MAX_SKIP_TICKS,
+    AdaptiveDecisionGate,
+    EpisodicMilestoneTracker,
+    _extract_affordable_hand_keys,  # noqa: F401  兼容旧测试的导入路径
+)
 
 from client.capture.base import CaptureBackend
 from client.input.controller import ArknightsTouchController
-from client.perception_encoder import EncodedPolicyInputs, FrameToV10_4ContextEncoder
+from client.perception_encoder import (
+    EncodedPolicyInputs,
+    FrameToV10_4ContextEncoder,
+    FrameToV11ContextEncoder,
+)
 from client.runtime.onnx_policy import ACTION_NAMES, FACING_NAMES, PolicyDecision
 
 SchedulerState = Literal["IDLE", "DECIDING", "EXECUTED", "RETRY", "ANOMALY_WAIT"]
+ContextMode = Literal["auto", "v11", "v10_4"]
+
+# 门控与情景追踪器的唯一实现位于 ark_core.runtime.adaptive_decision（与 bridge 共用），
+# 此处仅导入，严禁在本模块再复制一份，以免两套闭环漂移。
+
+_BUNDLED_POLICY_CANDIDATES: tuple[str, ...] = (
+    "v11_lite_int8.onnx",
+    "v11_lite_fp32.onnx",
+    "retrain_v10_4_int8.onnx",
+    "retrain_v10_4_fp32.onnx",
+)
+
+
+def _resolve_default_bundled_onnx(base_dir: Path | None = None) -> Path | None:
+    """探测随包分发的战术 ONNX 模型（优先 ``v11_lite_int8``，向后兜底 ``retrain_v10_4_int8``）。"""
+    roots: list[Path] = []
+    if base_dir is not None:
+        roots.append(Path(base_dir))
+    elif getattr(sys, "frozen", False):
+        roots.append(Path(sys.executable).resolve().parent)
+
+    candidates: list[Path] = []
+    for root in roots:
+        for fn in _BUNDLED_POLICY_CANDIDATES:
+            candidates.append(root / "models" / fn)
+            candidates.append(root / "_internal" / "models" / fn)
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
 
 
 @dataclass(frozen=True)
@@ -55,6 +102,13 @@ class SchedulerConfig:
     stage_code: str = ""
     data_dir: Path | None = None
     squad: tuple[str, ...] = ()
+    context_mode: ContextMode = "auto"
+    enable_action_cooldown: bool = True
+    enable_adaptive_gate: bool = False
+    enable_episodic_memory: bool = True
+    min_deploy_cooldown_s: float = DEFAULT_DEPLOY_COOLDOWN_S
+    min_retreat_cooldown_s: float = DEFAULT_RETREAT_COOLDOWN_S
+    adaptive_max_skip_ticks: int = DEFAULT_MAX_SKIP_TICKS
 
 
 @runtime_checkable
@@ -132,6 +186,9 @@ class TickExecutionResult:
     latency_ms: float
     error: str | None = None
     state_history: tuple[SchedulerState, ...] = ()
+    adaptive_gate_skipped: bool = False
+    adaptive_gate_reason: str = ""
+    cooldown_suppressed: bool = False
 
 
 def _fallback_wait_decision(
@@ -233,23 +290,33 @@ class TacticalScheduler:
             cols=self.config.grid_hw[1],
         )
         self.state_builder = state_builder or PerceptionStateBuilder(camera=self.camera)
-        self.state_encoder: StateEncoderFn | BattleStateProvider = (
-            state_encoder
-            if state_encoder is not None
-            else FrameToV10_4ContextEncoder(
-                grid_hw=(
-                    None
-                    if (self.config.stage_code and self.config.data_dir)
-                    else self.config.grid_hw
-                ),
-                squad_size=self.config.squad_size,
-                stage_code=self.config.stage_code,
-                data_dir=self.config.data_dir,
-                squad=self.config.squad,
-                camera=self.camera,
+        self._resolved_context_mode: Literal["v11", "v10_4"] = self._resolve_context_mode()
+        if state_encoder is not None:
+            self.state_encoder: StateEncoderFn | BattleStateProvider = state_encoder
+        else:
+            enc_grid = (
+                None if (self.config.stage_code and self.config.data_dir) else self.config.grid_hw
             )
-        )
-        if state_encoder is None and isinstance(self.state_encoder, FrameToV10_4ContextEncoder):
+            if self._resolved_context_mode == "v11":
+                self.state_encoder = FrameToV11ContextEncoder(
+                    grid_hw=enc_grid,
+                    squad_size=self.config.squad_size,
+                    stage_code=self.config.stage_code,
+                    data_dir=self.config.data_dir,
+                    squad=self.config.squad,
+                    camera=self.camera,
+                    compat_mode="v11",
+                )
+            else:
+                self.state_encoder = FrameToV10_4ContextEncoder(
+                    grid_hw=enc_grid,
+                    squad_size=self.config.squad_size,
+                    stage_code=self.config.stage_code,
+                    data_dir=self.config.data_dir,
+                    squad=self.config.squad,
+                    camera=self.camera,
+                )
+        if state_encoder is None and isinstance(self.state_encoder, FrameToV11ContextEncoder):
             if camera is None:
                 eh, ew = self.state_encoder.grid_hw
                 if (eh, ew) != (self.camera.rows, self.camera.cols):
@@ -261,8 +328,42 @@ class TacticalScheduler:
         self.state: SchedulerState = "IDLE"
         self.tick_index: int = 0
         self._speedup_applied: bool = False
+        self._speedup_active: bool = False
+        self._prev_action_sent: bool = False
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ark-infer")
         self._start_time_s: float = float(self._clock())
+        self.cooldown_gate = ActionCooldownGate(
+            min_deploy_cooldown_s=float(self.config.min_deploy_cooldown_s),
+            min_retreat_cooldown_s=float(self.config.min_retreat_cooldown_s),
+            speedup_scale=0.5 if self.config.enable_speedup else 1.0,
+            clock_fn=self._clock,
+        )
+        self.adaptive_gate = AdaptiveDecisionGate(
+            max_skip_ticks=int(self.config.adaptive_max_skip_ticks),
+            require_speedup_wakeup=bool(self.config.enable_speedup),
+        )
+        self.episodic_tracker = EpisodicMilestoneTracker()
+        self._runner_accepts_deploy_mask: bool = self._detect_runner_deploy_mask_support()
+
+    def _detect_runner_deploy_mask_support(self) -> bool:
+        infer_fn = getattr(self.policy_runner, "infer", None)
+        if not callable(infer_fn):
+            return False
+        try:
+            sig = inspect.signature(infer_fn)
+        except (TypeError, ValueError):
+            return False
+        if "legal_deploy_slot_mask" in sig.parameters:
+            return True
+        return any(p.kind == p.VAR_KEYWORD for p in sig.parameters.values())
+
+    def _resolve_context_mode(self) -> Literal["v11", "v10_4"]:
+        raw = str(self.config.context_mode or "auto").strip().lower()
+        if raw == "v11":
+            return "v11"
+        if raw == "v10_4":
+            return "v10_4"
+        return "v11" if bool(getattr(self.policy_runner, "is_v11", False)) else "v10_4"
 
     def close(self) -> None:
         """释放后台推理线程池资源。"""
@@ -281,17 +382,50 @@ class TacticalScheduler:
     def _infer_with_budget(
         self,
         encoded: EncodedPolicyInputs,
+        *,
+        legal_action_mask: np.ndarray | None = None,
+        legal_slot_mask: np.ndarray | None = None,
+        legal_cell_mask: np.ndarray | None = None,
+        legal_deploy_slot_mask: np.ndarray | None = None,
     ) -> tuple[PolicyDecision, bool, float]:
         t0 = float(self._clock())
         budget = max(0.01, float(self.config.inference_budget_s))
         c_len = encoded.grid_hw[0] * encoded.grid_hw[1]
+        eff_action_mask = (
+            legal_action_mask if legal_action_mask is not None else encoded.legal_action_mask
+        )
+        eff_slot_mask = (
+            legal_slot_mask if legal_slot_mask is not None else encoded.legal_slot_mask
+        )
+        eff_cell_mask = (
+            legal_cell_mask if legal_cell_mask is not None else encoded.legal_cell_mask
+        )
 
         def _call() -> PolicyDecision:
+            if self._runner_accepts_deploy_mask and legal_deploy_slot_mask is not None:
+                infer_any: Any = self.policy_runner.infer
+                return infer_any(
+                    encoded.state_tensors,
+                    legal_action_mask=eff_action_mask,
+                    legal_slot_mask=eff_slot_mask,
+                    legal_cell_mask=eff_cell_mask,
+                    legal_deploy_slot_mask=legal_deploy_slot_mask,
+                )
+            fallback_slot_mask = eff_slot_mask
+            if (
+                legal_deploy_slot_mask is not None
+                and eff_action_mask is not None
+                and len(eff_action_mask) >= 3
+                and bool(eff_action_mask[0])
+                and not bool(eff_action_mask[1])
+                and not bool(eff_action_mask[2])
+            ):
+                fallback_slot_mask = legal_deploy_slot_mask
             return self.policy_runner.infer(
                 encoded.state_tensors,
-                legal_action_mask=encoded.legal_action_mask,
-                legal_slot_mask=encoded.legal_slot_mask,
-                legal_cell_mask=encoded.legal_cell_mask,
+                legal_action_mask=eff_action_mask,
+                legal_slot_mask=fallback_slot_mask,
+                legal_cell_mask=eff_cell_mask,
             )
 
         future = self._executor.submit(_call)
@@ -302,9 +436,9 @@ class TacticalScheduler:
             elapsed_ms = (float(self._clock()) - t0) * 1000.0
             fallback = _fallback_wait_decision(
                 latency_ms=elapsed_ms,
-                legal_action_mask=encoded.legal_action_mask,
-                legal_slot_mask=encoded.legal_slot_mask,
-                legal_cell_mask=encoded.legal_cell_mask,
+                legal_action_mask=eff_action_mask,
+                legal_slot_mask=eff_slot_mask,
+                legal_cell_mask=eff_cell_mask,
                 squad_size=self.config.squad_size,
                 c_len=c_len,
             )
@@ -314,11 +448,105 @@ class TacticalScheduler:
         elapsed_ms = max(0.0, elapsed_s * 1000.0)
         if elapsed_s > budget or (decision.latency_ms / 1000.0) > budget:
             return (
-                _apply_timeout_highest_legal_action(decision, encoded.legal_action_mask),
+                _apply_timeout_highest_legal_action(decision, eff_action_mask),
                 True,
                 max(elapsed_ms, float(decision.latency_ms)),
             )
         return decision, False, max(elapsed_ms, float(decision.latency_ms))
+
+    def _apply_cooldown_to_masks(
+        self,
+        encoded: EncodedPolicyInputs,
+    ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, bool]:
+        """在推理前构造解耦的 deploy 冷却槽位掩码（不污染 skill/retreat 共享 slot_mask）。"""
+        act_mask = (
+            encoded.legal_action_mask.copy() if encoded.legal_action_mask is not None else None
+        )
+        shared_slot_mask = (
+            encoded.legal_slot_mask.copy() if encoded.legal_slot_mask is not None else None
+        )
+        deploy_slot_mask = (
+            encoded.legal_slot_mask.copy() if encoded.legal_slot_mask is not None else None
+        )
+        if not self.config.enable_action_cooldown:
+            return act_mask, shared_slot_mask, deploy_slot_mask, False
+
+        any_masked = False
+        now_s = float(self._clock())
+        if act_mask is not None and act_mask.shape[0] > 0 and bool(act_mask[0]):
+            if (
+                deploy_slot_mask is not None
+                and deploy_slot_mask.size > 0
+                and bool(deploy_slot_mask.any())
+            ):
+                for s_idx in range(len(deploy_slot_mask)):
+                    if bool(deploy_slot_mask[s_idx]) and self.cooldown_gate.is_suppressed(
+                        "deploy", s_idx, now_s=now_s
+                    ):
+                        deploy_slot_mask[s_idx] = False
+                        any_masked = True
+                if not deploy_slot_mask.any():
+                    # 仅当冷却确实屏蔽了原本全部可部署槽位，且 wait 合法时屏蔽 deploy
+                    if len(act_mask) > 3 and bool(act_mask[3]):
+                        act_mask[0] = False
+                        any_masked = True
+        return act_mask, shared_slot_mask, deploy_slot_mask, any_masked
+
+    @staticmethod
+    def _resolve_retreat_slot_key(decision: PolicyDecision, encoded: EncodedPolicyInputs) -> int:
+        slot_cell = encoded.state_tensors.get("slot_cell")
+        if isinstance(slot_cell, np.ndarray) and slot_cell.ndim >= 2:
+            row = slot_cell[0]
+            matches = np.flatnonzero(row == int(decision.cell_index))
+            if matches.size > 0:
+                return int(matches[0])
+        return int(decision.slot_index)
+
+    def _is_decision_cooldown_suppressed(
+        self,
+        decision: PolicyDecision,
+        encoded: EncodedPolicyInputs,
+    ) -> bool:
+        if not self.config.enable_action_cooldown:
+            return False
+        now_s = float(self._clock())
+        act = decision.action_type
+        if act == "deploy":
+            return self.cooldown_gate.is_suppressed(
+                "deploy",
+                int(decision.slot_index),
+                cell_idx=int(decision.cell_index),
+                is_virtual_slot=False,
+                now_s=now_s,
+            )
+        if act == "retreat":
+            r_key = self._resolve_retreat_slot_key(decision, encoded)
+            return self.cooldown_gate.is_suppressed(
+                "retreat",
+                r_key,
+                cell_idx=int(decision.cell_index),
+                is_virtual_slot=False,
+                now_s=now_s,
+            )
+        return False
+
+    @staticmethod
+    def _downgrade_decision_to_wait(decision: PolicyDecision) -> PolicyDecision:
+        return PolicyDecision(
+            action_type="wait",
+            action_index=3,
+            slot_index=decision.slot_index,
+            cell_index=decision.cell_index,
+            direction=decision.direction,
+            direction_index=decision.direction_index,
+            trigger_type=decision.trigger_type,
+            trigger_threshold=decision.trigger_threshold,
+            latency_ms=decision.latency_ms,
+            action_logits=decision.action_logits,
+            operator_logits=decision.operator_logits,
+            cell_logits=decision.cell_logits,
+            direction_logits=decision.direction_logits,
+        )
 
     def _execute_action(
         self,
@@ -359,7 +587,7 @@ class TacticalScheduler:
             fh.write(json.dumps(dict(payload), ensure_ascii=False) + "\n")
 
     def step(self) -> TickExecutionResult:
-        """执行单拍完整闭环（抓帧 -> 感知 -> 推理 -> 执行/重试/异常记录）。"""
+        """执行单拍完整闭环（抓帧 -> 感知 -> 记忆/门控 -> 推理 -> 冷却节流 -> 执行/重试）。"""
         self.tick_index += 1
         history: list[SchedulerState] = ["IDLE", "DECIDING"]
         self.state = "DECIDING"
@@ -368,22 +596,91 @@ class TacticalScheduler:
             self._speedup_applied = True
             try:
                 self.controller.toggle_speed()
+                self._speedup_active = True
+                self.cooldown_gate.set_speedup_scale(0.5)
             except Exception:
                 # 倍速切换失败不应阻断核心战术节拍
-                pass
+                self._speedup_active = False
+                self.cooldown_gate.set_speedup_scale(1.0)
+        elif not self.config.enable_speedup:
+            self.cooldown_gate.set_speedup_scale(1.0)
 
         cap_frame = self.capture.capture()
         frame_rgb = normalize_frame_720p(cap_frame.image)
         hud_obs = self.hud_recognizer.recognize(frame_rgb)
         battle_seconds = max(0.0, float(self._clock()) - self._start_time_s)
-        dynamic_raw = self.state_builder.build_dynamic_raw(
-            hud_obs,
-            battle_seconds=battle_seconds,
-            max_dp=self.config.max_dp,
-            unit_limit=self.config.unit_limit,
+        dynamic_raw: dict[str, Any] = dict(
+            self.state_builder.build_dynamic_raw(
+                hud_obs,
+                battle_seconds=battle_seconds,
+                max_dp=self.config.max_dp,
+                unit_limit=self.config.unit_limit,
+            )
         )
+        dynamic_raw["in_speedup"] = self._speedup_active
+        dynamic_raw["step_count"] = self.tick_index
+        if self.config.enable_episodic_memory:
+            mem_snap = self.episodic_tracker.observe_tick(dynamic_raw, tick=self.tick_index)
+            dynamic_raw["dual_timescale_memory"] = mem_snap
+
         encoded = self._encode_inputs(frame_rgb, hud_obs, dynamic_raw)
-        decision, timed_out, latency_ms = self._infer_with_budget(encoded)
+
+        gate_skipped = False
+        gate_reason = ""
+        if self.config.enable_adaptive_gate:
+            gate_state = dict(dynamic_raw)
+            if "coarse_vis_grid" in encoded.state_tensors:
+                gate_state["coarse_vis_grid"] = encoded.state_tensors["coarse_vis_grid"]
+            if "coarse_ally_hp" in encoded.state_tensors:
+                gate_state["coarse_ally_hp"] = encoded.state_tensors["coarse_ally_hp"]
+            if not gate_state.get("hand") and "slot_dyn" in encoded.state_tensors:
+                sd = np.asarray(encoded.state_tensors["slot_dyn"])
+                if sd.ndim == 3 and sd.shape[0] > 0:
+                    synth_hand: list[dict[str, Any]] = []
+                    for s_i in range(sd.shape[1]):
+                        if float(sd[0, s_i, 3]) > 0.5 and float(sd[0, s_i, 4]) < 0.5:
+                            synth_hand.append({"slot_index": s_i, "cost": 0.0})
+                    if synth_hand:
+                        gate_state["hand"] = synth_hand
+            should_invoke, gate_reason = self.adaptive_gate.should_invoke_policy(
+                gate_state,
+                prev_action_sent=self._prev_action_sent,
+            )
+            if not should_invoke:
+                gate_skipped = True
+                c_len = encoded.grid_hw[0] * encoded.grid_hw[1]
+                decision = _fallback_wait_decision(
+                    latency_ms=0.0,
+                    legal_action_mask=np.array([False, False, False, True], dtype=bool),
+                    legal_slot_mask=encoded.legal_slot_mask,
+                    legal_cell_mask=encoded.legal_cell_mask,
+                    squad_size=self.config.squad_size,
+                    c_len=c_len,
+                )
+                timed_out, latency_ms = False, 0.0
+            else:
+                act_mask, slot_mask, deploy_slot_mask, _ = self._apply_cooldown_to_masks(encoded)
+                decision, timed_out, latency_ms = self._infer_with_budget(
+                    encoded,
+                    legal_action_mask=act_mask,
+                    legal_slot_mask=slot_mask,
+                    legal_cell_mask=encoded.legal_cell_mask,
+                    legal_deploy_slot_mask=deploy_slot_mask,
+                )
+        else:
+            act_mask, slot_mask, deploy_slot_mask, _ = self._apply_cooldown_to_masks(encoded)
+            decision, timed_out, latency_ms = self._infer_with_budget(
+                encoded,
+                legal_action_mask=act_mask,
+                legal_slot_mask=slot_mask,
+                legal_cell_mask=encoded.legal_cell_mask,
+                legal_deploy_slot_mask=deploy_slot_mask,
+            )
+
+        cooldown_suppressed = False
+        if not gate_skipped and self._is_decision_cooldown_suppressed(decision, encoded):
+            cooldown_suppressed = True
+            decision = self._downgrade_decision_to_wait(decision)
 
         retries = 0
         last_err: str | None = None
@@ -393,6 +690,36 @@ class TacticalScheduler:
         for attempt in range(max_retries + 1):
             try:
                 action_taken = self._execute_action(decision, encoded)
+                if action_taken in ("deploy", "retreat") and self.config.enable_action_cooldown:
+                    if action_taken == "deploy":
+                        self.cooldown_gate.record_executed(
+                            "deploy",
+                            int(decision.slot_index),
+                            cell_idx=int(decision.cell_index),
+                            is_virtual_slot=False,
+                        )
+                    else:
+                        r_key = self._resolve_retreat_slot_key(decision, encoded)
+                        self.cooldown_gate.record_executed(
+                            "retreat",
+                            r_key,
+                            cell_idx=int(decision.cell_index),
+                            is_virtual_slot=False,
+                        )
+                if self.config.enable_episodic_memory and action_taken != "wait":
+                    cols = max(1, int(encoded.grid_hw[1]))
+                    r_pos, c_pos = divmod(max(0, int(decision.cell_index)), cols)
+                    self.episodic_tracker.record_action(
+                        {
+                            "type": action_taken.capitalize(),
+                            "slot_key": int(decision.slot_index),
+                            "location": [c_pos, r_pos],
+                            "direction": decision.direction,
+                        },
+                        dynamic_raw,
+                        tick=self.tick_index,
+                    )
+                self._prev_action_sent = action_taken != "wait"
                 self.state = "EXECUTED"
                 history.append("EXECUTED")
                 self.state = "IDLE"
@@ -407,6 +734,9 @@ class TacticalScheduler:
                     latency_ms=latency_ms,
                     error=None,
                     state_history=tuple(history),
+                    adaptive_gate_skipped=gate_skipped,
+                    adaptive_gate_reason=gate_reason,
+                    cooldown_suppressed=cooldown_suppressed,
                 )
             except Exception as exc:
                 last_err = f"{type(exc).__name__}: {exc}"
@@ -416,6 +746,7 @@ class TacticalScheduler:
                     history.append("RETRY")
                     continue
 
+        self._prev_action_sent = False
         self.state = "ANOMALY_WAIT"
         history.append("ANOMALY_WAIT")
         self._write_anomaly_record(
@@ -445,6 +776,9 @@ class TacticalScheduler:
             latency_ms=latency_ms,
             error=last_err,
             state_history=tuple(history),
+            adaptive_gate_skipped=gate_skipped,
+            adaptive_gate_reason=gate_reason,
+            cooldown_suppressed=cooldown_suppressed,
         )
 
     def run(
@@ -468,14 +802,20 @@ class TacticalScheduler:
 
 
 __all__ = [
+    "ActionCooldownGate",
+    "AdaptiveDecisionGate",
     "BattleStateProvider",
+    "ContextMode",
     "DefaultStaticContextEncoder",
     "EncodedPolicyInputs",
+    "EpisodicMilestoneTracker",
     "FrameToV10_4ContextEncoder",
+    "FrameToV11ContextEncoder",
     "PolicyRunnerProtocol",
     "SchedulerConfig",
     "SchedulerState",
     "StateEncoderFn",
     "TacticalScheduler",
     "TickExecutionResult",
+    "_resolve_default_bundled_onnx",
 ]

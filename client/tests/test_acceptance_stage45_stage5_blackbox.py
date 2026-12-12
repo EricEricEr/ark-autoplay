@@ -1156,4 +1156,7 @@ def test_stage5_packaged_zip_size_and_exe_self_check() -> None:
         assert payload["bridge_imported"] is False
         assert payload["heavy_modules_loaded"] == []
         assert payload["onnx_loaded"] is True
-        assert payload["model_variant"] == "v10_4_causal"
+        if payload.get("v11_ready"):
+            assert payload["model_variant"] == "v11_causal"
+        else:
+            assert payload["model_variant"] in ("v11_causal", "v10_4_causal")

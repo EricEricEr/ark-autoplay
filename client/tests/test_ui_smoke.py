@@ -13,7 +13,15 @@ from typing import Any
 import pytest
 
 from client.risk_notice import RiskNoticeNotAcceptedError, RiskNoticeStore
-from client.ui.app import BattleSessionConfig, ClientAppController, main, run_self_check
+from client.ui.app import (
+    BattleSessionConfig,
+    ClientAppController,
+    _resolve_default_bundled_onnx,
+    _resolve_default_bundled_squad_onnx,
+    _resolve_default_bundled_text_pack,
+    main,
+    run_self_check,
+)
 
 
 def _write_min_sources(src_dir: Path) -> None:
@@ -470,3 +478,163 @@ def test_default_battle_wiring_requires_onnx_and_stops_cleanly(tmp_path: Path) -
     assert ctrl.wait_battle(timeout=5.0) is True
     assert ctrl.battle_running is False
     assert cap_inst.closed is True
+
+
+def _locate_m4_bundled_triplet() -> tuple[Path | None, Path | None, Path | None]:
+    v11_env = os.environ.get("ARK_TEST_ONNX_V11", "").strip()
+    sq_env = os.environ.get("ARK_TEST_SQUAD_ONNX", "").strip()
+    tp_env = os.environ.get("ARK_TEST_TEXT_PACK", "").strip()
+    v11 = Path(v11_env) if v11_env and Path(v11_env).is_file() else None
+    sq = Path(sq_env) if sq_env and Path(sq_env).is_file() else None
+    tp = Path(tp_env) if tp_env and Path(tp_env).is_file() else None
+    dist_dir = os.environ.get("ARK_CLIENT_DIST_DIR", "").strip()
+    if dist_dir:
+        for sub in ("models", "dist/ArkClient/models", "_internal/models"):
+            base = Path(dist_dir) / sub
+            if v11 is None and (base / "v11_lite_int8.onnx").is_file():
+                v11 = base / "v11_lite_int8.onnx"
+            if sq is None and (base / "squad_builder_int8.onnx").is_file():
+                sq = base / "squad_builder_int8.onnx"
+            if tp is None and (base / "text_sem_pack.npz").is_file():
+                tp = base / "text_sem_pack.npz"
+    return v11, sq, tp
+
+
+def test_bundled_asset_resolution_priority_and_fallback(tmp_path: Path) -> None:
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    v10 = models_dir / "retrain_v10_4_int8.onnx"
+    v10.write_bytes(b"v10")
+    assert _resolve_default_bundled_onnx(tmp_path) == v10
+
+    v11 = models_dir / "v11_lite_int8.onnx"
+    v11.write_bytes(b"v11")
+    assert _resolve_default_bundled_onnx(tmp_path) == v11
+
+    sq = models_dir / "squad_builder_int8.onnx"
+    sq.write_bytes(b"sq")
+    assert _resolve_default_bundled_squad_onnx(tmp_path) == sq
+
+    tp = models_dir / "text_sem_pack.npz"
+    tp.write_bytes(b"tp")
+    assert _resolve_default_bundled_text_pack(tmp_path) == tp
+
+
+def test_controller_headless_recommend_squad_and_self_check_triplet(tmp_path: Path) -> None:
+    from ark_core.squad import SquadMemberChoice, SquadRecommendation
+
+    store = RiskNoticeStore(tmp_path / "risk.json")
+    src_dir = tmp_path / "public_src"
+    _write_min_sources(src_dir)
+    # 补充第二名干员与 skill_table 以丰富候选
+    (src_dir / "character_table.json").write_text(
+        json.dumps(
+            {
+                "char_118_yuki": {
+                    "name": "白雪",
+                    "profession": "SNIPER",
+                    "subProfessionId": "aoesniper",
+                    "rarity": "TIER_4",
+                    "position": "RANGED",
+                    "phases": [
+                        {
+                            "attributesKeyFrames": [
+                                {"data": {"maxHp": 1400, "atk": 760, "cost": 25}}
+                            ]
+                        }
+                    ],
+                    "skills": [],
+                },
+                "char_002_amiya": {
+                    "name": "阿米娅",
+                    "profession": "CASTER",
+                    "subProfessionId": "corecaster",
+                    "rarity": "TIER_5",
+                    "position": "RANGED",
+                    "phases": [
+                        {
+                            "attributesKeyFrames": [
+                                {"data": {"maxHp": 1680, "atk": 612, "cost": 20}}
+                            ]
+                        }
+                    ],
+                    "skills": [],
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    class _StubSquadRunner:
+        def recommend(
+            self,
+            stage_profile: Any,
+            candidates: Any,
+            *,
+            max_slots: int | None = None,
+            min_slots: int = 1,
+            stop_threshold: float = 0.5,
+        ) -> SquadRecommendation:
+            del max_slots, min_slots, stop_threshold
+            picked = tuple(
+                SquadMemberChoice(
+                    char_id=c.char_id,
+                    name=c.name,
+                    skill_index=c.skill_index,
+                    skill_id=c.skill_id,
+                    skill_level=c.skill_level,
+                    module_id=c.module_id,
+                    module_stage=c.module_stage,
+                    is_support=c.is_support,
+                    role_score=0.9,
+                    predicted_compatibility=0.88,
+                )
+                for c in candidates[:12]
+            )
+            return SquadRecommendation(
+                stage_id=stage_profile.stage_id,
+                selected_members=picked,
+                diversity_coverage={"阻挡": 0.5, "产费": 0.0, "对空": 1.0, "法伤": 1.0},
+                predicted_tolerance_score=0.85,
+                candidate_count=len(candidates),
+            )
+
+    dummy_sq = tmp_path / "squad_builder_int8.onnx"
+    dummy_sq.write_bytes(b"stub")
+    ctrl = ClientAppController(
+        risk_store=store,
+        data_dir=tmp_path / "data",
+        squad_runner_factory=lambda _p: _StubSquadRunner(),
+    )
+
+    with pytest.raises(RiskNoticeNotAcceptedError):
+        ctrl.load_squad_builder(dummy_sq)
+    with pytest.raises(RiskNoticeNotAcceptedError):
+        ctrl.recommend_squad("0-1", squad_onnx_path=dummy_sq)
+
+    ctrl.accept_risk_notice("squad_headless_test")
+    ctrl.initialize_data(local_source_dir=src_dir)
+
+    rec = ctrl.recommend_squad("0-1", squad_onnx_path=dummy_sq)
+    assert len(rec.selected_members) >= 1
+    assert len(rec.selected_members) <= 12
+    assert ctrl.last_squad_recommendation is rec
+    assert ctrl.battle_running is False  # 11-21 裁决④：战前配队推荐绝不自动启动作战
+
+    v11_onnx, real_sq, real_tp = _locate_m4_bundled_triplet()
+    if v11_onnx is not None and real_sq is not None and real_tp is not None:
+        rep = run_self_check(
+            onnx_path=v11_onnx,
+            squad_onnx_path=real_sq,
+            text_pack_path=real_tp,
+            strict_heavy=False,
+        )
+        assert rep["zero_maacore_verified"] is True
+        assert rep["onnx_loaded"] is True
+        assert rep["v11_ready"] is True
+        assert rep["model_variant"] == "v11_causal"
+        assert rep["squad_builder_ready"] is True
+        assert rep["text_pack_ready"] is True
+        assert rep["sample_latency_ms"] < 250.0
+        assert rep["squad_latency_ms"] < 250.0

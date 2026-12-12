@@ -20,11 +20,13 @@ import shutil
 import subprocess
 import sys
 import zipfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 DEFAULT_OUT_DIR = Path("E:/ark/_build/ark_client_dist")
 DEFAULT_MAX_ZIP_MB = 100.0
+DEFAULT_MAX_ASSETS_MB = 54.0
 ZIP_FILENAME = "ArkClient-Windows-x64.zip"
 
 EXCLUDED_MODULES: tuple[str, ...] = (
@@ -38,6 +40,7 @@ EXCLUDED_MODULES: tuple[str, ...] = (
     "scipy",
     "polars",
     "pandas",
+    "transformers",
     "sympy",
     "triton",
     "bridge",
@@ -165,22 +168,10 @@ def _build_pyinstaller_args(
         "client",
         "--hidden-import",
         "ark_core",
-        "--hidden-import",
+        "--collect-submodules",
         "ark_core.perception",
-        "--hidden-import",
-        "ark_core.perception.hud",
-        "--hidden-import",
-        "ark_core.perception.tile_map",
-        "--hidden-import",
-        "ark_core.perception.state_builder",
-        "--hidden-import",
+        "--collect-submodules",
         "ark_core.protocol",
-        "--hidden-import",
-        "ark_core.protocol.state",
-        "--hidden-import",
-        "ark_core.protocol.version",
-        "--hidden-import",
-        "ark_core.export",
         "--hidden-import",
         "ctypes.util",
         "--hidden-import",
@@ -193,6 +184,10 @@ def _build_pyinstaller_args(
         "tkinter.messagebox",
     ]
 
+    if (core_src / "ark_core" / "features").is_dir():
+        args.extend(["--collect-submodules", "ark_core.features"])
+    if (core_src / "ark_core" / "squad").is_dir():
+        args.extend(["--collect-submodules", "ark_core.squad"])
     if (core_src / "ark_core" / "stage45").is_dir():
         args.extend(["--collect-submodules", "ark_core.stage45"])
     if (core_src / "ark_core" / "perception" / "roster_visual.py").is_file():
@@ -215,6 +210,17 @@ def _build_pyinstaller_args(
     return args
 
 
+_FORBIDDEN_PATH_TOKENS: tuple[str, ...] = (
+    "maacore",
+    "pyarrow",
+    "/torch/",
+    "/bridge/",
+    "/polars/",
+    "/transformers/",
+    "/cv2/",
+)
+
+
 def scan_bundle_privacy_and_forbidden(app_dir: Path) -> tuple[dict[str, str], list[str], list[str]]:
     """扫描构建目录：计算 SHA-256 清单、检出个人用户路径字面量与禁止组件。"""
     home_str = str(Path.home())
@@ -231,8 +237,8 @@ def scan_bundle_privacy_and_forbidden(app_dir: Path) -> tuple[dict[str, str], li
         if not file.is_file():
             continue
         rel = file.relative_to(app_dir).as_posix()
-        rel_low = rel.lower()
-        if any(tok in rel_low for tok in ("maacore", "pyarrow", "/torch/", "/bridge/")):
+        rel_probe = f"/{rel.lower()}"
+        if any(tok in rel_probe for tok in _FORBIDDEN_PATH_TOKENS):
             forbidden_hits.append(rel)
         content = file.read_bytes()
         manifest[rel] = hashlib.sha256(content).hexdigest()
@@ -242,20 +248,54 @@ def scan_bundle_privacy_and_forbidden(app_dir: Path) -> tuple[dict[str, str], li
     return manifest, privacy_findings, forbidden_hits
 
 
+def _resolve_optional_asset(path: Path | None, label: str) -> Path | None:
+    if path is None:
+        return None
+    resolved = Path(path).expanduser().resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"指定的 {label} 文件不存在: {resolved}")
+    return resolved
+
+
+def _assert_report_no_personal_paths(report: Mapping[str, Any]) -> None:
+    home_str = str(Path.home())
+    if not home_str:
+        return
+    patterns = (
+        home_str,
+        home_str.replace("\\", "/"),
+        home_str.replace("\\", "\\\\"),
+    )
+
+    def _walk(node: Any) -> bool:
+        if isinstance(node, str):
+            return any(p in node for p in patterns)
+        if isinstance(node, Mapping):
+            return any(_walk(k) or _walk(v) for k, v in node.items())
+        if isinstance(node, (list, tuple)):
+            return any(_walk(x) for x in node)
+        return False
+
+    if _walk(report):
+        raise RuntimeError("构建报告包含个人用户目录路径字面量，中止分发")
+
+
 def build_client_bundle(
     *,
     out_dir: Path,
     onnx_path: Path | None = None,
+    squad_onnx_path: Path | None = None,
+    text_pack_path: Path | None = None,
     max_zip_mb: float = DEFAULT_MAX_ZIP_MB,
+    max_assets_mb: float = DEFAULT_MAX_ASSETS_MB,
     clean: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """执行完整的桌面端构建、隐私扫描、许可证打包与 zip 压缩校验。"""
     output = validate_output_dir(out_dir)
-    if onnx_path is not None:
-        onnx_path = Path(onnx_path).expanduser().resolve()
-        if not onnx_path.is_file():
-            raise FileNotFoundError(f"指定的 ONNX 模型文件不存在: {onnx_path}")
+    onnx_resolved = _resolve_optional_asset(onnx_path, "战术 ONNX 模型")
+    squad_resolved = _resolve_optional_asset(squad_onnx_path, "SquadBuilder ONNX 模型")
+    text_pack_resolved = _resolve_optional_asset(text_pack_path, "text_sem_pack.npz")
 
     client_root = Path(__file__).resolve().parents[1]
     repo_root = client_root.parent
@@ -273,17 +313,71 @@ def build_client_bundle(
         icon_path=icon_path,
     )
 
+    asset_specs: list[tuple[str, Path]] = []
+    if onnx_resolved is not None:
+        asset_specs.append(("policy_onnx", onnx_resolved))
+    if squad_resolved is not None:
+        asset_specs.append(("squad_onnx", squad_resolved))
+    if text_pack_resolved is not None:
+        asset_specs.append(("text_pack", text_pack_resolved))
+
+    max_assets_bytes = int(float(max_assets_mb) * 1024 * 1024)
+    planned_assets: dict[str, dict[str, Any]] = {}
+    planned_total_bytes = 0
+    for kind, src_p in asset_specs:
+        sz = src_p.stat().st_size
+        planned_total_bytes += sz
+        planned_assets[f"models/{src_p.name}"] = {
+            "kind": kind,
+            "filename": src_p.name,
+            "size_bytes": sz,
+            "size_mib": round(sz / (1024 * 1024), 4),
+        }
+
     if dry_run:
         return {
             "dry_run": True,
             "output_dir": str(output),
-            "onnx_path": str(onnx_path) if onnx_path else None,
+            "onnx_path": onnx_resolved.name if onnx_resolved else None,
+            "squad_onnx_path": squad_resolved.name if squad_resolved else None,
+            "text_pack_path": text_pack_resolved.name if text_pack_resolved else None,
+            "bundled_assets_planned": planned_assets,
+            "bundled_assets_total_bytes": planned_total_bytes,
+            "bundled_assets_total_mib": round(planned_total_bytes / (1024 * 1024), 4),
+            "max_assets_bytes": max_assets_bytes,
             "excluded_modules": list(EXCLUDED_MODULES),
             "pyinstaller_args": pyinstaller_args,
             "max_zip_bytes": int(max_zip_mb * 1024 * 1024),
         }
 
     output.mkdir(parents=True, exist_ok=True)
+    build_report_path = output / "build_report.json"
+    bundle_report_path = output / "bundle_report.json"
+
+    def _write_reports(rep: dict[str, Any]) -> None:
+        text = json.dumps(rep, ensure_ascii=False, indent=2)
+        build_report_path.write_text(text, encoding="utf-8")
+        bundle_report_path.write_text(text, encoding="utf-8")
+
+    if planned_total_bytes > max_assets_bytes:
+        pre_report: dict[str, Any] = {
+            "schema": "ark_client_build/2",
+            "bundled_assets": planned_assets,
+            "bundled_assets_total_bytes": planned_total_bytes,
+            "bundled_assets_total_mib": round(planned_total_bytes / (1024 * 1024), 4),
+            "max_assets_bytes": max_assets_bytes,
+            "excluded_modules": list(EXCLUDED_MODULES),
+            "privacy_findings": [],
+            "forbidden_hits": [],
+            "error": "bundled_assets_total_bytes_exceeded",
+        }
+        _assert_report_no_personal_paths(pre_report)
+        _write_reports(pre_report)
+        raise RuntimeError(
+            f"随包资产未压缩总体积超限: {planned_total_bytes} bytes "
+            f"({pre_report['bundled_assets_total_mib']} MiB) > {max_assets_bytes} bytes"
+        )
+
     if stage.exists():
         shutil.rmtree(stage)
     stage.mkdir(parents=True, exist_ok=True)
@@ -319,21 +413,40 @@ def build_client_bundle(
         shutil.copy2(stage / "LICENSE.txt", app_dir / "LICENSE.txt")
 
     bundled_onnx: str | None = None
-    if onnx_path is not None:
+    bundled_assets: dict[str, dict[str, Any]] = {}
+    bundled_assets_total_bytes = 0
+    if asset_specs:
         models_dir = app_dir / "models"
         models_dir.mkdir(parents=True, exist_ok=True)
-        dst_onnx = models_dir / onnx_path.name
-        shutil.copy2(onnx_path, dst_onnx)
-        bundled_onnx = dst_onnx.relative_to(app_dir).as_posix()
+        for kind, src_p in asset_specs:
+            dst_p = models_dir / src_p.name
+            shutil.copy2(src_p, dst_p)
+            rel_p = dst_p.relative_to(app_dir).as_posix()
+            raw_bytes = dst_p.read_bytes()
+            sz = len(raw_bytes)
+            bundled_assets_total_bytes += sz
+            bundled_assets[rel_p] = {
+                "kind": kind,
+                "filename": dst_p.name,
+                "size_bytes": sz,
+                "size_mib": round(sz / (1024 * 1024), 4),
+                "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+            }
+            if kind == "policy_onnx":
+                bundled_onnx = rel_p
 
     manifest, privacy_findings, forbidden_hits = scan_bundle_privacy_and_forbidden(app_dir)
     total_uncompressed_bytes = sum((app_dir / rel).stat().st_size for rel in manifest)
 
     report: dict[str, Any] = {
-        "schema": "ark_client_build/1",
+        "schema": "ark_client_build/2",
         "pyinstaller": importlib.metadata.version("pyinstaller"),
         "python": sys.version.split()[0],
         "onnx_bundled": bundled_onnx,
+        "bundled_assets": bundled_assets,
+        "bundled_assets_total_bytes": bundled_assets_total_bytes,
+        "bundled_assets_total_mib": round(bundled_assets_total_bytes / (1024 * 1024), 4),
+        "max_assets_bytes": max_assets_bytes,
         "collected_licenses": collected_licenses,
         "excluded_modules": list(EXCLUDED_MODULES),
         "privacy_findings": privacy_findings,
@@ -342,13 +455,19 @@ def build_client_bundle(
         "total_uncompressed_bytes": total_uncompressed_bytes,
         "files": manifest,
     }
-    report_path = output / "build_report.json"
 
+    if bundled_assets_total_bytes > max_assets_bytes:
+        _assert_report_no_personal_paths(report)
+        _write_reports(report)
+        raise RuntimeError(
+            f"随包资产未压缩总体积超限: {bundled_assets_total_bytes} bytes "
+            f"({report['bundled_assets_total_mib']} MiB) > {max_assets_bytes} bytes"
+        )
     if privacy_findings:
-        report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        _write_reports(report)
         raise RuntimeError(f"构建产物命中个人用户路径字面量，中止分发: {privacy_findings}")
     if forbidden_hits:
-        report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        _write_reports(report)
         raise RuntimeError(f"构建产物包含禁止依赖文件，中止分发: {forbidden_hits}")
 
     archive_path = output / ZIP_FILENAME
@@ -362,11 +481,12 @@ def build_client_bundle(
 
     zip_bytes = archive_path.stat().st_size
     max_zip_bytes = int(float(max_zip_mb) * 1024 * 1024)
-    report["zip_path"] = str(archive_path)
+    report["zip_path"] = archive_path.name
     report["zip_bytes"] = zip_bytes
     report["zip_mib"] = round(zip_bytes / (1024 * 1024), 3)
     report["max_zip_bytes"] = max_zip_bytes
-    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    _assert_report_no_personal_paths(report)
+    _write_reports(report)
 
     if zip_bytes > max_zip_bytes:
         raise RuntimeError(
@@ -378,8 +498,26 @@ def build_client_bundle(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="构建玩家端便携版分发包（<= 100 MiB）")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT_DIR, help="仓库外构建输出目录")
-    parser.add_argument("--onnx", type=Path, default=None, help="可选一并打包的 ONNX 模型文件")
+    parser.add_argument("--onnx", type=Path, default=None, help="可选一并打包的战术 ONNX 模型文件")
+    parser.add_argument(
+        "--squad-onnx",
+        type=Path,
+        default=None,
+        help="可选一并打包的 SquadBuilder 配队器 ONNX 模型文件",
+    )
+    parser.add_argument(
+        "--text-pack",
+        type=Path,
+        default=None,
+        help="可选一并打包的离线文本语义包 text_sem_pack.npz",
+    )
     parser.add_argument("--max-zip-mb", type=float, default=DEFAULT_MAX_ZIP_MB)
+    parser.add_argument(
+        "--max-assets-mb",
+        type=float,
+        default=DEFAULT_MAX_ASSETS_MB,
+        help="随包模型与文本语义包未压缩总体积上限（MiB，默认 54.0）",
+    )
     parser.add_argument("--clean", action="store_true", help="构建前清理输出目录")
     parser.add_argument(
         "--dry-run", action="store_true", help="仅检查配置与命令行参数，不调用 PyInstaller"
@@ -389,7 +527,10 @@ def main(argv: list[str] | None = None) -> int:
     summary = build_client_bundle(
         out_dir=args.out,
         onnx_path=args.onnx,
+        squad_onnx_path=args.squad_onnx,
+        text_pack_path=args.text_pack,
         max_zip_mb=args.max_zip_mb,
+        max_assets_mb=args.max_assets_mb,
         clean=args.clean,
         dry_run=args.dry_run,
     )
@@ -401,6 +542,9 @@ def main(argv: list[str] | None = None) -> int:
                 "zip_bytes": summary.get("zip_bytes"),
                 "zip_mib": summary.get("zip_mib"),
                 "total_uncompressed_bytes": summary.get("total_uncompressed_bytes"),
+                "bundled_assets": summary.get("bundled_assets")
+                or summary.get("bundled_assets_planned", {}),
+                "bundled_assets_total_mib": summary.get("bundled_assets_total_mib"),
                 "privacy_findings": summary.get("privacy_findings", []),
                 "forbidden_hits": summary.get("forbidden_hits", []),
             },

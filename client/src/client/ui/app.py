@@ -38,7 +38,7 @@ from client.input.base import InputError, TouchBackend
 from client.input.chain import FallbackTouchChain
 from client.input.controller import ArknightsTouchController, CoordinateMapper
 from client.input.nemu_touch import NemuTouchBackend
-from client.perception_encoder import FrameToV10_4ContextEncoder
+from client.perception_encoder import FrameToV11ContextEncoder
 from client.risk_notice import (
     RISK_NOTICE_TEXT,
     RISK_NOTICE_VERSION,
@@ -52,17 +52,53 @@ from client.scheduler import (
     SchedulerConfig,
     TacticalScheduler,
     TickExecutionResult,
+    _resolve_default_bundled_onnx,
 )
 
+_BUNDLED_SQUAD_CANDIDATES: tuple[str, ...] = (
+    "squad_builder_int8.onnx",
+    "squad_builder_fp32.onnx",
+)
+_BUNDLED_TEXT_PACK_NAME = "text_sem_pack.npz"
 
-def _resolve_default_bundled_onnx() -> Path | None:
-    """在打包运行环境（或带默认 models/ 目录）下探测附带的 ONNX 模型文件（INT8 优先）。"""
+
+def _resolve_default_bundled_squad_onnx(base_dir: Path | None = None) -> Path | None:
+    """探测随包分发的 SquadBuilder 配队器 ONNX 模型（INT8 优先）。"""
+    roots: list[Path] = []
+    if base_dir is not None:
+        roots.append(Path(base_dir))
+    elif getattr(sys, "frozen", False):
+        roots.append(Path(sys.executable).resolve().parent)
+
     candidates: list[Path] = []
-    if getattr(sys, "frozen", False):
-        exe_dir = Path(sys.executable).resolve().parent
-        for fn in ("retrain_v10_4_int8.onnx", "retrain_v10_4_fp32.onnx"):
-            candidates.append(exe_dir / "models" / fn)
-            candidates.append(exe_dir / "_internal" / "models" / fn)
+    for root in roots:
+        for fn in _BUNDLED_SQUAD_CANDIDATES:
+            candidates.append(root / "models" / fn)
+            candidates.append(root / "_internal" / "models" / fn)
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _resolve_default_bundled_text_pack(
+    base_dir: Path | None = None,
+    *,
+    data_dir: Path | None = None,
+) -> Path | None:
+    """探测随包分发或已初始化的离线中文文本语义包 ``text_sem_pack.npz``。"""
+    roots: list[Path] = []
+    if base_dir is not None:
+        roots.append(Path(base_dir))
+    elif getattr(sys, "frozen", False):
+        roots.append(Path(sys.executable).resolve().parent)
+
+    candidates: list[Path] = []
+    for root in roots:
+        for sub in ("models", "_internal/models", "assets", "_internal/assets"):
+            candidates.append(root / sub / _BUNDLED_TEXT_PACK_NAME)
+    if data_dir is not None:
+        candidates.append(Path(data_dir) / "features" / _BUNDLED_TEXT_PACK_NAME)
     for cand in candidates:
         if cand.is_file():
             return cand
@@ -80,6 +116,9 @@ class BattleSessionConfig:
     adb_path: str = "adb"
     mumu_path: str = ""
     enable_speedup: bool = True
+    enable_adaptive_gate: bool = False
+    enable_action_cooldown: bool = True
+    enable_episodic_memory: bool = True
     max_ticks: int = 10000
     squad: list[str] = field(default_factory=list)
 
@@ -113,6 +152,7 @@ class ClientAppController:
         stage45_estimator: Any = None,
         stage45_advisor: Any = None,
         roster_visual_fn: Callable[..., dict[str, Any]] | None = None,
+        squad_runner_factory: Callable[[Path], Any] | None = None,
     ) -> None:
         self.risk_store = risk_store or RiskNoticeStore()
         self.data_dir = Path(data_dir) if data_dir is not None else default_client_data_dir()
@@ -121,6 +161,7 @@ class ClientAppController:
         self._touch_factory = touch_factory
         self._policy_runner_factory = policy_runner_factory
         self._roster_visual_fn = roster_visual_fn
+        self._squad_runner_factory = squad_runner_factory
         self.battle_config = BattleSessionConfig()
         self.bootstrap_result: BootstrapResult | None = None
         self.battle_running: bool = False
@@ -135,6 +176,11 @@ class ClientAppController:
             estimator=stage45_estimator,
             advisor=stage45_advisor,
         )
+        self.squad_onnx_path: Path | None = None
+        self.text_pack_path: Path | None = None
+        self.squad_runner: Any = None
+        self.last_squad_recommendation: Any = None
+        self._unified_builder: Any = None
         self._stop_event = threading.Event()
         self._worker_thread: threading.Thread | None = None
         self._log_listeners: list[Callable[[str], None]] = []
@@ -192,6 +238,7 @@ class ClientAppController:
         result = initialize_public_game_data(cfg, progress_cb=progress_cb)
         self.data_dir = result.data_dir
         self.bootstrap_result = result
+        self._unified_builder = None
         self.append_log(
             f"公开数据初始化完成 (cache_hit={result.cache_hit}, stats={result.stats})"
         )
@@ -277,6 +324,10 @@ class ClientAppController:
                 controller,
                 config=SchedulerConfig(
                     enable_speedup=cfg.enable_speedup,
+                    enable_adaptive_gate=cfg.enable_adaptive_gate,
+                    enable_action_cooldown=cfg.enable_action_cooldown,
+                    enable_episodic_memory=cfg.enable_episodic_memory,
+                    context_mode="auto",
                     stage_code=cfg.stage_code,
                     data_dir=self.data_dir,
                     squad=tuple(cfg.squad),
@@ -519,6 +570,214 @@ class ClientAppController:
         )
         return report
 
+    def load_squad_builder(
+        self,
+        squad_onnx_path: str | Path | None = None,
+        *,
+        text_pack_path: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """加载 M2 ``SquadBuilder v1`` 配队器 ONNX 模型与可选离线文本语义包。"""
+        self.require_risk_accepted()
+        if squad_onnx_path is not None and str(squad_onnx_path).strip():
+            resolved_squad = Path(squad_onnx_path).expanduser().resolve()
+        else:
+            resolved_squad = _resolve_default_bundled_squad_onnx()
+        if resolved_squad is None or not resolved_squad.is_file():
+            raise FileNotFoundError(
+                f"未找到可用的 SquadBuilder ONNX 模型文件（squad_onnx_path={squad_onnx_path!r}）"
+            )
+
+        if self._squad_runner_factory is not None:
+            self.squad_runner = self._squad_runner_factory(resolved_squad)
+        else:
+            squad_mod = importlib.import_module("ark_core.squad")
+            runner_cls = getattr(squad_mod, "SquadBuilderRunner")
+            self.squad_runner = runner_cls(
+                resolved_squad,
+                intra_op_num_threads=4,
+                inter_op_num_threads=1,
+            )
+
+        self.squad_onnx_path = resolved_squad
+        if text_pack_path is not None and str(text_pack_path).strip():
+            tp = Path(text_pack_path).expanduser().resolve()
+            if not tp.is_file():
+                raise FileNotFoundError(f"指定的 text_sem_pack.npz 不存在: {tp}")
+            self.text_pack_path = tp
+        else:
+            self.text_pack_path = _resolve_default_bundled_text_pack(data_dir=self.data_dir)
+        self._unified_builder = None
+        self.append_log(
+            f"已加载 SquadBuilder 配队器: {resolved_squad.name}"
+            + (f" (text_pack={self.text_pack_path.name})" if self.text_pack_path else "")
+        )
+        return {
+            "loaded": True,
+            "squad_onnx_path": str(resolved_squad),
+            "text_pack_path": str(self.text_pack_path) if self.text_pack_path else None,
+        }
+
+    def _get_or_create_unified_builder(self, *, text_pack_path: Path | None = None) -> Any:
+        eff_tp = text_pack_path or self.text_pack_path or _resolve_default_bundled_text_pack(
+            data_dir=self.data_dir
+        )
+        if self._unified_builder is not None and (eff_tp is None or eff_tp == self.text_pack_path):
+            return self._unified_builder
+        raw_ct = self.data_dir / "raw" / "character_table.json"
+        if not raw_ct.is_file():
+            raise FileNotFoundError(
+                f"未找到已初始化的公开数据 ({raw_ct})，请先执行“初始化公开数据”。"
+            )
+        feat_mod = importlib.import_module("ark_core.features")
+        builder_cls = getattr(feat_mod, "UnifiedFeatureBuilder")
+        self._unified_builder = builder_cls.from_client_data_dir(
+            self.data_dir,
+            text_pack_path=eff_tp if (eff_tp is not None and eff_tp.is_file()) else None,
+        )
+        if eff_tp is not None and eff_tp.is_file():
+            self.text_pack_path = eff_tp
+        return self._unified_builder
+
+    @staticmethod
+    def _build_default_roster_fallback(builder: Any, *, max_ops: int = 48) -> dict[str, Any]:
+        """当用户尚未导入个人名册时，从已初始化公开数据构建均衡常规主力兜底名册。"""
+        ref_mod = importlib.import_module("ark_core.stage45.ref_pack")
+        op_cls = getattr(ref_mod, "NormalizedRosterOp")
+        rarity_order = {
+            "TIER_6": 6,
+            "TIER_5": 5,
+            "TIER_4": 4,
+            "TIER_3": 3,
+            "TIER_2": 2,
+            "TIER_1": 1,
+        }
+
+        scored: list[tuple[int, str, dict[str, Any]]] = []
+        for cid in getattr(builder, "playable_char_ids", ()):
+            cdata = builder.character_table.get(cid)
+            if not isinstance(cdata, Mapping):
+                continue
+            r_raw = str(cdata.get("rarity") or "TIER_3").upper()
+            r_val = rarity_order.get(r_raw, 3)
+            scored.append((r_val, str(cid), dict(cdata)))
+
+        # 按职业均衡抽样高星常规主力，兼顾推图覆盖与 4 核 CPU 耗时 (<80ms)
+        by_prof: dict[str, list[tuple[int, str, dict[str, Any]]]] = {}
+        for item in scored:
+            prof = str(item[2].get("profession") or "WARRIOR").upper()
+            by_prof.setdefault(prof, []).append(item)
+        for items in by_prof.values():
+            items.sort(key=lambda x: (-x[0], x[1]))
+
+        picked: list[tuple[int, str, dict[str, Any]]] = []
+        prof_keys = sorted(by_prof.keys())
+        round_idx = 0
+        while len(picked) < max_ops:
+            added = False
+            for pk in prof_keys:
+                bucket = by_prof[pk]
+                if round_idx < len(bucket):
+                    picked.append(bucket[round_idx])
+                    added = True
+                    if len(picked) >= max_ops:
+                        break
+            if not added:
+                break
+            round_idx += 1
+
+        out: dict[str, Any] = {}
+        for _, cid, cdata in picked:
+            phases = [ph for ph in (cdata.get("phases") or ()) if isinstance(ph, Mapping)]
+            max_el = max(0, len(phases) - 1)
+            max_lvl = 1
+            if phases:
+                kfs = phases[max_el].get("attributesKeyFrames") or ()
+                if kfs and isinstance(kfs[-1], Mapping):
+                    max_lvl = max(1, int(kfs[-1].get("level") or 1))
+            name = str(cdata.get("name") or cid)
+            out[name] = op_cls(
+                name=name,
+                char_id=cid,
+                elite=max_el,
+                level=max_lvl,
+                potential=1,
+                skill_level=7 if max_el >= 1 else 4,
+                skill_verified=True,
+                provenance="default_fallback",
+            )
+        return out
+
+    def recommend_squad(
+        self,
+        stage_code: str,
+        *,
+        roster: Mapping[str, Any] | Sequence[Any] | None = None,
+        support_roster: Mapping[str, Any] | Sequence[Any] | None = None,
+        squad_onnx_path: str | Path | None = None,
+        text_pack_path: str | Path | None = None,
+        max_slots: int | None = None,
+        min_slots: int = 1,
+        stop_threshold: float = 0.5,
+        allow_default_roster_fallback: bool = True,
+    ) -> Any:
+        """战前自适应配队建议（仅作本机参考展示，仍由玩家自行进关确认选阵）。"""
+        self.require_risk_accepted()
+        need_load = self.squad_runner is None or (
+            squad_onnx_path is not None and str(squad_onnx_path).strip()
+        )
+        if need_load:
+            self.load_squad_builder(squad_onnx_path, text_pack_path=text_pack_path)
+
+        tp_override = (
+            Path(text_pack_path).expanduser().resolve()
+            if (text_pack_path is not None and str(text_pack_path).strip())
+            else None
+        )
+        builder = self._get_or_create_unified_builder(text_pack_path=tp_override)
+        squad_mod = importlib.import_module("ark_core.squad")
+        ref_mod = importlib.import_module("ark_core.stage45.ref_pack")
+        normalize_fn = getattr(ref_mod, "normalize_roster")
+        build_profile_fn = getattr(squad_mod, "build_stage_squad_profile")
+        expand_fn = getattr(squad_mod, "expand_roster_to_candidates")
+
+        raw_roster = roster if roster is not None else self.stage45.roster
+        if raw_roster is None:
+            if not allow_default_roster_fallback:
+                raise RuntimeError("请先导入本地名册 JSON 或截图识别名册")
+            norm_roster = self._build_default_roster_fallback(builder)
+        else:
+            norm_roster = normalize_fn(raw_roster)
+
+        norm_support = normalize_fn(support_roster) if support_roster is not None else None
+        stage_profile = build_profile_fn(builder, stage_code)
+        candidates = expand_fn(
+            norm_roster,
+            builder,
+            support_roster=norm_support,
+            stage_profile=stage_profile,
+            expand_all_modules=True,
+        )
+        if not candidates:
+            raise ValueError(
+                f"关卡 {stage_code} 无可用候选干员配置（请检查公开数据与名册/禁选条件）"
+            )
+
+        if self.squad_runner is None:
+            raise RuntimeError("SquadBuilderRunner 尚未就绪")
+        rec = self.squad_runner.recommend(
+            stage_profile,
+            candidates,
+            max_slots=max_slots,
+            min_slots=min_slots,
+            stop_threshold=stop_threshold,
+        )
+        self.last_squad_recommendation = rec
+        self.append_log(
+            f"战前自适应配队建议 [{stage_code}]: 推荐 {len(rec.selected_members)} 人, "
+            f"容错评分={rec.predicted_tolerance_score:.3f}"
+        )
+        return rec
+
 
 class ArkClientWindow:
     """基于 Tkinter 的玩家端桌面主窗口（含不可跳过风险告知、数据引导、作战与阶段 4.5 面板）。"""
@@ -665,8 +924,22 @@ class ArkClientWindow:
         self._btn_advise = ttk.Button(s45_frame, text="生成建议", command=self._on_advise)
         self._btn_advise.grid(row=1, column=4, padx=4, pady=4)
 
+        self._squad_onnx_var = tk.StringVar(
+            value=str(_resolve_default_bundled_squad_onnx() or "")
+        )
+        ttk.Label(s45_frame, text="配队模型:").grid(row=2, column=0, sticky="w", pady=2)
+        ttk.Entry(s45_frame, textvariable=self._squad_onnx_var, width=28).grid(
+            row=2, column=1, columnspan=3, padx=4, sticky="ew", pady=2
+        )
+        self._btn_recommend_squad = ttk.Button(
+            s45_frame,
+            text="AI 自适应配队建议（供进关参考）",
+            command=self._on_recommend_squad,
+        )
+        self._btn_recommend_squad.grid(row=2, column=4, padx=4, pady=2)
+
         self._s45_output = tk.Text(s45_frame, height=6, state="disabled")
-        self._s45_output.grid(row=2, column=0, columnspan=5, sticky="ew", pady=4)
+        self._s45_output.grid(row=3, column=0, columnspan=5, sticky="ew", pady=4)
         s45_frame.columnconfigure(1, weight=1)
 
         # 4. 实时日志文本框
@@ -683,6 +956,7 @@ class ArkClientWindow:
             self._btn_import_roster,
             self._btn_ocr_roster,
             self._btn_advise,
+            self._btn_recommend_squad,
         ]
 
     def _set_main_controls_enabled(self, enabled: bool) -> None:
@@ -851,6 +1125,35 @@ class ArkClientWindow:
         except Exception as exc:
             self._messagebox.showerror("生成建议失败", str(exc), parent=self.root)
 
+    def _on_recommend_squad(self) -> None:
+        try:
+            stage_code = self._s45_stage_var.get().strip() or self._stage_var.get().strip() or "0-1"
+            squad_onnx = self._squad_onnx_var.get().strip()
+            rec = self.controller.recommend_squad(
+                stage_code,
+                squad_onnx_path=squad_onnx or None,
+            )
+            lines = [
+                f"[战前推荐参考 - 请自行进关确认选人] 关卡 {stage_code} ({rec.stage_id}) | "
+                f"推荐 {len(rec.selected_members)} 人 | "
+                f"容错评分: {rec.predicted_tolerance_score:.3f}"
+            ]
+            for idx, m in enumerate(rec.selected_members, start=1):
+                mod_txt = f" 模组:{m.module_id}(Lv.{m.module_stage})" if m.module_id else ""
+                sup_txt = " [助战]" if m.is_support else ""
+                lines.append(
+                    f"  {idx:2d}. {m.name}{sup_txt} | 技能{m.skill_index} (Lv.{m.skill_level})"
+                    f"{mod_txt} | 适配={m.predicted_compatibility:.3f}"
+                )
+            cov_str = " / ".join(f"{k}:{v:.2f}" for k, v in rec.diversity_coverage.items())
+            lines.append(f"职能覆盖: {cov_str}")
+            self._s45_output.configure(state="normal")
+            self._s45_output.delete("1.0", "end")
+            self._s45_output.insert("1.0", "\n".join(lines))
+            self._s45_output.configure(state="disabled")
+        except Exception as exc:
+            self._messagebox.showerror("战前配队推荐失败", str(exc), parent=self.root)
+
     def run(self) -> None:
         self.root.mainloop()
 
@@ -858,6 +1161,8 @@ class ArkClientWindow:
 def run_self_check(
     *,
     onnx_path: Path | None = None,
+    squad_onnx_path: Path | None = None,
+    text_pack_path: Path | None = None,
     data_dir: Path | None = None,
     strict_heavy: bool = True,
 ) -> dict[str, Any]:
@@ -878,6 +1183,7 @@ def run_self_check(
 
     resolved_onnx = onnx_path if onnx_path is not None else _resolve_default_bundled_onnx()
     onnx_loaded = False
+    v11_ready = False
     model_variant: str | None = None
     sample_latency_ms: float | None = None
     onnx_error: str | None = None
@@ -888,7 +1194,8 @@ def run_self_check(
             intra_op_num_threads=4,
             inter_op_num_threads=1,
         )
-        encoder = FrameToV10_4ContextEncoder(data_dir=data_dir)
+        compat = "v11" if runner.is_v11 else "v10_4"
+        encoder = FrameToV11ContextEncoder(data_dir=data_dir, compat_mode=compat)
         probe = np.full((720, 1280, 3), 78, dtype=np.uint8)
         probe[250:258, 420:470] = (14, 14, 14)
         probe[252:255, 422:454] = (232, 62, 36)
@@ -902,18 +1209,83 @@ def run_self_check(
             legal_cell_mask=encoded.legal_cell_mask,
         )
         onnx_loaded = True
+        v11_ready = bool(runner.is_v11)
         model_variant = runner.model_variant
         sample_latency_ms = round(float(decision.latency_ms), 3)
+
+    resolved_squad = (
+        squad_onnx_path
+        if squad_onnx_path is not None
+        else _resolve_default_bundled_squad_onnx()
+    )
+    squad_builder_ready = False
+    squad_latency_ms: float | None = None
+    if resolved_squad is not None and Path(resolved_squad).is_file():
+        import time as _time
+
+        squad_mod = importlib.import_module("ark_core.squad")
+        sq_runner = squad_mod.SquadBuilderRunner(
+            resolved_squad,
+            intra_op_num_threads=4,
+            inter_op_num_threads=1,
+        )
+        probe_profile = squad_mod.StageSquadProfile(stage_id="self_check_probe")
+        probe_cand = squad_mod.SquadCandidateLoadout(
+            char_id="probe_char",
+            name="探针干员",
+            profession="WARRIOR",
+            sub_profession="fearless",
+            position="MELEE",
+            rarity_tier=6,
+            elite=2,
+            level=90,
+            potential=1,
+            trust=100.0,
+            skill_index=1,
+            skill_id="probe_skill",
+            skill_level=7,
+            module_id="",
+            module_stage=0,
+            is_support=False,
+            cost=18.0,
+            block_cnt=1.0,
+            can_anti_stealth=False,
+            loadout_vec=np.zeros((squad_mod.CANDIDATE_LOADOUT_DIM,), dtype=np.float32),
+            role_probs_16=np.zeros((16,), dtype=np.float32),
+            combat_flags_6=np.zeros((6,), dtype=np.float32),
+            damage_type_5=np.zeros((5,), dtype=np.float32),
+        )
+        t0_sq = _time.perf_counter()
+        sq_rec = sq_runner.recommend(probe_profile, [probe_cand])
+        squad_latency_ms = round((_time.perf_counter() - t0_sq) * 1000.0, 3)
+        squad_builder_ready = len(sq_rec.selected_members) >= 1
+
+    resolved_text = (
+        text_pack_path
+        if text_pack_path is not None
+        else _resolve_default_bundled_text_pack(data_dir=data_dir)
+    )
+    text_pack_ready = False
+    if resolved_text is not None and Path(resolved_text).is_file():
+        tp_mod = importlib.import_module("ark_core.features.text_pack")
+        tp_obj = tp_mod.TextSemPack.load(resolved_text)
+        text_pack_ready = bool(tp_obj.is_loaded or Path(resolved_text).stat().st_size > 0)
 
     return {
         **zero_status,
         "risk_notice_version": RISK_NOTICE_VERSION,
         "heavy_modules_loaded": forbidden_heavy,
         "onnx_loaded": onnx_loaded,
+        "v11_ready": v11_ready,
         "onnx_path": str(resolved_onnx) if resolved_onnx is not None else None,
         "model_variant": model_variant,
         "sample_latency_ms": sample_latency_ms,
         "onnx_error": onnx_error,
+        "squad_builder_ready": squad_builder_ready,
+        "squad_onnx_path": str(resolved_squad) if resolved_squad is not None else None,
+        "squad_latency_ms": squad_latency_ms,
+        "text_pack_ready": text_pack_ready,
+        "text_pack_path": str(resolved_text) if resolved_text is not None else None,
         "data_dir": str(data_dir) if data_dir is not None else str(default_client_data_dir()),
     }
 
@@ -925,6 +1297,12 @@ def main(argv: list[str] | None = None) -> int:
         "--self-check", action="store_true", help="无窗口执行零 MAA 与 ONNX 运行期自检"
     )
     parser.add_argument("--onnx", type=Path, default=None, help="可选 ONNX 模型路径")
+    parser.add_argument(
+        "--squad-onnx", type=Path, default=None, help="可选 SquadBuilder 配队器 ONNX 模型路径"
+    )
+    parser.add_argument(
+        "--text-pack", type=Path, default=None, help="可选离线文本语义包 text_sem_pack.npz 路径"
+    )
     parser.add_argument("--data-dir", type=Path, default=None, help="可选公开数据初始化目录")
     parser.add_argument(
         "--risk-notice-path",
@@ -935,7 +1313,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.self_check:
-        report = run_self_check(onnx_path=args.onnx, data_dir=args.data_dir)
+        report = run_self_check(
+            onnx_path=args.onnx,
+            squad_onnx_path=args.squad_onnx,
+            text_pack_path=args.text_pack,
+            data_dir=args.data_dir,
+        )
         print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
         return 0
 
@@ -950,8 +1333,12 @@ __all__ = [
     "ArkClientWindow",
     "BattleSessionConfig",
     "ClientAppController",
+    "FrameToV11ContextEncoder",
     "RiskNoticeNotAcceptedError",
     "Stage45State",
+    "_resolve_default_bundled_onnx",
+    "_resolve_default_bundled_squad_onnx",
+    "_resolve_default_bundled_text_pack",
     "main",
     "run_self_check",
 ]

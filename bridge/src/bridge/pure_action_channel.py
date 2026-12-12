@@ -1348,6 +1348,8 @@ class PurePythonActionChannel:
         cur_card_xy = card_xy
         res: dict[str, Any] = {}
         swap_events: list[dict[str, Any]] = []
+        tried_same_cost_slots: set[int] = set()
+        fallback_peer_swap: tuple[int, str] | None = None
 
         def _build_verify_panel_fn() -> Any | None:
             if (
@@ -1420,44 +1422,120 @@ class PurePythonActionChannel:
                     **deploy_kwargs,
                 )
                 wrong_op = res.get("wrong_operator_detected")
-                if not (
+                tried_same_cost_slots.add(cur_slot_idx)
+                if (
                     res.get("aborted")
                     and wrong_op
                     and hb_rec is not None
                     and hasattr(hb_rec, "correct_operator_anchor_from_panel")
                 ):
-                    break
-                wrong_nm = str(wrong_op)
-                corrected = hb_rec.correct_operator_anchor_from_panel(
-                    dragged_slot_index=cur_slot_idx,
-                    actual_name=wrong_nm,
-                    expected_name=op_name,
-                )
-                swap_rec = {
-                    "expected": op_name,
-                    "actual": wrong_nm,
-                    "old_slot": cur_slot_idx,
-                    "new_slot": int(corrected.slot_index)
-                    if corrected is not None
-                    else None,
-                }
-                swap_events.append(swap_rec)
-                self.panel_identity_swaps.append(swap_rec)
-                if corrected is None or int(corrected.slot_index) == cur_slot_idx:
-                    break
-                # 同步刷新上下文手牌坐标并立即用纠正后的真槽位重试部署
-                snap_now = getattr(hb_rec, "last_snapshot", None)
-                if snap_now is not None:
-                    for h_it in self._context_hand:
-                        if not isinstance(h_it, dict):
-                            continue
-                        h_n = str(h_it.get("name") or "")
-                        vis_s = snap_now.by_name.get(h_n) if h_n else None
-                        if vis_s is not None and not vis_s.is_token:
-                            h_it["rect"] = vis_s.to_rect_720p()
-                            h_it["slot_index"] = int(vis_s.slot_index)
-                cur_slot_idx = int(corrected.slot_index)
-                cur_card_xy = corrected.center_xy_720p
+                    wrong_nm = str(wrong_op)
+                    corrected = hb_rec.correct_operator_anchor_from_panel(
+                        dragged_slot_index=cur_slot_idx,
+                        actual_name=wrong_nm,
+                        expected_name=op_name,
+                    )
+                    swap_rec = {
+                        "expected": op_name,
+                        "actual": wrong_nm,
+                        "old_slot": cur_slot_idx,
+                        "new_slot": int(corrected.slot_index)
+                        if corrected is not None
+                        else None,
+                    }
+                    swap_events.append(swap_rec)
+                    self.panel_identity_swaps.append(swap_rec)
+                    if corrected is None or int(corrected.slot_index) == cur_slot_idx:
+                        break
+                    snap_now = getattr(hb_rec, "last_snapshot", None)
+                    if snap_now is not None:
+                        for h_it in self._context_hand:
+                            if not isinstance(h_it, dict):
+                                continue
+                            h_n = str(h_it.get("name") or "")
+                            vis_s = snap_now.by_name.get(h_n) if h_n else None
+                            if vis_s is not None and not vis_s.is_token:
+                                h_it["rect"] = vis_s.to_rect_720p()
+                                h_it["slot_index"] = int(vis_s.slot_index)
+                    cur_slot_idx = int(corrected.slot_index)
+                    cur_card_xy = corrected.center_xy_720p
+                    fallback_peer_swap = None
+                    continue
+
+                # 同费跨站位错抓（如 0-11 夜刀近战 vs 巡林者远程）因格型不合法
+                # 弹不出朝向菱形，verify_panel_fn 无法触发；此时换试同费备选槽。
+                if (
+                    res.get("aborted")
+                    and not wrong_op
+                    and src_kind == "hand"
+                    and choose_facing
+                    and op_name
+                    and hb_rec is not None
+                    and hasattr(hb_rec, "needs_panel_identity_verify")
+                    and hb_rec.needs_panel_identity_verify(op_name)
+                ):
+                    snap_now = getattr(hb_rec, "last_snapshot", None)
+                    next_peer_slot: Any | None = None
+                    next_peer_name = ""
+                    if snap_now is not None and hasattr(hb_rec, "same_cost_candidates"):
+                        for peer_nm in hb_rec.same_cost_candidates(op_name):
+                            if peer_nm == op_name:
+                                continue
+                            cand_sl = snap_now.by_name.get(peer_nm)
+                            if (
+                                cand_sl is not None
+                                and not cand_sl.is_token
+                                and not cand_sl.is_cooling
+                                and int(cand_sl.slot_index) not in tried_same_cost_slots
+                            ):
+                                next_peer_slot = cand_sl
+                                next_peer_name = str(peer_nm)
+                                break
+                    if next_peer_slot is not None:
+                        fallback_peer_swap = (cur_slot_idx, next_peer_name)
+                        cur_slot_idx = int(next_peer_slot.slot_index)
+                        cur_card_xy = next_peer_slot.center_xy_720p
+                        _LOG.info(
+                            "同费未弹菱形自动回退尝试同费备选槽: expected=%s "
+                            "retry_peer=%s old_slot=%d -> new_slot=%d",
+                            op_name,
+                            next_peer_name,
+                            fallback_peer_swap[0],
+                            cur_slot_idx,
+                        )
+                        continue
+                if (
+                    not res.get("aborted")
+                    and fallback_peer_swap is not None
+                    and hb_rec is not None
+                    and hasattr(hb_rec, "correct_operator_anchor_from_panel")
+                ):
+                    orig_bad_slot, swapped_peer_nm = fallback_peer_swap
+                    hb_rec.correct_operator_anchor_from_panel(
+                        dragged_slot_index=orig_bad_slot,
+                        actual_name=swapped_peer_nm,
+                        expected_name=op_name,
+                    )
+                    swap_rec = {
+                        "expected": op_name,
+                        "actual": swapped_peer_nm,
+                        "old_slot": orig_bad_slot,
+                        "new_slot": cur_slot_idx,
+                        "reason": "same_cost_diamond_missing_fallback",
+                    }
+                    swap_events.append(swap_rec)
+                    self.panel_identity_swaps.append(swap_rec)
+                    snap_now = getattr(hb_rec, "last_snapshot", None)
+                    if snap_now is not None:
+                        for h_it in self._context_hand:
+                            if not isinstance(h_it, dict):
+                                continue
+                            h_n = str(h_it.get("name") or "")
+                            vis_s = snap_now.by_name.get(h_n) if h_n else None
+                            if vis_s is not None and not vis_s.is_token:
+                                h_it["rect"] = vis_s.to_rect_720p()
+                                h_it["slot_index"] = int(vis_s.slot_index)
+                break
             if swap_events and isinstance(res, dict):
                 res["panel_identity_swaps"] = swap_events
         except Exception as exc:  # noqa: BLE001

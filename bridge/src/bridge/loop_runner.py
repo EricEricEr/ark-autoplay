@@ -98,6 +98,18 @@ from ark_core.protocol.action_cooldown import (
     ActionCooldownGate,
     extract_action_cooldown_key,
 )
+from ark_core.runtime.battle_ledger import (
+    MAX_PLAUSIBLE_DP as MAX_PLAUSIBLE_DP,
+)
+from ark_core.runtime.battle_ledger import (
+    BattleLedger as BattleLedger,
+)
+from ark_core.runtime.battle_ledger import (
+    is_dp_drop_confirmed as is_dp_drop_confirmed,
+)
+from ark_core.runtime.battle_ledger import (
+    synthesize_operator_deployments,
+)
 
 from bridge.adaptive_decision import (
     DEFAULT_MAX_SKIP_TICKS,
@@ -696,7 +708,64 @@ def synthesize_battle_state(
     device_trigger_counts: list[int] = [0] * len(dev_list)
 
     has_virtual_activity = False
+    # 常规干员在场坐标/朝向委托 ark_core.runtime.battle_ledger，消除漂移
     deployed_by_name: dict[str, dict[str, Any]] = {}
+    base_op_deployed = synthesize_operator_deployments(squad_names, history)
+    for op_name, base_entry in base_op_deployed.items():
+        entry: dict[str, Any] = dict(base_entry)
+        sk_type: Any = (
+            skill_type_by_name[op_name]
+            if skill_type_by_name is not None and op_name in skill_type_by_name
+            else emit_dep_meta.get(op_name, {}).get("skill_type")
+        )
+        if isinstance(sk_type, str) and sk_type.strip():
+            entry["skill_type"] = sk_type.strip()
+
+        sk_ready: Any = (
+            skill_ready_by_name[op_name]
+            if skill_ready_by_name is not None and op_name in skill_ready_by_name
+            else emit_dep_meta.get(op_name, {}).get("skill_ready")
+        )
+        if isinstance(sk_ready, bool):
+            entry["skill_ready"] = sk_ready
+
+        ally_vis = (
+            ally_visual_status_by_name.get(op_name)
+            if ally_visual_status_by_name is not None
+            else None
+        )
+        raw_hp_c: Any = (
+            ally_vis.get("hp_ratio_coarse")
+            if isinstance(ally_vis, dict) and "hp_ratio_coarse" in ally_vis
+            else emit_dep_meta.get(op_name, {}).get("hp_ratio_coarse")
+        )
+        if (
+            isinstance(raw_hp_c, numbers.Real)
+            and not isinstance(raw_hp_c, bool)
+            and math.isfinite(float(raw_hp_c))
+        ):
+            f_hp_c = float(raw_hp_c)
+            entry["hp_ratio_coarse"] = (
+                0.0 if f_hp_c <= 0.0 else quantize_ally_hp_ratio(f_hp_c)
+            )
+
+        raw_up_c: Any = (
+            ally_vis.get("under_pressure")
+            if isinstance(ally_vis, dict) and "under_pressure" in ally_vis
+            else emit_dep_meta.get(op_name, {}).get("under_pressure")
+        )
+        if isinstance(raw_up_c, bool):
+            entry["under_pressure"] = 1 if raw_up_c else 0
+        elif isinstance(raw_up_c, numbers.Real) and math.isfinite(float(raw_up_c)):
+            entry["under_pressure"] = 1 if float(raw_up_c) >= 0.5 else 0
+
+        raw_sc_emit = emit_dep_meta.get(op_name, {}).get("slot_cost")
+        sc_emit_int = _valid_int_val(raw_sc_emit)
+        if sc_emit_int is not None and sc_emit_int >= 0:
+            entry["slot_cost"] = sc_emit_int
+
+        deployed_by_name[op_name] = entry
+
     speedup_toggles = 0
 
     for act in history:
@@ -710,82 +779,17 @@ def synthesize_battle_state(
         act_id = str(act.get("token_id") or act.get("id") or "").strip()
         act_keys = _entity_match_keys(act)
 
-        # 1. 常规编队干员动作（排除显式标记为虚拟实体的同名冲突）
+        # 1. 常规干员基础在场映射已合成，此处仅补动作级 slot_cost 覆写
         if (
             name
             and name in squad_names
             and atype in ("Deploy", "Retreat")
             and v9_kind not in ("token", "stage_token", "summon", "stage_device")
         ):
-            if atype == "Deploy":
-                entry: dict[str, Any] = {"name": name}
-                parsed_loc = _parse_deploy_location(act.get("location"))
-                if parsed_loc is not None:
-                    row, col = parsed_loc
-                    entry["row"] = row
-                    entry["col"] = col
-                direction = act.get("direction")
-                if isinstance(direction, str) and direction:
-                    entry["direction"] = str(direction)
-
-                sk_type: Any = (
-                    skill_type_by_name[name]
-                    if skill_type_by_name is not None and name in skill_type_by_name
-                    else emit_dep_meta.get(name, {}).get("skill_type")
-                )
-                if isinstance(sk_type, str) and sk_type.strip():
-                    entry["skill_type"] = sk_type.strip()
-
-                sk_ready: Any = (
-                    skill_ready_by_name[name]
-                    if skill_ready_by_name is not None and name in skill_ready_by_name
-                    else emit_dep_meta.get(name, {}).get("skill_ready")
-                )
-                if isinstance(sk_ready, bool):
-                    entry["skill_ready"] = sk_ready
-
-                raw_sc = act.get(
-                    "slot_cost", emit_dep_meta.get(name, {}).get("slot_cost")
-                )
-                sc_int = _valid_int_val(raw_sc)
+            if atype == "Deploy" and name in deployed_by_name:
+                sc_int = _valid_int_val(act.get("slot_cost"))
                 if sc_int is not None and sc_int >= 0:
-                    entry["slot_cost"] = sc_int
-
-                ally_vis = (
-                    ally_visual_status_by_name.get(name)
-                    if ally_visual_status_by_name is not None
-                    else None
-                )
-                raw_hp_c: Any = (
-                    ally_vis.get("hp_ratio_coarse")
-                    if isinstance(ally_vis, dict) and "hp_ratio_coarse" in ally_vis
-                    else emit_dep_meta.get(name, {}).get("hp_ratio_coarse")
-                )
-                if (
-                    isinstance(raw_hp_c, numbers.Real)
-                    and not isinstance(raw_hp_c, bool)
-                    and math.isfinite(float(raw_hp_c))
-                ):
-                    f_hp_c = float(raw_hp_c)
-                    entry["hp_ratio_coarse"] = (
-                        0.0 if f_hp_c <= 0.0 else quantize_ally_hp_ratio(f_hp_c)
-                    )
-
-                raw_up_c: Any = (
-                    ally_vis.get("under_pressure")
-                    if isinstance(ally_vis, dict) and "under_pressure" in ally_vis
-                    else emit_dep_meta.get(name, {}).get("under_pressure")
-                )
-                if isinstance(raw_up_c, bool):
-                    entry["under_pressure"] = 1 if raw_up_c else 0
-                elif isinstance(raw_up_c, numbers.Real) and math.isfinite(
-                    float(raw_up_c)
-                ):
-                    entry["under_pressure"] = 1 if float(raw_up_c) >= 0.5 else 0
-
-                deployed_by_name[name] = entry
-            elif atype == "Retreat":
-                deployed_by_name.pop(name, None)
+                    deployed_by_name[name]["slot_cost"] = sc_int
             continue
 
         # 2. 虚拟关卡道具（Token）部署与撤回
@@ -1522,6 +1526,14 @@ def _is_unspent_ghost_deploy(
     ):
         return False
     if int(new_t_ms) < int(prev_t_ms):
+        return False
+    # 与 ark_core.runtime.battle_ledger.MAX_PLAUSIBLE_DP 统一的 DP 脏读保护
+    if (
+        float(prev_costs) < 0.0
+        or float(prev_costs) > float(MAX_PLAUSIBLE_DP)
+        or float(new_costs) < 0.0
+        or float(new_costs) > float(MAX_PLAUSIBLE_DP)
+    ):
         return False
 
     op_name = str((pending.get("action") or {}).get("name") or "")

@@ -355,13 +355,13 @@ def test_scan_bottom_hand_bar_unpacks_tuples_and_breaks_at_empty_slot() -> None:
 
     rng = np.random.default_rng(7)
     frame = np.zeros((720, 1280, 3), dtype=np.uint8)
-    # 槽位 0、1 放入冷色调高纹理假立绘（非冷却、非召唤物）
-    patch_r = rng.integers(50, 190, size=(114, 108, 3), dtype=np.uint8)
+    # 槽位 0、1 按真实 720p 标准步长 118.67px 放入冷色调高纹理假立绘（非冷却、非召唤物）
+    patch_r = rng.integers(50, 190, size=(114, 116, 3), dtype=np.uint8)
     patch_r[..., 0] = np.clip(patch_r[..., 0] // 2, 20, 95)
-    frame[602:716, 1168:1276] = patch_r
-    frame[602:716, 1054:1162] = patch_r
+    frame[602:716, 1162:1278] = patch_r
+    frame[602:716, 1043:1159] = patch_r
     # 槽位 2..7 保持全黑空槽，槽位 8 放入高纹理亮地板干扰
-    frame[602:716, 232:340] = patch_r
+    frame[602:716, 212:328] = patch_r
 
     slots = _scan_bottom_hand_bar_slots(frame, max_slots=10)
     assert [s["slot_index"] for s in slots] == [0, 1]

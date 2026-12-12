@@ -915,18 +915,27 @@ class UnifiedFeatureBuilder:
             cell_v = int(dep.get("cell_index", dep.get("cell", -1)))
             if cell_v < 0 and "row" in dep and "col" in dep:
                 cell_v = int(dep["row"]) * cols + int(dep["col"])
-            dir_v = int(dep.get("direction_index", dep.get("dir", 0)))
+            raw_dir = dep.get("direction_index", dep.get("dir", dep.get("direction", 0)))
+            if isinstance(raw_dir, int) and not isinstance(raw_dir, bool):
+                dir_v = raw_dir if 0 <= raw_dir < 4 else 0
+            else:
+                dir_v = {"RIGHT": 0, "DOWN": 1, "LEFT": 2, "UP": 3}.get(
+                    str(raw_dir or "RIGHT").strip().upper(), 0
+                )
+            slot_v = int(dep.get("slot_index", idx))
+            if not (0 <= slot_v < s_len):
+                slot_v = idx
             if 0 <= cell_v < c_len:
-                slot_cell[0, idx] = cell_v
-                slot_dir[0, idx] = dir_v if 0 <= dir_v < 4 else 0
+                slot_cell[0, slot_v] = cell_v
+                slot_dir[0, slot_v] = dir_v
                 deployed_cells.append(cell_v)
                 cells_45[0, cell_v, 23] = 1.0  # history[0] = occ
-            slot_dyn[0, idx, 0] = 1.0
+            slot_dyn[0, slot_v, 0] = 1.0
             if dep.get("skill_ready"):
-                slot_dyn[0, idx, 1] = 1.0
-                slot_dyn[0, idx, 6] = 1.0
+                slot_dyn[0, slot_v, 1] = 1.0
+                slot_dyn[0, slot_v, 6] = 1.0
             if dep.get("skill_active"):
-                ally_skill_active[0, idx, 0] = 1.0
+                ally_skill_active[0, slot_v, 0] = 1.0
 
         if deployed_cells:
             k_len = len(deployed_cells)

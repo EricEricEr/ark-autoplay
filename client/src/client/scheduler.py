@@ -29,7 +29,12 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
 import numpy as np
-from ark_core.perception.hud import HudObservation, HudRecognizer, normalize_frame_720p
+from ark_core.perception.hud import (
+    HudObservation,
+    HudRecognizer,
+    PureVisualHudTracker,
+    normalize_frame_720p,
+)
 from ark_core.perception.state_builder import PerceptionStateBuilder
 from ark_core.perception.tile_map import BattleCameraModel
 from ark_core.protocol.action_cooldown import (
@@ -43,6 +48,7 @@ from ark_core.runtime.adaptive_decision import (
     EpisodicMilestoneTracker,
     _extract_affordable_hand_keys,  # noqa: F401  兼容旧测试的导入路径
 )
+from ark_core.runtime.battle_ledger import BattleLedger
 
 from client.capture.base import CaptureBackend
 from client.input.controller import ArknightsTouchController
@@ -50,6 +56,7 @@ from client.perception_encoder import (
     EncodedPolicyInputs,
     FrameToV10_4ContextEncoder,
     FrameToV11ContextEncoder,
+    _scan_bottom_hand_bar_slots,
 )
 from client.runtime.onnx_policy import ACTION_NAMES, FACING_NAMES, PolicyDecision
 
@@ -106,6 +113,8 @@ class SchedulerConfig:
     enable_action_cooldown: bool = True
     enable_adaptive_gate: bool = False
     enable_episodic_memory: bool = True
+    enable_hud_tracker: bool = True
+    enable_battle_ledger: bool = True
     min_deploy_cooldown_s: float = DEFAULT_DEPLOY_COOLDOWN_S
     min_retreat_cooldown_s: float = DEFAULT_RETREAT_COOLDOWN_S
     adaptive_max_skip_ticks: int = DEFAULT_MAX_SKIP_TICKS
@@ -343,6 +352,8 @@ class TacticalScheduler:
             require_speedup_wakeup=bool(self.config.enable_speedup),
         )
         self.episodic_tracker = EpisodicMilestoneTracker()
+        self.battle_ledger = BattleLedger()
+        self.hud_tracker = PureVisualHudTracker(max_dp=int(self.config.max_dp))
         self._runner_accepts_deploy_mask: bool = self._detect_runner_deploy_mask_support()
 
     def _detect_runner_deploy_mask_support(self) -> bool:
@@ -607,14 +618,33 @@ class TacticalScheduler:
 
         cap_frame = self.capture.capture()
         frame_rgb = normalize_frame_720p(cap_frame.image)
-        hud_obs = self.hud_recognizer.recognize(frame_rgb)
-        battle_seconds = max(0.0, float(self._clock()) - self._start_time_s)
+        now_s = float(self._clock())
+        raw_hud_obs = self.hud_recognizer.recognize(frame_rgb)
+        if self.config.enable_hud_tracker:
+            hud_obs = self.hud_tracker.update(raw_hud_obs, now_s=now_s)
+        else:
+            hud_obs = raw_hud_obs
+
+        if self.config.enable_battle_ledger and self.battle_ledger.pending_deploy is not None:
+            hand_cnt_now = len(_scan_bottom_hand_bar_slots(frame_rgb, self.config.squad_size))
+            self.battle_ledger.verify_or_rollback_pending_deploy(
+                dp_now=hud_obs.cost,
+                hand_count_now=hand_cnt_now,
+            )
+
+        battle_seconds = max(0.0, now_s - self._start_time_s)
+        deployed_records = (
+            self.battle_ledger.deployed_records(cols=self.camera.cols)
+            if self.config.enable_battle_ledger
+            else []
+        )
         dynamic_raw: dict[str, Any] = dict(
             self.state_builder.build_dynamic_raw(
                 hud_obs,
                 battle_seconds=battle_seconds,
                 max_dp=self.config.max_dp,
                 unit_limit=self.config.unit_limit,
+                deployed=deployed_records,
             )
         )
         dynamic_raw["in_speedup"] = self._speedup_active
@@ -690,6 +720,35 @@ class TacticalScheduler:
         for attempt in range(max_retries + 1):
             try:
                 action_taken = self._execute_action(decision, encoded)
+                cols_exec = max(1, int(encoded.grid_hw[1]))
+                r_exec, c_exec = divmod(max(0, int(decision.cell_index)), cols_exec)
+                if self.config.enable_battle_ledger:
+                    if action_taken == "deploy":
+                        s_idx_exec = int(decision.slot_index)
+                        op_name_exec = (
+                            str(self.config.squad[s_idx_exec])
+                            if 0 <= s_idx_exec < len(self.config.squad)
+                            else f"slot_{s_idx_exec}"
+                        )
+                        self.battle_ledger.record_deploy(
+                            slot_index=s_idx_exec,
+                            row=r_exec,
+                            col=c_exec,
+                            direction=decision.direction,
+                            name=op_name_exec,
+                            dp_before=hud_obs.cost,
+                            hand_count_before=encoded.total_hand_cards,
+                            tick_index=self.tick_index,
+                        )
+                    elif action_taken == "retreat":
+                        r_key_ledger = self._resolve_retreat_slot_key(decision, encoded)
+                        self.battle_ledger.record_retreat(
+                            slot_index=r_key_ledger,
+                            row=r_exec,
+                            col=c_exec,
+                        )
+                if action_taken == "retreat" and self.config.enable_hud_tracker:
+                    self.hud_tracker.notify_retreat(now_s=float(self._clock()))
                 if action_taken in ("deploy", "retreat") and self.config.enable_action_cooldown:
                     if action_taken == "deploy":
                         self.cooldown_gate.record_executed(
@@ -804,6 +863,7 @@ class TacticalScheduler:
 __all__ = [
     "ActionCooldownGate",
     "AdaptiveDecisionGate",
+    "BattleLedger",
     "BattleStateProvider",
     "ContextMode",
     "DefaultStaticContextEncoder",
@@ -812,6 +872,7 @@ __all__ = [
     "FrameToV10_4ContextEncoder",
     "FrameToV11ContextEncoder",
     "PolicyRunnerProtocol",
+    "PureVisualHudTracker",
     "SchedulerConfig",
     "SchedulerState",
     "StateEncoderFn",

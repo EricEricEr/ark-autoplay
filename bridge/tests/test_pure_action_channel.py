@@ -1046,3 +1046,142 @@ def test_pure_channel_cooldown_gate_virtual_slot_and_evidence_fields() -> None:
     attr_hand = attribute_episode_failure(lost_ep, action_records=[ev_err])
     assert attr_hand.category == "hand"
 
+
+def test_same_cost_diamond_missing_fallback_retries_peer_and_swaps_anchor() -> None:
+    """回归 0-11：同费跨站位错抓未弹菱形时自动换试同费备选槽并纠偏锚定。"""
+    from ark_core.perception.hand_bar import HandCardVisualSlot, VisualHandBarSnapshot
+
+    proj = _make_projector_1_12()
+    exp_720_x, exp_720_y = proj.scale_to_resolution(1280, 720).tile_to_pixel(
+        5, 7, side=True, calibrate_highland_drop=True
+    )
+    cx, cy = int(round(exp_720_x)), int(round(exp_720_y))
+    wheel_720 = np.full((720, 1280, 3), 38, dtype=np.uint8)
+    yy, xx = np.mgrid[cy - 40 : cy + 40, cx - 40 : cx + 40]
+    wheel_720[cy - 40 : cy + 40, cx - 40 : cx + 40][
+        ((xx - cx) ** 2 + (yy - cy) ** 2) <= 32**2
+    ] = (20, 20, 25)
+    for ax, ay in ((cx, cy - 72), (cx, cy + 72), (cx - 72, cy), (cx + 72, cy)):
+        wheel_720[ay - 12 : ay + 12, ax - 12 : ax + 12] = (245, 245, 245)
+    dark_720 = np.full((720, 1280, 3), 20, dtype=np.uint8)
+
+    # 首抓错槽(slot=3)连采 2 帧无菱形；回退拖 slot=2(真夜刀)弹出轮盘成功
+    frames = [dark_720, dark_720, wheel_720, wheel_720]
+
+    def _cap() -> np.ndarray:
+        return frames.pop(0) if frames else wheel_720
+
+    class _StubSameCostHandBar:
+        def __init__(self) -> None:
+            sl_yato_wrong = HandCardVisualSlot(
+                slot_index=3,
+                x1=808,
+                y1=600,
+                x2=927,
+                y2=718,
+                center_xy_720p=(867.5, 658.0),
+                total_visible_cards=4,
+                matched_name="夜刀",
+            )
+            sl_rangers_wrong = HandCardVisualSlot(
+                slot_index=2,
+                x1=927,
+                y1=600,
+                x2=1046,
+                y2=718,
+                center_xy_720p=(986.5, 658.0),
+                total_visible_cards=4,
+                matched_name="巡林者",
+            )
+            self.last_snapshot = VisualHandBarSnapshot(
+                total_visible_cards=4,
+                step_px=118.67,
+                slots=(sl_rangers_wrong, sl_yato_wrong),
+                by_name={"夜刀": sl_yato_wrong, "巡林者": sl_rangers_wrong},
+                operator_names_r2l=("巡林者", "夜刀"),
+            )
+            self.swapped: list[tuple[int, str, str]] = []
+
+        def needs_panel_identity_verify(self, op_name: str) -> bool:
+            return op_name in ("夜刀", "巡林者") and not self.swapped
+
+        def same_cost_candidates(self, op_name: str) -> tuple[str, ...]:
+            del op_name
+            return ("夜刀", "巡林者")
+
+        def correct_operator_anchor_from_panel(
+            self,
+            *,
+            dragged_slot_index: int,
+            actual_name: str,
+            expected_name: str,
+        ) -> HandCardVisualSlot | None:
+            self.swapped.append((dragged_slot_index, actual_name, expected_name))
+            return self.last_snapshot.by_name.get(actual_name)
+
+    hb = _StubSameCostHandBar()
+    spy = _SpyTouchBackend()
+    ctrl = ArknightsTouchController(
+        spy,
+        mapper=CoordinateMapper(1280, 720, 1280, 720),
+        sleep_fn=lambda _s: None,
+    )
+    ch = PurePythonActionChannel(
+        "1-12",
+        controller=ctrl,
+        projector=proj,
+        screencap_fn=_cap,
+        use_pause_for_deploy=False,
+    )
+    ch.attach_hand_bar_recognizer(hb)
+    ch.update_context(
+        {
+            "costs": 11,
+            "remaining_slots": 8,
+            "hand": [
+                {
+                    "name": "夜刀",
+                    "cost": 5,
+                    "slot_index": 3,
+                    "rect": [808, 600, 119, 118],
+                },
+                {
+                    "name": "巡林者",
+                    "cost": 5,
+                    "slot_index": 2,
+                    "rect": [927, 600, 119, 118],
+                },
+            ],
+            "deployed": [],
+        }
+    )
+    ok = ch.push_actions(
+        [{"type": "Deploy", "name": "夜刀", "location": [7, 5], "direction": "Up"}]
+    )
+    assert ok is True
+    assert hb.swapped == [(3, "巡林者", "夜刀")]
+    assert len(ch.panel_identity_swaps) == 1
+    assert ch.panel_identity_swaps[0]["old_slot"] == 3
+    assert ch.panel_identity_swaps[0]["new_slot"] == 2
+    assert ch.panel_identity_swaps[0]["reason"] == "same_cost_diamond_missing_fallback"
+
+
+def test_detect_deploy_diamond_rejects_top_hud_and_distant_orange_clusters() -> None:
+    """回归 0-11/1-11/2-5：顶栏 ENEMY 橙徽与远距场中橙块不得误判为菱形中心。"""
+    from ark_core.perception.tile_map import detect_deploy_diamond_center
+
+    frame_1080 = np.full((1080, 1920, 3), 42, dtype=np.uint8)
+    # 顶栏中央橙色 ENEMY 准星徽标（y=16..76, x=710..810）
+    frame_1080[16:76, 710:810] = (238, 122, 24)
+    # 场中偏左远距橙色高亮干扰（x=1100..1240, y=420..540）
+    frame_1080[420:540, 1100:1240] = (232, 128, 22)
+
+    # 目标格在右侧 [1604, 375]（复现 2-5 安赛尔场景）
+    hit = detect_deploy_diamond_center(
+        frame_1080,
+        expected_xy=(1604.0, 375.0),
+        coord_space="frame",
+    )
+    assert hit is None
+
+

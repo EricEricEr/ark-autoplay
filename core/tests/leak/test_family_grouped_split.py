@@ -9,13 +9,17 @@ import pytest
 
 from ark_core.datapipe.stages_meta import family_of as datapipe_family_of
 from ark_core.evaluation.splits import (
+    SEALED_HOLDOUT_V1,
+    SEALED_HOLDOUT_V1_LAYOUT_HASHES,
     ZONE_MAIN_1_4_STAGE_IDS,
     StageSplitConfig,
     assert_leak_free,
     assert_no_permanent_holdout_leak,
+    assert_not_sealed,
     build_three_tier_split,
     family_of,
     is_permanent_holdout,
+    is_sealed_holdout,
     split_by_family,
 )
 
@@ -290,6 +294,40 @@ def test_three_tier_split_allows_non_holdout_siblings_of_tr8_10_and_zone14() -> 
     uf_sids = {r["stage_id"] for r in sp.unseen_family}
     assert {"tr_08", "act4d0_01", "main_01-01"}.issubset(uf_sids)
     assert not (train_sids & {"tr_08", "act4d0_01", "main_01-01"})
+
+
+def test_sealed_holdout_v1_blocks_ids_challenge_level_id_and_layout_hash() -> None:
+    """2026-12-12 封存留出集 v1（候选组丙 30 关）及其突袭/共图/同布局哈希必须被硬拦截。"""
+    assert len(SEALED_HOLDOUT_V1) == 30
+    assert len(SEALED_HOLDOUT_V1_LAYOUT_HASHES) == 7
+
+    # 原始 ID、#f# 突袭变体、关卡代号、level_id、layout_hash 全部拦截
+    assert is_sealed_holdout("main_12-01") is True
+    assert is_sealed_holdout("main_12-01#f#") is True
+    assert is_sealed_holdout("act15d0_07#f#") is True
+    assert is_sealed_holdout(stage_code="12-2") is True
+    assert is_sealed_holdout(stage_code="MB-7") is True
+    assert is_sealed_holdout(level_id="Obt/Main/level_main_13-18") is True
+    assert is_sealed_holdout(level_id="Activities/ACT15D0/level_act15d0_07") is True
+    assert is_sealed_holdout(layout_hash="1ca0789366fdae9a") is True
+
+    # 邻近非封存关绝不误伤
+    assert is_sealed_holdout("main_12-03") is False
+    assert is_sealed_holdout("act15d0_08") is False
+    assert is_sealed_holdout("main_02-01") is False
+
+    # assert_not_sealed 合法样本通过、混入任一封存变体立刻抛 AssertionError
+    ok = assert_not_sealed(["main_02-01", "main_05-01"], context="unit_test")
+    assert ok["sealed_leak_count"] == 0
+
+    for bad in (
+        [{"stage_id": "main_02-01"}, {"stage_id": "main_12-01#f#"}],
+        [{"stage_id": "custom_x", "level_id": "Obt/Main/level_main_15-03"}],
+        [{"stage_id": "custom_y", "layout_hash": "fa2cb6f997b5ca0f"}],
+    ):
+        with pytest.raises(AssertionError, match="封存留出集"):
+            assert_not_sealed(bad, context="unit_test")
+
 
 
 

@@ -1222,61 +1222,166 @@ def _detect_pause_white_diamond_roi(
     exclude_left_panel_ratio: float = 0.33,
     exclude_bottom_cards_ratio: float = 0.85,
 ) -> DeployDiamondResult | None:
-    """Stage C：暂停半透明遮罩下检测纯白 45° 大菱形外框中心（需提供 expected_xy）。"""
+    """Stage C：部署压暗遮罩下检测纯白 45° 大菱形外框中心（全向四边/角部截断自适应）。
+
+    真机客户端部署朝向大白菱形处于最高渲染图层（压在左面板与顶栏之上），1080p 半径约
+    `350~395px`，靠左/顶排/底排/极右部署时可能被屏幕边或底部手牌栏截断 1~2 条斜边：
+    - 精准屏蔽底部手牌栏 (`x >= 0.36*W, y >= 0.815*H`)、顶栏中央敌数白字与最左端文字竖条，
+      并剔除紧贴菱形左上侧的红色「× 点击取消」框内部白字，避免粗暴整行/整列切毁真菱形；
+    - 检测到任意单边或双边角部截断时，利用未截断轴的 45° 对称几何关系重建中心与半轴，
+      并仅要求完整可见象限满足斜边支撑门槛。
+    """
+    del exclude_left_panel_ratio
     h_img, w_img = rgb.shape[:2]
     if h_img < 360 or w_img < 640:
         return None
     ex, ey = float(exp_frame_xy[0]), float(exp_frame_xy[1])
-    is_left_col = ex < 0.40 * w_img
-    is_right_col = ex > 0.86 * w_img
-    if is_left_col:
-        left_bound = max(int(round(0.11 * w_img)), int(round(ex - 175.0 * sx)))
-    else:
-        left_bound = int(round(min(float(exclude_left_panel_ratio), 0.33) * w_img))
-    bot_bound = int(round(max(float(exclude_bottom_cards_ratio), 0.85) * h_img))
-    x1 = max(left_bound, int(round(ex - 290.0 * sx)))
-    x2 = w_img if is_right_col else min(int(round(0.99 * w_img)), int(round(ex + 290.0 * sx)))
-    y1 = max(int(round(0.11 * h_img)), int(round(ey - 255.0 * sy)))
-    y2 = min(bot_bound, int(round(ey + 255.0 * sy)))
-    if x2 <= x1 or y2 <= y1:
+    x1 = max(int(round(0.06 * w_img)), int(round(ex - 300.0 * sx)))
+    if ex >= 0.50 * w_img:
+        x1 = max(x1, int(round(0.16 * w_img)))
+    x2 = min(w_img, int(round(ex + 300.0 * sx)))
+    y1 = max(0, int(round(ey - 285.0 * sy)))
+    y2 = min(h_img, int(round(ey + 285.0 * sy)))
+    if x2 <= x1 + int(round(60.0 * sx)) or y2 <= y1 + int(round(60.0 * sy)):
         return None
+
     sub = rgb[y1:y2, x1:x2]
+    sh, sw = sub.shape[:2]
     white = (sub[..., 0] > 235) & (sub[..., 1] > 235) & (sub[..., 2] > 235)
+
+    # 1. 屏蔽右下底部手牌栏（保留左侧 x < 0.36*W 延伸到底部的完整左下斜边）
+    bot_card_y = min(
+        int(round(0.815 * h_img)),
+        int(round(float(exclude_bottom_cards_ratio) * h_img)),
+    )
+    hb_y = max(0, bot_card_y - y1)
+    hb_x = max(0, int(round(0.36 * w_img)) - x1)
+    if hb_y < sh and hb_x < sw:
+        white[hb_y:, hb_x:] = False
+
+    # 2. 屏蔽右上角未压暗普通战斗态的 1X/2X 与暂停白图标；部署压暗态时按钮灰度 < 170 不会误触
+    ru_y = max(0, min(sh, int(round(0.13 * h_img)) - y1))
+    ru_x = max(0, int(round(0.80 * w_img)) - x1)
+    if ru_y > 0 and ru_x < sw:
+        ru_patch = sub[:ru_y, ru_x:]
+        if float(ru_patch.mean()) > 68.0 or not (ey < 0.28 * h_img and ex > 0.65 * w_img):
+            white[:ru_y, ru_x:] = False
+
+    # 3. 屏蔽顶栏中央 ENEMY/LIFE 白字窄条 (0.37*W..0.65*W, y < 0.072*H)
+    tc_y = max(0, min(sh, int(round(0.072 * h_img)) - y1))
+    tc_x1 = max(0, int(round(0.37 * w_img)) - x1)
+    tc_x2 = max(0, min(sw, int(round(0.65 * w_img)) - x1))
+    if tc_y > 0 and tc_x2 > tc_x1:
+        white[:tc_y, tc_x1:tc_x2] = False
+
+    # 4. 屏蔽极左端干员名称/等级/属性纯文字竖条 (x < 0.115*W)
+    lx_cut = max(0, min(sw, int(round(0.115 * w_img)) - x1))
+    if lx_cut > 0:
+        white[:, :lx_cut] = False
+
+    # 5. 若 ROI 内存在红色「× 点击取消」按钮，屏蔽红框内部文字避免拉偏左上边界
+    sr = sub[..., 0].astype(np.int32)
+    sg = sub[..., 1].astype(np.int32)
+    sb = sub[..., 2].astype(np.int32)
+    red_btn = (sr > 155) & (sg < 55) & (sb < 55) & ((sr - sg) > 110)
+    ry_r, rx_r = np.nonzero(red_btn)
+    if len(rx_r) >= int(round(120.0 * sx * sy)):
+        r_x1, r_x2 = int(rx_r.min()), int(rx_r.max())
+        r_y1, r_y2 = int(ry_r.min()), int(ry_r.max())
+        if (r_x2 - r_x1) < int(round(200.0 * sx)) and (r_y2 - r_y1) < int(round(150.0 * sy)):
+            pad = max(2, int(round(6.0 * sx)))
+            cx_r = int(round(r_x1 + 0.85 * (r_x2 - r_x1)))
+            cy_r = int(round(r_y1 + 0.85 * (r_y2 - r_y1)))
+            if cx_r > r_x1 + pad and cy_r > r_y1 + pad:
+                white[r_y1:cy_r, r_x1:cx_r] = False
+
     if float(white.mean()) > 0.65:
         return None
     wy, wx = np.nonzero(white)
-    base_min_px = 520.0 if is_right_col else 800.0
-    min_px = max(300 if is_right_col else 400, int(round(base_min_px * sx * sy)))
+    min_px = max(300, int(round(520.0 * sx * sy)))
     if len(wx) < min_px:
         return None
-    bx1, bx2 = int(wx.min() + x1), int(wx.max() + x1)
-    by1, by2 = int(wy.min() + y1), int(wy.max() + y1)
-    right_clipped = is_right_col and bx2 >= w_img - int(round(8.0 * sx))
-    min_bw = int(round(85.0 * sx)) if right_clipped else int(round(160.0 * sx))
-    if (bx2 - bx1) < min_bw or (by2 - by1) < int(round(135.0 * sy)):
-        return None
-    if is_left_col and abs(0.5 * float(bx1 + bx2) - ex) > 145.0 * sx:
-        return None
-    # 几何形状校验：真正的纯白 45° 大菱形外框，白色像素集中在四条斜边环带
-    # |x - cx| / a + |y - cy| / b ≈ 1.0；极右缘右半被裁切时以预期 X 重建对称轴并校验左两象限
-    cy_box = 0.5 * float(by1 + by2)
-    half_h = max(1.0, 0.5 * float(by2 - by1))
-    if right_clipped:
-        if abs(cy_box - ey) > 120.0 * sy or (ex - float(bx1)) < 75.0 * sx:
-            return None
-        cx_box = ex
-        half_w = max(half_h, ex - float(bx1))
-    else:
-        cx_box = 0.5 * float(bx1 + bx2)
-        half_w = max(1.0, 0.5 * float(bx2 - bx1))
+
     wx_f = wx.astype(np.float64) + float(x1)
     wy_f = wy.astype(np.float64) + float(y1)
+    bx1 = float(np.percentile(wx_f, 0.5))
+    bx2 = float(np.percentile(wx_f, 99.5))
+    by1 = float(np.percentile(wy_f, 0.5))
+    by2 = float(np.percentile(wy_f, 99.5))
+
+    left_clipped = bx1 <= float(x1) + 10.0 * sx or (
+        lx_cut > 0 and bx1 <= float(x1 + lx_cut) + 10.0 * sx
+    )
+    right_clipped = bx2 >= float(x2) - 10.0 * sx or bx2 >= float(w_img) - 10.0 * sx
+    top_clipped = by1 <= float(y1) + 10.0 * sy
+    bottom_clipped = by2 >= float(y2) - 10.0 * sy or (
+        ey > 0.45 * h_img and bx2 > 0.38 * w_img and by2 >= float(bot_card_y) - 10.0 * sy
+    )
+
+    min_bw = int(round(85.0 * sx)) if (left_clipped or right_clipped) else int(round(145.0 * sx))
+    min_bh = int(round(85.0 * sy)) if (top_clipped or bottom_clipped) else int(round(125.0 * sy))
+    if (bx2 - bx1) < min_bw or (by2 - by1) < min_bh:
+        return None
+
+    # 对称几何重建中心与半轴（单边截断优先用另一完整轴按 45° 比例反推）
+    h_complete = not left_clipped and not right_clipped
+    v_complete = not top_clipped and not bottom_clipped
+
+    if h_complete:
+        cx_box = 0.5 * (bx1 + bx2)
+        half_w = max(1.0, 0.5 * (bx2 - bx1))
+    else:
+        cx_box = ex
+        if right_clipped and not left_clipped:
+            half_w = max(80.0 * sx, ex - bx1)
+        elif left_clipped and not right_clipped:
+            half_w = max(80.0 * sx, bx2 - ex)
+        else:
+            half_w = max(120.0 * sx, ex - bx1, bx2 - ex)
+
+    if v_complete:
+        cy_box = 0.5 * (by1 + by2)
+        half_h = max(1.0, 0.5 * (by2 - by1))
+    else:
+        est_hh = 0.90 * half_w * (sy / max(1e-6, sx)) if h_complete else None
+        if bottom_clipped and not top_clipped:
+            if est_hh is not None and abs((by1 + est_hh) - ey) <= 125.0 * sy:
+                cy_box = by1 + est_hh
+                half_h = max(80.0 * sy, est_hh)
+            else:
+                cy_box = ey
+                half_h = max(80.0 * sy, ey - by1)
+        elif top_clipped and not bottom_clipped:
+            if est_hh is not None and abs((by2 - est_hh) - ey) <= 125.0 * sy:
+                cy_box = by2 - est_hh
+                half_h = max(80.0 * sy, est_hh)
+            else:
+                cy_box = ey
+                half_h = max(80.0 * sy, by2 - ey)
+        else:
+            cy_box = ey
+            half_h = max(120.0 * sy, ey - by1, by2 - ey)
+
+    if not h_complete and v_complete:
+        half_w = max(half_w, half_h * (sx / max(1e-6, sy)))
+
+    if abs(cx_box - ex) > 155.0 * sx or abs(cy_box - ey) > 155.0 * sy:
+        return None
+
+    aspect = (half_w / max(1e-6, sx)) / max(1e-6, (half_h / max(1e-6, sy)))
+    if not (0.55 <= aspect <= 1.85):
+        return None
+
     l1_norm = np.abs(wx_f - cx_box) / half_w + np.abs(wy_f - cy_box) / half_h
     ring_mask = (l1_norm >= 0.72) & (l1_norm <= 1.24)
     ring_ratio = float(ring_mask.mean())
     if ring_ratio < 0.42:
         return None
-    # 核验四个象限（TL/TR/BL/BR）斜边支撑（右缘截断时核验可见的 TL/BL 两象限）
+    inner_ratio = float((l1_norm < 0.55).mean())
+    if inner_ratio > 0.35:
+        return None
+
+    # 核验未截断的完整可见象限斜边支撑（TL=0, TR=1, BL=2, BR=3）
     dx_r = wx_f[ring_mask] - cx_box
     dy_r = wy_f[ring_mask] - cy_box
     n_ring = max(1, int(ring_mask.sum()))
@@ -1286,20 +1391,40 @@ def _detect_pause_white_diamond_roi(
         int(((dx_r <= 0.0) & (dy_r >= 0.0)).sum()),
         int(((dx_r >= 0.0) & (dy_r >= 0.0)).sum()),
     )
-    if right_clipped:
-        if min(q_counts[0], q_counts[2]) < max(30, int(0.16 * n_ring)):
+    full_quads: list[int] = []
+    if not left_clipped and not top_clipped:
+        full_quads.append(0)
+    if not right_clipped and not top_clipped:
+        full_quads.append(1)
+    if not left_clipped and not bottom_clipped:
+        full_quads.append(2)
+    if not right_clipped and not bottom_clipped:
+        full_quads.append(3)
+
+    if len(full_quads) == 4:
+        if min(q_counts) < max(30, int(0.08 * n_ring)):
             return None
-    elif min(q_counts) < max(30, int(0.08 * n_ring)):
-        return None
-    # 中心内部必须为空心/非纯白实心块（排除大面积白色提示框）
-    inner_ratio = float((l1_norm < 0.55).mean())
-    if inner_ratio > 0.35:
-        return None
-    cx = ex if right_clipped else 0.5 * (float(wx_f[ring_mask].mean()) + cx_box)
-    cy = 0.5 * (float(wy_f[ring_mask].mean()) + cy_box)
+    elif len(full_quads) >= 2:
+        if min(q_counts[q] for q in full_quads) < max(30, int(0.14 * n_ring)):
+            return None
+    elif len(full_quads) == 1:
+        fq = full_quads[0]
+        if q_counts[fq] < max(40, int(0.20 * n_ring)):
+            return None
+        other_pos = sum(
+            1 for i, c in enumerate(q_counts) if i != fq and c >= max(20, int(0.04 * n_ring))
+        )
+        if other_pos < 2:
+            return None
+    else:
+        if sum(1 for c in q_counts if c >= max(30, int(0.08 * n_ring))) < 3:
+            return None
+
+    cx = cx_box if not h_complete else 0.5 * (float(wx_f[ring_mask].mean()) + cx_box)
+    cy = cy_box if not v_complete else 0.5 * (float(wy_f[ring_mask].mean()) + cy_box)
     return DeployDiamondResult(
         center_xy=(cx, cy),
-        bbox=(bx1, by1, bx2, by2),
+        bbox=(int(bx1), int(by1), int(bx2), int(by2)),
         mode="pause_white_diamond",
         confidence=0.95,
         pixel_count=int(len(wx)),

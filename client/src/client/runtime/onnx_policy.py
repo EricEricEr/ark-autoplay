@@ -24,6 +24,30 @@ _V10_4_ALIASES: dict[str, tuple[str, ...]] = {
     "timing_v9_slot": ("timing_v9_slot", "op_v9_slot"),
 }
 
+_V11_STATE36_ACTIVE_COLS: tuple[int, ...] = (
+    0,
+    1,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    10,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+)
+
 _ORT_TYPE_TO_NP: dict[str, np.dtype[Any]] = {
     "tensor(float)": np.dtype(np.float32),
     "tensor(float16)": np.dtype(np.float16),
@@ -79,12 +103,23 @@ class OnnxUnifiedPolicyRunner:
         self.input_meta = tuple(self.session.get_inputs())
         self.input_names = tuple(i.name for i in self.input_meta)
         self.output_names = tuple(o.name for o in self.session.get_outputs())
-        self.is_v10_4: bool = "coarse_vis_grid" in self.input_names
+        self.is_v11: bool = (
+            "cell_mech_extras" in self.input_names or "range_route_cov" in self.input_names
+        )
+        self.is_causal_v11: bool = self.is_v11 and ("chosen_slot" in self.input_names)
+        self.is_v10_4: bool = (not self.is_v11) and ("coarse_vis_grid" in self.input_names)
         self.is_causal_v10_4: bool = self.is_v10_4 and ("chosen_slot" in self.input_names)
-        if self.is_causal_v10_4:
-            self.model_variant: str = "v10_4_causal"
+        self.is_causal: bool = self.is_causal_v11 or self.is_causal_v10_4
+        if self.is_causal_v11:
+            self.model_variant: str = "v11_causal"
+        elif self.is_v11:
+            self.model_variant = "v11"
+        elif self.is_causal_v10_4:
+            self.model_variant = "v10_4_causal"
+        elif self.is_v10_4:
+            self.model_variant = "v10_4"
         else:
-            self.model_variant = "v10_4" if self.is_v10_4 else "v1"
+            self.model_variant = "v1"
         self.expected_cell_count: int | None = self._detect_expected_cell_count()
 
     def _detect_expected_cell_count(self) -> int | None:
@@ -122,6 +157,7 @@ class OnnxUnifiedPolicyRunner:
             "deploy_recency",
             "v8_cell_extras",
             "v9_cell_extras",
+            "cell_mech_extras",
             "coarse_vis_grid",
             "cell_rc",
         )
@@ -179,6 +215,16 @@ class OnnxUnifiedPolicyRunner:
             if sc is not None:
                 out["slot_cell"] = np.where(sc < keep_c, sc, -1).astype(sc.dtype, copy=False)
 
+        rrc = out.get("range_route_cov")
+        if rrc is not None and rrc.ndim == 4 and rrc.shape[2] == raw_c_len:
+            sliced_rrc = rrc[:, :, :keep_c, :]
+            if pad_c > 0:
+                pad_shape = (rrc.shape[0], rrc.shape[1], pad_c, rrc.shape[3])
+                sliced_rrc = np.concatenate(
+                    (sliced_rrc, np.zeros(pad_shape, dtype=rrc.dtype)), axis=2
+                )
+            out["range_route_cov"] = np.ascontiguousarray(sliced_rrc)
+
         return out
 
     def warmup(self, state_tensors: Mapping[str, Any], *, runs: int = 3) -> None:
@@ -230,7 +276,63 @@ class OnnxUnifiedPolicyRunner:
             return np.full((batch_size,), -1, dtype=np.int64)
         raise KeyError(f"缺少 v10_4 ONNX 输入张量: {name}")
 
-    def _build_feed(self, state_tensors: Mapping[str, Any]) -> dict[str, np.ndarray]:
+    def _resolve_v11_input(
+        self,
+        name: str,
+        state_tensors: Mapping[str, Any],
+        batch_size: int,
+        c_len: int,
+        s_len: int,
+    ) -> np.ndarray:
+        if (
+            name == "chosen_slot"
+            and "chosen_slot" not in state_tensors
+            and "from_roster_slot" in state_tensors
+        ):
+            val = state_tensors["from_roster_slot"]
+            return np.asarray(val)
+        for cand in _V10_4_ALIASES.get(name, (name,)):
+            if cand in state_tensors and state_tensors[cand] is not None:
+                val = state_tensors[cand]
+                if isinstance(val, bool):
+                    return np.full((batch_size,), val, dtype=np.bool_)
+                arr = np.asarray(val)
+                if name == "state" and arr.ndim == 2 and arr.shape[-1] == 36:
+                    arr = np.ascontiguousarray(arr[:, _V11_STATE36_ACTIVE_COLS])
+                return arr
+
+        if name == "cell_mech_extras":
+            return np.zeros((batch_size, c_len, 32), dtype=np.float32)
+        if name == "roster_mech_matchup":
+            return np.zeros((batch_size, s_len, 64), dtype=np.float32)
+        if name == "range_route_cov":
+            return np.zeros((batch_size, s_len, c_len, 4), dtype=np.float32)
+        if name == "roster_loadout":
+            return np.zeros((batch_size, s_len, 368), dtype=np.float32)
+        if name == "v8_stage_vec":
+            return np.zeros((batch_size, 18), dtype=np.float32)
+        if name == "v9_stage_vec":
+            return np.zeros((batch_size, 12), dtype=np.float32)
+        if name == "pair":
+            return np.zeros((batch_size, c_len, 10), dtype=np.float32)
+        if name == "deploy_recency":
+            return np.zeros((batch_size, c_len), dtype=np.float32)
+        if name in ("roster_range_id", "roster_skill_range_id"):
+            return np.zeros((batch_size, s_len), dtype=np.int64)
+        if name == "roster_combat_flags":
+            return np.zeros((batch_size, s_len, 6), dtype=np.float32)
+        if name == "chirality":
+            return np.zeros((batch_size,), dtype=np.int64)
+        if name == "dyn_state":
+            return np.zeros((batch_size, 12), dtype=np.float32)
+        if name == "slot_dyn":
+            return np.zeros((batch_size, s_len, 8), dtype=np.float32)
+        if name in ("slot_cell", "slot_dir"):
+            return np.full((batch_size, s_len), -1, dtype=np.int64)
+        return self._resolve_v10_4_input(name, state_tensors, batch_size, c_len, s_len)
+
+    def build_ort_feed(self, state_tensors: Mapping[str, Any]) -> dict[str, np.ndarray]:
+        """根据 ONNX Session 签名自适应构造喂入字典（支持 v11 动态 C / v10_4 / v1）。"""
         cells_raw = state_tensors.get("cells")
         roster_raw = state_tensors.get("roster")
         b_sz = int(np.asarray(cells_raw).shape[0]) if cells_raw is not None else 1
@@ -240,7 +342,13 @@ class OnnxUnifiedPolicyRunner:
         feed: dict[str, np.ndarray] = {}
         for inp in self.input_meta:
             name_str = str(inp.name)
-            if self.is_v10_4:
+            if self.is_v11:
+                arr = self._resolve_v11_input(name_str, state_tensors, b_sz, c_len, s_len)
+                if name_str == "state" and arr.ndim == 2 and arr.shape[-1] == 36:
+                    exp_last = inp.shape[-1] if len(inp.shape) >= 2 else None
+                    if exp_last == 21:
+                        arr = np.ascontiguousarray(arr[:, _V11_STATE36_ACTIVE_COLS])
+            elif self.is_v10_4:
                 arr = self._resolve_v10_4_input(name_str, state_tensors, b_sz, c_len, s_len)
             else:
                 src_key = "operator" if name_str == "chosen_operator" else name_str
@@ -275,6 +383,9 @@ class OnnxUnifiedPolicyRunner:
                 target_c_len=self.expected_cell_count,
             )
         return feed
+
+    def _build_feed(self, state_tensors: Mapping[str, Any]) -> dict[str, np.ndarray]:
+        return self.build_ort_feed(state_tensors)
 
     def infer_raw(self, state_tensors: Mapping[str, Any]) -> dict[str, np.ndarray]:
         """执行批量原始 ONNX 前向推理，返回全部原始输出头字典。"""
@@ -344,6 +455,7 @@ class OnnxUnifiedPolicyRunner:
         legal_action_mask: np.ndarray | None = None,
         legal_slot_mask: np.ndarray | None = None,
         legal_cell_mask: np.ndarray | None = None,
+        legal_deploy_slot_mask: np.ndarray | None = None,
     ) -> PolicyDecision:
         """执行 causally-consistent ONNX 前向推理（支持图内自汇聚及掩码两段重汇聚）。"""
         cells_in = state_tensors.get("cells")
@@ -362,26 +474,44 @@ class OnnxUnifiedPolicyRunner:
         raw_slot_idx = int(np.argmax(raw_op_logits))
 
         act_logits = raw_act_logits.copy()
-        op_logits = raw_op_logits.copy()
         if legal_action_mask is not None:
             mask_a = np.asarray(legal_action_mask, dtype=bool)
             if mask_a.any():
                 act_logits = np.where(mask_a, act_logits, -1e9)
+        act_idx = int(np.argmax(act_logits))
+
+        b_sz = int(np.asarray(next(iter(feed.values()))).shape[0]) if feed else 1
+        # 若动作类别受 legal_action_mask 改变，先同步 action_type 重估条件化 operator 头
+        if act_idx != 3 and self.is_causal and act_idx != raw_act_idx:
+            feed["action_type"] = np.full((b_sz,), act_idx, dtype=np.int64)
+            feed["chosen_slot"] = np.full((b_sz,), -1, dtype=np.int64)
+            t_act = time.perf_counter()
+            raw_outs_act = self.session.run(list(self.output_names), feed)
+            latency_ms += (time.perf_counter() - t_act) * 1000.0
+            out_map = {
+                k: np.asarray(v) for k, v in zip(self.output_names, raw_outs_act, strict=True)
+            }
+            raw_op_logits = np.asarray(out_map["operator"][0], dtype=np.float32).copy()
+            raw_slot_idx = int(np.argmax(raw_op_logits))
+
+        op_logits = raw_op_logits.copy()
         if legal_slot_mask is not None:
             mask_s = np.asarray(legal_slot_mask, dtype=bool)
             if mask_s.any():
                 op_logits = np.where(mask_s, op_logits, -1e9)
+        if act_idx == 0 and legal_deploy_slot_mask is not None:
+            mask_d = np.asarray(legal_deploy_slot_mask, dtype=bool)
+            if mask_d.any():
+                op_logits = np.where(mask_d, op_logits, -1e9)
 
-        act_idx = int(np.argmax(act_logits))
         slot_idx = int(np.argmax(op_logits))
 
-        # 若动作类型或选定干员槽位受掩码影响而不同于 Stage 1 默认 argmax，
+        # 若选定干员槽位受掩码（含 deploy 冷却掩码）影响而不同于当前图内汇聚槽位，
         # 或当前模型为旧版外部输入契约，则执行 Stage 2 因果重评估，消除因果倒置！
         if act_idx != 3:
             need_stage2 = False
-            b_sz = int(np.asarray(next(iter(feed.values()))).shape[0]) if feed else 1
-            if self.is_causal_v10_4:
-                if act_idx != raw_act_idx or slot_idx != raw_slot_idx:
+            if self.is_causal:
+                if slot_idx != raw_slot_idx:
                     feed["action_type"] = np.full((b_sz,), act_idx, dtype=np.int64)
                     feed["chosen_slot"] = np.full((b_sz,), slot_idx, dtype=np.int64)
                     need_stage2 = True

@@ -519,3 +519,64 @@ def test_detect_deploy_diamond_rejects_skill_bar_arrow_and_scattered_white() -> 
         detect_deploy_diamond_center(frame_1080, expected_xy=(640.0, 360.0), coord_space="720p")
         is None
     )
+
+
+def test_detect_deploy_diamond_four_side_clipped_and_cancel_button_noise() -> None:
+    """回归单测：覆盖 1-8 / 2-5 真机顶排、中左底排与右上角大白菱形截断及红取消框白字干扰。"""
+    from PIL import ImageDraw
+
+    def _draw_large_diamond(
+        dcx: int, dcy: int, a: int = 360, b: int = 330, *, with_red_cancel: bool = True
+    ) -> np.ndarray:
+        bg = np.full((1080, 1920, 3), 42, dtype=np.uint8)
+        # 模拟底部手牌白框干扰 (y >= 885, x >= 760)
+        bg[885:1075, 760:1890] = (70, 72, 78)
+        bg[885:892, 1460:1640] = (248, 248, 250)
+        pil = Image.fromarray(bg, mode="RGB")
+        dr = ImageDraw.Draw(pil)
+        pts = [(dcx, dcy - b), (dcx + a, dcy), (dcx, dcy + b), (dcx - a, dcy)]
+        dr.line([*pts, pts[0]], fill=(248, 248, 250), width=6)
+        if with_red_cancel:
+            rx1 = max(120, dcx - 250)
+            ry1 = max(10, dcy - 240)
+            dr.rectangle([rx1, ry1, rx1 + 150, ry1 + 100], fill=(195, 22, 22))
+            dr.line([(rx1 + 45, ry1 + 22), (rx1 + 105, ry1 + 72)], fill=(250, 250, 250), width=6)
+            dr.line([(rx1 + 105, ry1 + 22), (rx1 + 45, ry1 + 72)], fill=(250, 250, 250), width=6)
+        return np.asarray(pil, dtype=np.uint8)
+
+    # 1. 1-8 顶排左列 (2,1)@(698, 314): 上尖冲入顶栏 y<119 且左尖低于 0.33*W
+    arr_top_left = _draw_large_diamond(698, 314)
+    det_tl = detect_deploy_diamond_center(
+        arr_top_left, expected_xy=(698.0, 314.0), coord_space="frame"
+    )
+    assert det_tl is not None and det_tl.mode == "pause_white_diamond"
+    assert abs(det_tl.center_xy[0] - 698.0) < 35.0
+    assert abs(det_tl.center_xy[1] - 314.0) < 35.0
+
+    # 2. 1-8 中左下排 (3,4)@(785, 658): x 刚过 0.40*W 且下尖落入底部手牌遮挡区
+    arr_mid_bot = _draw_large_diamond(785, 658)
+    det_mb = detect_deploy_diamond_center(
+        arr_mid_bot, expected_xy=(785.0, 658.0), coord_space="frame"
+    )
+    assert det_mb is not None and det_mb.mode == "pause_white_diamond"
+    assert abs(det_mb.center_xy[0] - 785.0) < 35.0
+    assert abs(det_mb.center_xy[1] - 658.0) < 35.0
+
+    # 3. 2-5 极右上角顶排 (1510, 145): 上尖冲出屏幕顶边 y=0
+    arr_top_right = _draw_large_diamond(1510, 145, a=320, b=290)
+    det_tr = detect_deploy_diamond_center(
+        arr_top_right, expected_xy=(1510.0, 145.0), coord_space="frame"
+    )
+    assert det_tr is not None and det_tr.mode == "pause_white_diamond"
+    assert abs(det_tr.center_xy[0] - 1510.0) < 35.0
+    assert abs(det_tr.center_xy[1] - 145.0) < 40.0
+
+    # 4. 普通未压暗战斗帧（右上角高亮 2X/暂停白块），无大白菱形时必须返回 None
+    normal_battle = np.full((1080, 1920, 3), 105, dtype=np.uint8)
+    normal_battle[30:115, 1600:1895] = (248, 248, 250)
+    assert (
+        detect_deploy_diamond_center(
+            normal_battle, expected_xy=(1510.0, 145.0), coord_space="frame"
+        )
+        is None
+    )

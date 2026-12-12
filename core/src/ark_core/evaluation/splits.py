@@ -61,6 +61,129 @@ _ZONE_MAIN_1_4_LEVEL_IDS: frozenset[str] = frozenset(
     }
 )
 
+# 2026-12-12 封存的新留出集 v1（候选组丙：混合 30 关，仅公开关卡 ID，无私有路径）
+# 构成：12 关 A 级实机（12/13 章）+ 7 关 C 级可模拟 + 11 关 C 级实机（15/16/17 章）
+SEALED_HOLDOUT_V1: frozenset[str] = frozenset(
+    {
+        # 甲：严格未见·实机（12 关，A 级）
+        "main_12-01",
+        "main_12-02",
+        "main_12-05",
+        "main_12-07",
+        "main_12-08",
+        "main_12-09",
+        "main_12-17",
+        "main_13-07",
+        "main_13-08",
+        "main_13-09",
+        "main_13-10",
+        "main_13-18",
+        # 乙：仅静态见过·可模拟（7 关，C 级）
+        "act15d0_07",
+        "hard_09-01",
+        "main_08-04",
+        "main_11-12",
+        "main_13-05",
+        "main_14-17",
+        "sub_09-1-4",
+        # 丙扩展：第 15/16/17 章主线实机（11 关，C 级）
+        "main_15-03",
+        "main_15-07",
+        "main_15-11",
+        "main_15-14",
+        "main_16-01",
+        "main_16-04",
+        "main_16-07",
+        "main_16-10",
+        "main_17-01",
+        "main_17-05",
+        "main_17-09",
+    }
+)
+
+SEALED_HOLDOUT_V1_CODES: frozenset[str] = frozenset(
+    {
+        "12-2",
+        "12-3",
+        "12-6",
+        "12-8",
+        "12-9",
+        "12-10",
+        "12-19",
+        "13-8",
+        "13-10",
+        "13-11",
+        "13-12",
+        "13-20",
+        "mb-7",
+        "h9-1",
+        "r8-4",
+        "11-14",
+        "13-6",
+        "14-19",
+        "s9-4",
+        "15-4",
+        "15-8",
+        "15-12",
+        "15-15",
+        "16-2",
+        "16-5",
+        "16-8",
+        "16-11",
+        "17-2",
+        "17-6",
+        "17-10",
+    }
+)
+
+SEALED_HOLDOUT_V1_LEVEL_IDS: frozenset[str] = frozenset(
+    {
+        "obt/main/level_main_12-01",
+        "obt/main/level_main_12-02",
+        "obt/main/level_main_12-05",
+        "obt/main/level_main_12-07",
+        "obt/main/level_main_12-08",
+        "obt/main/level_main_12-09",
+        "obt/main/level_main_12-17",
+        "obt/main/level_main_13-07",
+        "obt/main/level_main_13-08",
+        "obt/main/level_main_13-09",
+        "obt/main/level_main_13-10",
+        "obt/main/level_main_13-18",
+        "activities/act15d0/level_act15d0_07",
+        "obt/hard/level_hard_09-01",
+        "obt/main/level_main_08-04",
+        "obt/main/level_main_11-12",
+        "obt/main/level_main_13-05",
+        "obt/main/level_main_14-17",
+        "obt/main/level_sub_09-1-4",
+        "obt/main/level_main_15-03",
+        "obt/main/level_main_15-07",
+        "obt/main/level_main_15-11",
+        "obt/main/level_main_15-14",
+        "obt/main/level_main_16-01",
+        "obt/main/level_main_16-04",
+        "obt/main/level_main_16-07",
+        "obt/main/level_main_16-10",
+        "obt/main/level_main_17-01",
+        "obt/main/level_main_17-05",
+        "obt/main/level_main_17-09",
+    }
+)
+
+# 7 个可模拟封存关的格子类型矩阵布局哈希（防同几何不同 ID 变体泄漏）
+SEALED_HOLDOUT_V1_LAYOUT_HASHES: frozenset[str] = frozenset(
+    {
+        "1ca0789366fdae9a",
+        "c0dc78e66da61796",
+        "fa2cb6f997b5ca0f",
+        "882c70c51349e3db",
+        "f446c81fb2e63d61",
+        "8b786081018c1558",
+        "576b9443b9b93195",
+    }
+)
+
 
 def _strip_variant_suffix(raw: str) -> str:
     s = raw.strip().lower()
@@ -506,6 +629,121 @@ def assert_leak_free(
     return report
 
 
+def is_sealed_holdout(
+    stage_id: str = "",
+    *,
+    stage_code: str = "",
+    level_id: str = "",
+    layout_hash: str = "",
+    sealed_stage_ids: Iterable[str] = SEALED_HOLDOUT_V1,
+    sealed_codes: Iterable[str] = SEALED_HOLDOUT_V1_CODES,
+    sealed_level_ids: Iterable[str] = SEALED_HOLDOUT_V1_LEVEL_IDS,
+    sealed_layout_hashes: Iterable[str] = SEALED_HOLDOUT_V1_LAYOUT_HASHES,
+) -> bool:
+    """判定关卡（含 ``#f#`` 突袭、共享 ``level_id`` 或同 ``layout_hash``）是否命中封存集。"""
+    s_ids = {_strip_variant_suffix(str(x)) for x in sealed_stage_ids if str(x).strip()}
+    s_codes = {_strip_variant_suffix(str(x)) for x in sealed_codes if str(x).strip()}
+    s_lvls = {str(x).strip().lower().replace("\\", "/") for x in sealed_level_ids if str(x).strip()}
+    s_lvl_bases = {lv.rsplit("/", 1)[-1] for lv in s_lvls}
+    s_hashes = {str(x).strip().lower() for x in sealed_layout_hashes if str(x).strip()}
+
+    sid = str(stage_id or "").strip().lower()
+    if sid:
+        sid_base = _strip_variant_suffix(sid)
+        if sid in s_ids or sid_base in s_ids or sid_base in s_codes:
+            return True
+
+    code = str(stage_code or "").strip().lower()
+    if code:
+        code_base = _strip_variant_suffix(code)
+        if code in s_codes or code_base in s_codes or code_base in s_ids:
+            return True
+
+    lvl = str(level_id or "").strip().lower().replace("\\", "/")
+    if lvl:
+        if lvl in s_lvls:
+            return True
+        base = lvl.rsplit("/", 1)[-1]
+        if base in s_lvl_bases:
+            return True
+        if base.startswith("level_"):
+            base_sid = _strip_variant_suffix(base[len("level_") :])
+            if base_sid in s_ids:
+                return True
+
+    lh = str(layout_hash or "").strip().lower()
+    if lh and lh in s_hashes:
+        return True
+    return False
+
+
+def assert_not_sealed(
+    items: Iterable[str | Mapping[str, Any]],
+    *,
+    stage_codes: Iterable[str | None] | None = None,
+    level_ids: Iterable[str | None] | None = None,
+    layout_hashes: Iterable[str | None] | None = None,
+    sealed_stage_ids: Iterable[str] = SEALED_HOLDOUT_V1,
+    sealed_codes: Iterable[str] = SEALED_HOLDOUT_V1_CODES,
+    sealed_level_ids: Iterable[str] = SEALED_HOLDOUT_V1_LEVEL_IDS,
+    sealed_layout_hashes: Iterable[str] = SEALED_HOLDOUT_V1_LAYOUT_HASHES,
+    context: str = "training",
+) -> dict[str, Any]:
+    """封存留出防泄漏断言：命中封存关（含突袭、同 level_id、同 layout_hash）即抛错。"""
+    raw_list = list(items)
+    codes_list = list(stage_codes) if stage_codes is not None else [None] * len(raw_list)
+    levels_list = list(level_ids) if level_ids is not None else [None] * len(raw_list)
+    hashes_list = list(layout_hashes) if layout_hashes is not None else [None] * len(raw_list)
+    if (
+        len(codes_list) != len(raw_list)
+        or len(levels_list) != len(raw_list)
+        or len(hashes_list) != len(raw_list)
+    ):
+        raise ValueError(f"[{context}] 封存防泄漏断言输入长度不一致")
+
+    hits: list[tuple[str, str, str, str]] = []
+    for item, code_ov, lvl_ov, hash_ov in zip(
+        raw_list, codes_list, levels_list, hashes_list, strict=True
+    ):
+        if isinstance(item, Mapping):
+            sid = str(item.get("stage_id") or "").strip()
+            raw_code = (
+                code_ov
+                if code_ov is not None
+                else (item.get("stage_code") or item.get("code") or "")
+            )
+            code = str(raw_code).strip()
+            lvl = str(lvl_ov if lvl_ov is not None else (item.get("level_id") or "")).strip()
+            lh = str(hash_ov if hash_ov is not None else (item.get("layout_hash") or "")).strip()
+        else:
+            sid = str(item or "").strip()
+            code = str(code_ov or "").strip()
+            lvl = str(lvl_ov or "").strip()
+            lh = str(hash_ov or "").strip()
+        if is_sealed_holdout(
+            sid,
+            stage_code=code,
+            level_id=lvl,
+            layout_hash=lh,
+            sealed_stage_ids=sealed_stage_ids,
+            sealed_codes=sealed_codes,
+            sealed_level_ids=sealed_level_ids,
+            sealed_layout_hashes=sealed_layout_hashes,
+        ):
+            hits.append((sid, code, lvl, lh))
+    if hits:
+        raise AssertionError(
+            f"[{context}] 严重违背封存留出集零泄漏红线！发现 {len(hits)} 条封存关样本: {hits[:5]}"
+        )
+    return {
+        "context": context,
+        "checked_items": len(raw_list),
+        "sealed_leak_count": 0,
+        "sealed_version": "sealed_holdout_v1",
+        "sealed_stage_count": len(set(sealed_stage_ids)),
+    }
+
+
 def assert_no_permanent_holdout_leak(
     stage_ids: Iterable[str],
     *,
@@ -522,15 +760,21 @@ def assert_no_permanent_holdout_leak(
 
 __all__ = [
     "PERMANENT_HOLDOUT_FAMILIES",
+    "SEALED_HOLDOUT_V1",
+    "SEALED_HOLDOUT_V1_CODES",
+    "SEALED_HOLDOUT_V1_LAYOUT_HASHES",
+    "SEALED_HOLDOUT_V1_LEVEL_IDS",
     "ZONE_MAIN_1_4_STAGE_IDS",
     "StageSplitConfig",
     "ThreeTierLeakReport",
     "ThreeTierSplit",
     "assert_leak_free",
     "assert_no_permanent_holdout_leak",
+    "assert_not_sealed",
     "build_three_tier_split",
     "check_split_leakage",
     "family_of",
     "is_permanent_holdout",
+    "is_sealed_holdout",
     "split_by_family",
 ]

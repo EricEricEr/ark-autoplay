@@ -1330,3 +1330,110 @@ def test_regression_medic_shorten_with_heal_wording_bat() -> None:
     assert abs(res.skill_interval - 2.85 * 0.26) < 1e-4
 
 
+def test_v11_slot_dyn_hand_cost_cooling_and_dyn_state_channels() -> None:
+    """核验 V11 slot_dyn 8 维手牌费用/可部署/冷却通道与 dyn_state[9,11]。"""
+    tables = _synth_tables()
+    builder = UnifiedFeatureBuilder(**tables)
+    squad = [
+        RosterSlotRequest("char_test_sniper", elite=2, level=90, skill_index=2, skill_level=1),
+        RosterSlotRequest("char_test_guard", elite=0, level=1, skill_index=1, skill_level=1),
+    ]
+
+    # 1. 显式传入 deployed + hand（含实时涨价 cost 与 cooling）
+    out = builder.build_frame_tensors(
+        stage_id="main_02-01",
+        roster_requests=squad,
+        dynamic_raw={
+            "costs": 15.0,
+            "life": 3.0,
+            "remaining_slots": 7.0,
+            "deployed": [
+                {"slot_index": 0, "row": 1, "col": 2, "direction": "RIGHT", "skill_ready": True}
+            ],
+            "hand": [
+                {"id": "char_test_guard", "cost": 18.0, "cooling": False, "available": True},
+            ],
+        },
+        squad_size=4,
+        output_format="v11",
+    )
+    sd = out["slot_dyn"][0]
+    ds = out["dyn_state"][0]
+    # 槽 0 在场且技能就绪：保持 [0,1,6]=1，其余手牌位=0
+    assert sd[0, 0] == pytest.approx(1.0)
+    assert sd[0, 1] == pytest.approx(1.0)
+    assert sd[0, 6] == pytest.approx(1.0)
+    assert sd[0, 7] == pytest.approx(0.0)
+    # 槽 1 在手牌、费 18 > 当前 15 -> 买不起、gap=-3/30=-0.1、in_hand=1
+    assert sd[1, 0] == pytest.approx(0.0)
+    assert sd[1, 2] == pytest.approx(0.0)
+    assert sd[1, 3] == pytest.approx(18.0 / 40.0, abs=1e-5)
+    assert sd[1, 4] == pytest.approx(0.0)
+    assert sd[1, 5] == pytest.approx(-3.0 / 30.0, abs=1e-5)
+    assert sd[1, 7] == pytest.approx(1.0)
+    assert ds[9] == pytest.approx(0.0)  # 0 人够费
+    assert ds[11] == pytest.approx(1.0 / 8.0, abs=1e-5)  # 1 人技能就绪
+
+    # 2. 费用涨到 24 且手牌可部署 -> affordable=1, gap=+6/30=0.2, dyn_state[9]=1/8
+    out_hi = builder.build_frame_tensors(
+        stage_id="main_02-01",
+        roster_requests=squad,
+        dynamic_raw={
+            "costs": 24.0,
+            "deployed": [{"slot_index": 0, "row": 1, "col": 2, "direction": "RIGHT"}],
+            "hand": [
+                {"id": "char_test_guard", "cost": 18.0, "cooling": False, "available": True},
+            ],
+        },
+        squad_size=4,
+        output_format="v11",
+    )
+    assert out_hi["slot_dyn"][0, 1, 4] == pytest.approx(1.0)
+    assert out_hi["slot_dyn"][0, 1, 5] == pytest.approx(6.0 / 30.0, abs=1e-5)
+    assert out_hi["dyn_state"][0, 9] == pytest.approx(1.0 / 8.0, abs=1e-5)
+
+    # 3. 冷却中手牌 -> cooling=1, affordable=0, gap=0, in_hand=1
+    out_cd = builder.build_frame_tensors(
+        stage_id="main_02-01",
+        roster_requests=squad,
+        dynamic_raw={
+            "costs": 40.0,
+            "hand": [
+                {"id": "char_test_guard", "cost": 18.0, "cooling": True, "available": False},
+            ],
+        },
+        squad_size=4,
+        output_format="v11",
+    )
+    assert out_cd["slot_dyn"][0, 1, 2] == pytest.approx(1.0)
+    assert out_cd["slot_dyn"][0, 1, 4] == pytest.approx(0.0)
+    assert out_cd["slot_dyn"][0, 1, 5] == pytest.approx(0.0)
+    assert out_cd["slot_dyn"][0, 1, 7] == pytest.approx(1.0)
+    assert out_cd["dyn_state"][0, 9] == pytest.approx(0.0)
+
+    # 4. 不传 hand 但有 costs 时，自动按静态基础费用推导（sniper 14, guard 12）
+    out_fb = builder.build_frame_tensors(
+        stage_id="main_02-01",
+        roster_requests=squad,
+        dynamic_raw={"costs": 13.0, "deployed": []},
+        squad_size=4,
+        output_format="v11",
+    )
+    assert out_fb["slot_dyn"][0, 0, 4] == pytest.approx(0.0)  # cost 14 > 13
+    assert out_fb["slot_dyn"][0, 1, 4] == pytest.approx(1.0)  # cost 12 <= 13
+    assert out_fb["slot_dyn"][0, 0, 7] == pytest.approx(1.0)
+    assert out_fb["slot_dyn"][0, 1, 7] == pytest.approx(1.0)
+    assert out_fb["dyn_state"][0, 9] == pytest.approx(1.0 / 8.0, abs=1e-5)
+
+    # 5. 纯静态构帧（无 hand 无 costs）保持全零兼容
+    out_st = builder.build_frame_tensors(
+        stage_id="main_02-01",
+        roster_requests=squad,
+        dynamic_raw={"deployed": []},
+        squad_size=4,
+        output_format="v11",
+    )
+    assert float(np.abs(out_st["slot_dyn"]).sum()) == 0.0
+
+
+

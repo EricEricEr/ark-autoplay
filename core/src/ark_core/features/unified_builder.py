@@ -818,11 +818,17 @@ class UnifiedFeatureBuilder:
         roster_v9_slot = np.zeros((1, s_len, 36), dtype=np.float32)
 
         n_active_ops = min(s_len, len(roster_requests))
+        op_base_costs = np.zeros((s_len,), dtype=np.float32)
+        op_char_ids: list[str] = [""] * s_len
+        op_names: list[str] = [""] * s_len
         first_op_stats: OperatorLoadoutStats | None = None
         for idx in range(n_active_ops):
             req = roster_requests[idx]
             op_vec = self.get_operator_v11_vectors(req)
             op: OperatorLoadoutStats = op_vec["stats"]
+            op_base_costs[idx] = float(op.stats.get("cost", 0.0) or 0.0)
+            op_char_ids[idx] = str(op.char_id or "")
+            op_names[idx] = str(op.name or "")
             if idx == 0:
                 first_op_stats = op
             roster_mask[0, idx] = True
@@ -900,10 +906,15 @@ class UnifiedFeatureBuilder:
             )
 
         # ---- 2. 格级张量与动态历史 ----
+        costs_present = dyn.get("costs") is not None
+        costs = float(dyn.get("costs", 0.0) or 0.0)
         cells_45 = geom.static_cells_45[None, :, :].copy()
         deployed_list = list(dyn.get("deployed") or ())
         slot_cell = np.full((1, s_len), -1, dtype=np.int64)
         slot_dir = np.full((1, s_len), -1, dtype=np.int64)
+        # slot_dyn[1, S, 8] 通道（保留 [0,1,6] 兼容热启，激活 [2..5,7] 手牌通道）：
+        # [0]=deployed, [1]=skill_ready, [2]=cooling, [3]=clip(cost/40, 0, 2),
+        # [4]=affordable, [5]=clip((costs-cost)/30, -1, 1), [6]=skill_ready, [7]=in_hand
         slot_dyn = np.zeros((1, s_len, 8), dtype=np.float32)
         ally_skill_active = np.zeros((1, s_len, 1), dtype=np.float32)
         deploy_recency = np.zeros((1, c_len), dtype=np.float32)
@@ -936,6 +947,64 @@ class UnifiedFeatureBuilder:
                 slot_dyn[0, slot_v, 6] = 1.0
             if dep.get("skill_active"):
                 ally_skill_active[0, slot_v, 0] = 1.0
+
+        skill_ready_cnt = int(np.count_nonzero(slot_dyn[0, :, 1] > 0.5))
+        avail_aff_cnt = 0
+        raw_hand = dyn.get("hand")
+        if raw_hand is not None:
+            cid_to_slot = {cid: i for i, cid in enumerate(op_char_ids) if cid}
+            name_to_slot = {nm: i for i, nm in enumerate(op_names) if nm}
+            hand_by_slot: dict[int, Mapping[str, Any]] = {}
+            for card in raw_hand:
+                if not isinstance(card, Mapping):
+                    continue
+                s_idx_h: int | None = None
+                if card.get("slot_index") is not None:
+                    cand_i = int(card["slot_index"])
+                    if 0 <= cand_i < s_len:
+                        s_idx_h = cand_i
+                if s_idx_h is None:
+                    cid_h = str(card.get("id") or card.get("char_id") or "")
+                    nm_h = str(card.get("name") or "")
+                    if cid_h in cid_to_slot:
+                        s_idx_h = cid_to_slot[cid_h]
+                    elif nm_h in name_to_slot:
+                        s_idx_h = name_to_slot[nm_h]
+                if s_idx_h is not None and slot_dyn[0, s_idx_h, 0] < 0.5:
+                    hand_by_slot[s_idx_h] = card
+            for s_idx_h, card in hand_by_slot.items():
+                is_cool = bool(card.get("cooling") or card.get("is_cooling"))
+                is_avail = (card.get("available") is not False) and (not is_cool)
+                raw_c = card.get("cost")
+                c_val = (
+                    float(raw_c)
+                    if isinstance(raw_c, (int, float)) and not isinstance(raw_c, bool)
+                    else float(op_base_costs[s_idx_h])
+                )
+                aff = 1.0 if (is_avail and costs >= c_val) else 0.0
+                gap = float(np.clip((costs - c_val) / 30.0, -1.0, 1.0)) if not is_cool else 0.0
+                slot_dyn[0, s_idx_h, 2] = 1.0 if is_cool else 0.0
+                slot_dyn[0, s_idx_h, 3] = float(np.clip(c_val / 40.0, 0.0, 2.0))
+                slot_dyn[0, s_idx_h, 4] = aff
+                slot_dyn[0, s_idx_h, 5] = gap
+                slot_dyn[0, s_idx_h, 7] = 1.0
+                if aff > 0.5:
+                    avail_aff_cnt += 1
+        elif costs_present:
+            # 未提供显式 hand 列表但具备实时费用时，按静态干员部署费用推导手牌可部署通道
+            for idx_h in range(n_active_ops):
+                if slot_dyn[0, idx_h, 0] >= 0.5:
+                    continue
+                c_val = float(op_base_costs[idx_h])
+                aff = 1.0 if costs >= c_val else 0.0
+                gap = float(np.clip((costs - c_val) / 30.0, -1.0, 1.0))
+                slot_dyn[0, idx_h, 2] = 0.0
+                slot_dyn[0, idx_h, 3] = float(np.clip(c_val / 40.0, 0.0, 2.0))
+                slot_dyn[0, idx_h, 4] = aff
+                slot_dyn[0, idx_h, 5] = gap
+                slot_dyn[0, idx_h, 7] = 1.0
+                if aff > 0.5:
+                    avail_aff_cnt += 1
 
         if deployed_cells:
             k_len = len(deployed_cells)
@@ -980,7 +1049,6 @@ class UnifiedFeatureBuilder:
         options: Mapping[str, Any] = raw_opts if isinstance(raw_opts, Mapping) else {}
         max_dp = max(1.0, float(dyn.get("max_dp") or options.get("maxCost") or 99.0))
         unit_limit = max(1.0, float(dyn.get("unit_limit") or options.get("characterLimit") or 8.0))
-        costs = float(dyn.get("costs", 0.0) or 0.0)
         life = float(dyn.get("life", 0.0) or 0.0)
         battle_seconds = float(dyn.get("battle_seconds", 0.0) or 0.0)
         remaining_slots = float(dyn.get("remaining_slots", unit_limit) or 0.0)
@@ -1027,6 +1095,8 @@ class UnifiedFeatureBuilder:
         dyn_state = np.zeros((1, 12), dtype=np.float32)
         dyn_state[0, :12] = state_36[0, :12]
         dyn_state[0, 2] = float(np.clip(battle_seconds / 300.0, 0.0, 2.0))
+        dyn_state[0, 9] = float(np.clip(avail_aff_cnt / 8.0, 0.0, 1.5))
+        dyn_state[0, 11] = float(np.clip(skill_ready_cnt / 8.0, 0.0, 1.5))
 
         # 其余标准拓扑/手牌字段
         rr = np.arange(c_len, dtype=np.int64) // cols

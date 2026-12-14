@@ -48,6 +48,7 @@ from .stage_geometry import (
     V10_4_CELL_DIM,
     V11_CELL_DIM,
     StageGeometryPrior,
+    compute_operator_pair_features_10,
     compute_range_route_coverage_4,
     compute_stage_geometry_priors,
 )
@@ -125,6 +126,7 @@ __all__ = [
     "classify_unit_from_official_data",
     "clean_rich_text",
     "compute_operator_loadout_stats",
+    "compute_operator_pair_features_10",
     "compute_range_route_coverage_4",
     "compute_stage_geometry_priors",
     "derive_non_facing_token_ids",

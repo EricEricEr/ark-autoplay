@@ -38,6 +38,7 @@ from ark_core.features import (
     TextSemPack,
     UnifiedFeatureBuilder,
     compute_operator_loadout_stats,
+    compute_operator_pair_features_10,
     compute_range_route_coverage_4,
     compute_stage_geometry_priors,
     encode_special_tile,
@@ -1434,6 +1435,137 @@ def test_v11_slot_dyn_hand_cost_cooling_and_dyn_state_channels() -> None:
         output_format="v11",
     )
     assert float(np.abs(out_st["slot_dyn"]).sum()) == 0.0
+
+
+def test_v11_operator_pair_10_pure_enemy_route_and_block_prior() -> None:
+    """核验 pair[0..9] 严格只计敌方路线（零高台污染）并精确写入地面阻挡与 target_slot。"""
+    tables = _synth_tables()
+    # 新增一个常规 2 阻挡近卫与 1-1 前向射程测试阻挡与防空墙
+    tables["character_table"]["char_test_defender"] = {
+        "name": "测试重装",
+        "profession": "TANK",
+        "subProfessionId": "protector",
+        "position": "MELEE",
+        "rarity": "TIER_5",
+        "phases": [
+            {
+                "rangeId": "1-1",
+                "attributesKeyFrames": [
+                    {
+                        "level": 1,
+                        "data": {
+                            "maxHp": 3000,
+                            "atk": 450,
+                            "def": 700,
+                            "magicResistance": 0.0,
+                            "cost": 18,
+                            "blockCnt": 3,
+                            "baseAttackTime": 1.2,
+                            "attackSpeed": 100.0,
+                            "respawnTime": 70,
+                        },
+                    }
+                ],
+            }
+        ],
+        "skills": [],
+    }
+    builder = UnifiedFeatureBuilder(**tables)
+    geom = builder.get_stage_geometry("main_02-01")
+    assert geom is not None
+    assert geom.walking_grid is not None and geom.traffic_grid is not None
+
+    # 1. 高台格 (1, 3) 射程仅朝前 1 格 [(0, 1)]：朝 DOWN(1) 命中路线 (2, 3)，
+    #    朝 RIGHT(0)/LEFT(2) 仅覆盖相邻高台 (1,4)/(1,2)，必须严格为 0.0（零高台杂讯污染）
+    p_1step = compute_operator_pair_features_10(
+        [(0, 1)],
+        rows=geom.rows,
+        cols=geom.cols,
+        build_grid=geom.build_grid,
+        walking_grid=geom.walking_grid,
+        traffic_grid=geom.traffic_grid,
+        position="RANGED",
+        op_blocks=False,
+    )
+    idx_hl = 1 * geom.cols + 3
+    assert p_1step[idx_hl, 0] == 0.0
+    assert p_1step[idx_hl, 1] == 0.0 and p_1step[idx_hl, 5] == 0.0  # RIGHT -> 高台(1,4) 无敌人
+    assert p_1step[idx_hl, 2] > 0.0 and p_1step[idx_hl, 6] > 0.0  # DOWN  -> 路线(2,3) 命中
+    assert p_1step[idx_hl, 3] == 0.0 and p_1step[idx_hl, 7] == 0.0  # LEFT  -> 高台(1,2) 无敌人
+    assert p_1step[idx_hl, 4] == 0.0 and p_1step[idx_hl, 8] == 0.0  # UP    -> 禁区(0,3) 无敌人
+    assert p_1step[idx_hl, 9] == 1.0
+
+    # 2. 地面阻挡位：常规重装在路线格 (2,3) 为 1.0，高台/禁区为 0.0；解放者 (blockCnt=0) 全图 0.0
+    squad = [
+        RosterSlotRequest("char_test_sniper", elite=2, level=90, skill_index=2, skill_level=1),
+        RosterSlotRequest("char_test_guard", elite=0, level=1, skill_index=1, skill_level=1),
+        RosterSlotRequest("char_test_defender", elite=0, level=1, skill_index=1, skill_level=1),
+    ]
+    out_sniper = builder.build_frame_tensors(
+        stage_id="main_02-01", roster_requests=squad, squad_size=4, target_slot=0
+    )
+    out_guard = builder.build_frame_tensors(
+        stage_id="main_02-01", roster_requests=squad, squad_size=4, target_slot=1
+    )
+    out_def = builder.build_frame_tensors(
+        stage_id="main_02-01", roster_requests=squad, squad_size=4, target_slot=2
+    )
+    idx_road = 2 * geom.cols + 3
+    assert out_sniper["pair"][0, idx_road, 0] == 0.0
+    assert out_guard["pair"][0, idx_road, 0] == 0.0
+    assert out_def["pair"][0, idx_road, 0] == 1.0
+    assert out_def["pair"][0, idx_hl, 0] == 0.0
+    # 确认 target_slot 切换确实刷新了 pair（重装 1-1 与狙击 3-3 射程覆盖不同）
+    assert not np.allclose(out_sniper["pair"], out_def["pair"])
+
+
+def test_from_official_dir_auto_discovers_levels_enemy_database(tmp_path: Path) -> None:
+    """核验 excel_dir 缺少 enemy_database.json 时自动回退 levels/enemydata/ 唤醒敌情。"""
+    tables = _synth_tables()
+    ex_dir = tmp_path / "data" / "excel"
+    ed_dir = tmp_path / "data" / "levels" / "enemydata"
+    ex_dir.mkdir(parents=True)
+    ed_dir.mkdir(parents=True)
+
+    (ex_dir / "character_table.json").write_text(
+        json.dumps(tables["character_table"], ensure_ascii=False), encoding="utf-8"
+    )
+    (ex_dir / "skill_table.json").write_text(
+        json.dumps(tables["skill_table"], ensure_ascii=False), encoding="utf-8"
+    )
+    (ex_dir / "uniequip_table.json").write_text(
+        json.dumps(tables["uniequip_table"], ensure_ascii=False), encoding="utf-8"
+    )
+    (ex_dir / "battle_equip_table.json").write_text(
+        json.dumps(tables["battle_equip_table"], ensure_ascii=False), encoding="utf-8"
+    )
+    (ex_dir / "range_table.json").write_text(
+        json.dumps(tables["range_table"], ensure_ascii=False), encoding="utf-8"
+    )
+    (ex_dir / "enemy_handbook_table.json").write_text(
+        json.dumps(tables["enemy_handbook_table"], ensure_ascii=False), encoding="utf-8"
+    )
+    (ed_dir / "enemy_database.json").write_text(
+        json.dumps(tables["enemy_database"], ensure_ascii=False), encoding="utf-8"
+    )
+    stages_p = tmp_path / "stages_enriched.jsonl"
+    stages_p.write_text(
+        json.dumps(tables["stages_by_id"]["main_02-01"], ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    ub = UnifiedFeatureBuilder.from_official_dir(ex_dir, stages_jsonl=stages_p)
+    assert "enemy_test_armor" in ub.enemy_base_by_id
+    out = ub.build_frame_tensors(
+        stage_id="main_02-01",
+        roster_requests=[RosterSlotRequest("char_test_sniper", elite=2, level=90)],
+        output_format="v11",
+    )
+    # 精英怪路线通道 cells[:, 32] 与 v8_stage_vec 必须精确非零
+    assert float(out["cells"][0, :, 32].max()) > 0.0
+    assert float(np.abs(out["v8_stage_vec"]).sum()) > 0.0
+    assert float(np.abs(out["v9_stage_vec"]).sum()) > 0.0
+
 
 
 

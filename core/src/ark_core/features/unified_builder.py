@@ -39,6 +39,7 @@ from .operator_stats import (
 from .stage_geometry import (
     V10_4_CELL_DIM,
     StageGeometryPrior,
+    compute_operator_pair_features_10,
     compute_range_route_coverage_4,
     compute_stage_geometry_priors,
 )
@@ -347,8 +348,22 @@ class UnifiedFeatureBuilder:
         hb = _opt_json(ex / "enemy_handbook_table.json")
         st_tbl = _opt_json(ex / "stage_table.json")
 
-        edb_p = Path(enemy_database_path) if enemy_database_path else (ex / "enemy_database.json")
-        edb = _opt_json(edb_p)
+        edb_p: Path | None = None
+        if enemy_database_path is not None:
+            cand_explicit = Path(enemy_database_path)
+            if cand_explicit.is_file():
+                edb_p = cand_explicit
+        if edb_p is None:
+            for cand in (
+                ex / "enemy_database.json",
+                ex.parent / "levels" / "enemydata" / "enemy_database.json",
+                ex.parent / "enemy_database.json",
+                ex.parent.parent / "levels" / "enemydata" / "enemy_database.json",
+            ):
+                if cand.is_file():
+                    edb_p = cand
+                    break
+        edb = _opt_json(edb_p) if edb_p is not None else {}
 
         stages_by_id: dict[str, dict[str, Any]] = {}
         if stages_jsonl is not None and Path(stages_jsonl).is_file():
@@ -746,6 +761,46 @@ class UnifiedFeatureBuilder:
         self._geom_cache[resolved_sid] = geom
         return geom
 
+    def build_slot_pair_10(
+        self,
+        geom: StageGeometryPrior,
+        op_req_or_stats: RosterSlotRequest | OperatorLoadoutStats | str,
+    ) -> np.ndarray:
+        """为指定关卡与干员配置计算精确 10 维空间阻挡与敌军路线流量先验 ``[H*W, 10]``。"""
+        op = (
+            op_req_or_stats
+            if isinstance(op_req_or_stats, OperatorLoadoutStats)
+            else self.get_operator_stats(op_req_or_stats)
+        )
+        rows, cols = int(geom.rows), int(geom.cols)
+        if geom.walking_grid is not None:
+            walk_2d = geom.walking_grid
+        else:
+            walk_2d = np.expm1(
+                np.maximum(0.0, geom.static_cells_45[:, 10].reshape(rows, cols))
+            ).astype(np.float32)
+        if geom.traffic_grid is not None:
+            traf_2d = geom.traffic_grid
+        else:
+            traf_2d = np.expm1(
+                np.maximum(0.0, geom.static_cells_45[:, 11].reshape(rows, cols))
+            ).astype(np.float32)
+        op_blocks = bool(
+            op.position in ("MELEE", "ALL")
+            and float(op.stats.get("blockCnt", 0.0) or 0.0) > 0.0
+            and op.sub_profession != "librator"
+        )
+        return compute_operator_pair_features_10(
+            op.base_range_pts,
+            rows=rows,
+            cols=cols,
+            build_grid=geom.build_grid,
+            walking_grid=walk_2d,
+            traffic_grid=traf_2d,
+            position=op.position,
+            op_blocks=op_blocks,
+        )
+
     def build_frame_tensors(
         self,
         *,
@@ -754,6 +809,7 @@ class UnifiedFeatureBuilder:
         dynamic_raw: Mapping[str, Any] | None = None,
         squad_size: int = 12,
         output_format: str = "v11",
+        target_slot: int = 0,
     ) -> dict[str, np.ndarray]:
         """构建客户端与训练端 100% 同构的单帧张量字典（支持 ``v11`` 与 ``v10_4`` 兼容输出）。"""
         dyn = dynamic_raw or {}
@@ -821,7 +877,7 @@ class UnifiedFeatureBuilder:
         op_base_costs = np.zeros((s_len,), dtype=np.float32)
         op_char_ids: list[str] = [""] * s_len
         op_names: list[str] = [""] * s_len
-        first_op_stats: OperatorLoadoutStats | None = None
+        slot_op_stats: list[OperatorLoadoutStats | None] = [None] * s_len
         for idx in range(n_active_ops):
             req = roster_requests[idx]
             op_vec = self.get_operator_v11_vectors(req)
@@ -829,8 +885,7 @@ class UnifiedFeatureBuilder:
             op_base_costs[idx] = float(op.stats.get("cost", 0.0) or 0.0)
             op_char_ids[idx] = str(op.char_id or "")
             op_names[idx] = str(op.name or "")
-            if idx == 0:
-                first_op_stats = op
+            slot_op_stats[idx] = op
             roster_mask[0, idx] = True
             roster_269[0, idx] = op_vec["roster_269"]
             roster_loadout_368[0, idx] = op_vec["loadout_368"]
@@ -1017,13 +1072,16 @@ class UnifiedFeatureBuilder:
             dep_rc = cells_45[0, deployed_cells, :2].mean(axis=0, keepdims=True)
             cells_45[0, :, 27:29] = cells_45[0, :, :2] - dep_rc
 
-        # pair [1, C, 10]（由主槽位或参考攻击范围计算非零覆盖特征）
+        # pair [1, C, 10]（[block, log1p(cov_4), log1p(flow_4), has_range]）
         pair_10 = np.zeros((1, c_len, 10), dtype=np.float32)
-        if first_op_stats is not None and first_op_stats.base_range_pts:
-            # 对齐 placement_features 10 维：[block, log1p(cov_4), log1p(flow_4), has_range]
-            pair_10[0, :, 1:5] = range_route_cov[0, 0, :, :]
-            pair_10[0, :, 5:9] = np.log1p(range_route_cov[0, 0, :, :])
-            pair_10[0, :, 9] = 1.0
+        t_slot_i = int(target_slot)
+        target_op_stats = (
+            slot_op_stats[t_slot_i]
+            if 0 <= t_slot_i < n_active_ops
+            else (slot_op_stats[0] if n_active_ops > 0 else None)
+        )
+        if target_op_stats is not None:
+            pair_10[0] = self.build_slot_pair_10(geom, target_op_stats)
 
         # ---- 3. 格级机制通道 cell_mech_extras [1, C, 32] ----
         devices = st_obj.get("passive_stage_devices") or st_obj.get("devices") or ()

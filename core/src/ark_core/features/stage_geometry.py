@@ -282,6 +282,8 @@ class StageGeometryPrior:
     static_cells_45: np.ndarray  # [H*W, 45] float32（对齐 v11）
     stage_opts_6: np.ndarray  # [6] float32
     stage_global_prior_16: np.ndarray  # [16] float32（供 SquadBuilder / 关级汇总消费）
+    walking_grid: np.ndarray | None = None  # [H, W] float32（每格地面敌军路线数）
+    traffic_grid: np.ndarray | None = None  # [H, W] float32（每格敌军总路线数=地面+空中）
 
 
 def compute_stage_geometry_priors(
@@ -710,7 +712,65 @@ def compute_stage_geometry_priors(
         static_cells_45=cells_45,
         stage_opts_6=stage_opts_6,
         stage_global_prior_16=stage_global_16,
+        walking_grid=walking_2d.astype(np.float32),
+        traffic_grid=traffic_2d.astype(np.float32),
     )
+
+
+def compute_operator_pair_features_10(
+    range_pts: Iterable[tuple[int, int]],
+    *,
+    rows: int,
+    cols: int,
+    build_grid: np.ndarray,
+    walking_grid: np.ndarray,
+    traffic_grid: np.ndarray,
+    position: str = "",
+    op_blocks: bool = False,
+) -> np.ndarray:
+    """计算与 ``placement_features`` 同构的 10 维单干员格级空间先验 ``[H*W, 10]``。
+
+    通道布局严格对齐 ``UnifiedTacticalPolicy`` / ``v11_model._calc_soft_biases`` 期望：
+    - ``[0]``: 地面阻挡标记 ``op_blocks & (walking_grid > 0) & legal_build``；
+    - ``[1:5]``: 四向（RIGHT/DOWN/LEFT/UP）覆盖的敌军路线格数 ``log1p(cov_4)``
+      （纯敌军路线，无敌方路线方向严格为 ``0.0``，不含高台杂讯）；
+    - ``[5:9]``: 四向射程覆盖的敌军路线流量 ``log1p(flow_4)``（无敌方路线方向严格为 ``0.0``）；
+    - ``[9]``: ``has_range`` 标记（存在有效射程点为 ``1.0``，否则 ``0.0``）。
+    """
+    n_cells = int(rows) * int(cols)
+    out = np.zeros((n_cells, 10), dtype=np.float32)
+    b_flat = np.asarray(build_grid, dtype=np.int32).reshape(-1)
+    walk_2d = np.asarray(walking_grid, dtype=np.float32).reshape(rows, cols)
+    traf_2d = np.asarray(traffic_grid, dtype=np.float32).reshape(rows, cols)
+
+    pos_u = str(position or "").strip().upper()
+    if pos_u == "MELEE":
+        allowed = (1, 3)
+    elif pos_u == "RANGED":
+        allowed = (2, 3)
+    else:
+        allowed = (1, 2, 3)
+    legal_build = np.isin(b_flat, allowed)
+    if bool(op_blocks):
+        out[:, 0] = ((walk_2d.reshape(-1) > 0.0) & legal_build).astype(np.float32)
+
+    pts = list(range_pts)
+    if not pts:
+        return out
+
+    covered = (traf_2d > 0.0).astype(np.float32)
+    counts = np.zeros((4, rows, cols), dtype=np.float32)
+    flow = np.zeros((4, rows, cols), dtype=np.float32)
+    for lr, lc in pts:
+        ri, ci = int(lr), int(lc)
+        for d_idx, (dr, dc) in enumerate(((ri, ci), (ci, -ri), (-ri, -ci), (-ci, ri))):
+            counts[d_idx] += _shift_2d(covered, dr, dc)
+            flow[d_idx] += _shift_2d(traf_2d, dr, dc)
+
+    out[:, 1:5] = np.log1p(counts.reshape(4, -1).T)
+    out[:, 5:9] = np.log1p(flow.reshape(4, -1).T)
+    out[:, 9] = 1.0
+    return out
 
 
 def compute_range_route_coverage_4(

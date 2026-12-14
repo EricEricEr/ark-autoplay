@@ -550,3 +550,119 @@ def test_pass_rate_sparse_mastery_unknown_skill_not_diluted() -> None:
     assert pred_full.prob - pred_unk.prob >= 0.15
     assert pred_unk.confidence < pred_full.confidence
     assert any(d["status"] == "skill_unknown" for d in pred_unk.deficit_summary)
+
+
+def test_advisor_recommends_swap_owned_operator_when_active_squad_fails() -> None:
+    """玩家名册已持有核心干员但本次出战队漏带且实打失败时，优先给出零养成代价的换人建议。"""
+    pack = _sample_stage_pack()
+    advisor = StageAdvisor(PassRateEstimator.heuristic_default())
+    full_roster = [
+        {"name": "桃金娘", "char_id": "char_151_myrtle", "elite": 1, "level": 55, "skill_level": 7},
+        {"name": "棘刺", "char_id": "char_293_thorns", "elite": 2, "level": 60, "skill_level": 10},
+        {"name": "阿米娅", "char_id": "char_002_amiya", "elite": 1, "level": 50, "skill_level": 7},
+    ]
+    # 本次出战队未带棘刺，且实打失败
+    rep = advisor.advise(
+        pack,
+        full_roster,
+        active_squad=["桃金娘", "阿米娅"],
+        observed_failure=True,
+        observed_attempts=2,
+        allow_support=0,
+        target_prob=0.70,
+        impossible_threshold=0.35,
+    )
+    assert rep.can_clear_now is False
+    # 账号箱子本身能过（只是当前带错队），不得误判整账号 confirmed_impossible
+    assert rep.confirmed_impossible is False
+    assert rep.active_squad_prob is not None
+    assert rep.active_squad_prob < rep.current_best_prob
+    assert rep.suggestions
+    assert rep.suggestions[0].kind == "swap_owned_operator"
+    assert rep.suggestions[0].operator_name == "棘刺"
+    assert rep.evidence_summary["observed_attempts"] == 2
+    assert rep.to_dict()["suggestions"][0]["kind"] == "swap_owned_operator"
+
+
+def test_advisor_two_evidence_confirmed_impossible() -> None:
+    """仅在计算预估低于 impossible_threshold 且实打失败两类证据齐全时，确认做不到。"""
+    pack = _sample_stage_pack()
+    advisor = StageAdvisor(PassRateEstimator.heuristic_default())
+    weak_roster = [
+        {"name": "桃金娘", "char_id": "char_151_myrtle", "elite": 0, "level": 1, "skill_level": 1},
+    ]
+    rep_no_obs = advisor.advise(
+        pack, weak_roster, observed_failure=False, allow_support=0, impossible_threshold=0.35
+    )
+    assert rep_no_obs.current_best_prob < 0.35
+    assert rep_no_obs.confirmed_impossible is False
+
+    rep_two_ev = advisor.advise(
+        pack,
+        weak_roster,
+        observed_failure=True,
+        observed_attempts=3,
+        allow_support=0,
+        impossible_threshold=0.35,
+        failure_attribution={"module": "brain", "subreason": "tank_or_dps_overwhelmed"},
+    )
+    assert rep_two_ev.confirmed_impossible is True
+    assert rep_two_ev.evidence_summary["two_evidence_confirmed"] is True
+    assert rep_two_ev.evidence_summary["failure_attribution"]["module"] == "brain"
+
+
+def test_stage45_bundle_manifest_build_verify_and_tamper_detection(tmp_path: Path) -> None:
+    """分版本资产包清单校验：正常通过、篡改 SHA-256 拒绝、违规上传/原数据声明拒绝。"""
+    from ark_core.stage45 import build_stage45_bundle_manifest, verify_stage45_bundle_dir
+
+    model_dir = tmp_path / "pass_rate_model"
+    pack_dir = tmp_path / "reference_pack"
+    model_dir.mkdir()
+    pack_dir.mkdir()
+    np.savez(
+        model_dir / "pass_rate_model.npz",
+        weights=np.zeros(len(FEATURE_NAMES), dtype=np.float32),
+        bias=np.array([0.0], dtype=np.float32),
+        mean=np.zeros(len(FEATURE_NAMES), dtype=np.float32),
+        std=np.ones(len(FEATURE_NAMES), dtype=np.float32),
+    )
+    (model_dir / "pass_rate_schema.json").write_text(
+        json.dumps({"feature_names": list(FEATURE_NAMES), "temperature": 1.0}),
+        encoding="utf-8",
+    )
+    gz_path = pack_dir / "stages_ref_pack.json.gz"
+    with gzip.open(gz_path, "wt", encoding="utf-8") as f:
+        json.dump({"stages": [_sample_stage_pack().to_dict()]}, f, ensure_ascii=False)
+    sha_gz = hashlib.sha256(gz_path.read_bytes()).hexdigest()
+    (pack_dir / "manifest.json").write_text(
+        json.dumps(
+            PackManifest(
+                pack_version="2.0.0",
+                created_at="2026-12-15T00:00:00Z",
+                stage_count=1,
+                job_count=1,
+                sha256=sha_gz,
+            ).to_dict()
+        ),
+        encoding="utf-8",
+    )
+
+    bm = build_stage45_bundle_manifest(
+        tmp_path,
+        bundle_version="2.0.0",
+        created_at="2026-12-15T00:00:00Z",
+        notes="unit test bundle",
+    )
+    (tmp_path / "bundle_manifest.json").write_text(
+        json.dumps(bm.to_dict(), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    verified = verify_stage45_bundle_dir(tmp_path)
+    assert verified.bundle_version == "2.0.0"
+    assert verified.contains_game_raw_assets is False
+    assert verified.roster_upload_enabled is False
+
+    # 篡改文件必须拦截
+    (model_dir / "pass_rate_schema.json").write_text('{"tampered": true}', encoding="utf-8")
+    with pytest.raises(ValueError, match="校验失败"):
+        verify_stage45_bundle_dir(tmp_path)

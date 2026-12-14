@@ -589,3 +589,106 @@ class ReferencePackReader:
 
     def list_stages(self) -> list[StageReferencePack]:
         return list(self._stages_list)
+
+
+@dataclass
+class Stage45BundleManifest:
+    """阶段 4.5 分版本资产包总清单（供本地校验与后续只读托管分发，不含游戏原数据）。"""
+
+    bundle_version: str
+    created_at: str
+    model_subdir: str = "pass_rate_model"
+    reference_pack_subdir: str = "reference_pack"
+    files_sha256: dict[str, str] = field(default_factory=dict)
+    contains_game_raw_assets: bool = False
+    roster_upload_enabled: bool = False
+    schema: str = "stage45_bundle_manifest/1.0"
+    notes: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Stage45BundleManifest:
+        raw_files = data.get("files_sha256")
+        files_map = (
+            {str(k): str(v).strip().lower() for k, v in raw_files.items()}
+            if isinstance(raw_files, Mapping)
+            else {}
+        )
+        return cls(
+            bundle_version=str(data.get("bundle_version") or "1.0.0"),
+            created_at=str(data.get("created_at") or ""),
+            model_subdir=str(data.get("model_subdir") or "pass_rate_model"),
+            reference_pack_subdir=str(data.get("reference_pack_subdir") or "reference_pack"),
+            files_sha256=files_map,
+            contains_game_raw_assets=bool(data.get("contains_game_raw_assets", False)),
+            roster_upload_enabled=bool(data.get("roster_upload_enabled", False)),
+            schema=str(data.get("schema") or "stage45_bundle_manifest/1.0"),
+            notes=str(data.get("notes") or ""),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def build_stage45_bundle_manifest(
+    bundle_dir: Path | str,
+    *,
+    bundle_version: str,
+    created_at: str,
+    model_subdir: str = "pass_rate_model",
+    reference_pack_subdir: str = "reference_pack",
+    notes: str = "",
+) -> Stage45BundleManifest:
+    """为本地阶段 4.5 目录生成含全文件 SHA-256 校验与合规声明的版本清单。"""
+    root = Path(bundle_dir)
+    rel_targets = [
+        f"{model_subdir}/pass_rate_model.npz",
+        f"{model_subdir}/pass_rate_schema.json",
+        f"{reference_pack_subdir}/manifest.json",
+        f"{reference_pack_subdir}/stages_ref_pack.json.gz",
+    ]
+    files_sha256: dict[str, str] = {}
+    for rel in rel_targets:
+        fp = root / rel
+        if not fp.is_file():
+            raise FileNotFoundError(f"缺少阶段 4.5 资产文件: {fp}")
+        files_sha256[rel] = compute_file_sha256(fp)
+    return Stage45BundleManifest(
+        bundle_version=bundle_version,
+        created_at=created_at,
+        model_subdir=model_subdir,
+        reference_pack_subdir=reference_pack_subdir,
+        files_sha256=files_sha256,
+        contains_game_raw_assets=False,
+        roster_upload_enabled=False,
+        notes=notes,
+    )
+
+
+def verify_stage45_bundle_dir(bundle_dir: Path | str) -> Stage45BundleManifest:
+    """校验阶段 4.5 分版本目录完整性；若无 `bundle_manifest.json` 则回退子目录校验。"""
+    root = Path(bundle_dir)
+    manifest_path = root / "bundle_manifest.json"
+    if manifest_path.is_file():
+        manifest = Stage45BundleManifest.from_dict(
+            json.loads(manifest_path.read_text(encoding="utf-8"))
+        )
+        if manifest.contains_game_raw_assets:
+            raise ValueError("阶段 4.5 资产包违规声明含游戏原始数据")
+        if manifest.roster_upload_enabled:
+            raise ValueError("阶段 4.5 资产包违规开启名册上传（名册须严守本机计算）")
+        for rel, expected in manifest.files_sha256.items():
+            fp = root / rel
+            if not fp.is_file():
+                raise FileNotFoundError(f"阶段 4.5 资产包缺少文件: {fp}")
+            actual = compute_file_sha256(fp)
+            if expected and actual != expected:
+                raise ValueError(
+                    f"阶段 4.5 资产校验失败 ({rel}): expected={expected}, actual={actual}"
+                )
+        return manifest
+
+    return build_stage45_bundle_manifest(
+        root,
+        bundle_version="local-unversioned",
+        created_at="",
+    )

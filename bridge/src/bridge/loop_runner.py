@@ -268,6 +268,10 @@ class LoopConfig:
     """外部策略执行器导入工厂（如 ``"pkg.mod:Cls"``，严禁硬编码私有路径）。"""
     policy_kwargs: dict[str, Any] | None = None
     """传给外部策略执行器构造函数的附加关键字参数。"""
+    stage45_bundle_dir: str | None = None
+    """（可选）阶段 4.5 分版本本地资产包目录；非空且战败时自动生成卡关建议。"""
+    roster_state_path: str | None = None
+    """（可选）本机名册 JSON 路径（仅本机计算，严禁上传），供阶段 4.5 战败诊断使用。"""
 
 
 def load_loop_config(path: str | Path) -> LoopConfig:
@@ -364,6 +368,8 @@ def load_loop_config(path: str | Path) -> LoopConfig:
         policy_spec=policy_spec,
         policy_factory=policy_factory,
         policy_kwargs=p_kwargs,
+        stage45_bundle_dir=config_path("stage45_bundle_dir"),
+        roster_state_path=config_path("roster_state"),
     )
 
 
@@ -5402,10 +5408,57 @@ class LoopRunner:
             events=records,
         )
         episode["attribution"] = ep_attr.to_dict()
+        advice_path_str: str | None = None
+        if (
+            not verdict["three_star_confirmed"]
+            and self._cfg.stage45_bundle_dir
+            and self._cfg.roster_state_path
+        ):
+            try:
+                from bridge.tactical_assistant import BridgeTacticalAssistant
+
+                assistant = getattr(self, "_tactical_assistant", None)
+                if assistant is None:
+                    assistant = BridgeTacticalAssistant.from_paths(
+                        stage45_bundle_dir=self._cfg.stage45_bundle_dir
+                    )
+                    self._tactical_assistant = assistant
+                active_names = [
+                    str(op.get("name") or "").strip()
+                    for op in (stage.opers or ())
+                    if isinstance(op, dict) and str(op.get("name") or "").strip()
+                ]
+                advice_out = run_dir / "stage45_advice.json"
+                rep = assistant.diagnose_failure(
+                    stage.stage_id or stage.stage_code,
+                    self._cfg.roster_state_path,
+                    active_squad=active_names or None,
+                    observed_failure=True,
+                    observed_attempts=1,
+                    allow_support=max(0, int(self._cfg.run.support_unit_usage)),
+                    failure_attribution=ep_attr.to_dict(),
+                    out_path=advice_out,
+                )
+                if rep is not None:
+                    advice_path_str = str(advice_out)
+                    episode["stage45_advice"] = {
+                        "path": advice_path_str,
+                        "confirmed_impossible": rep.confirmed_impossible,
+                        "current_best_prob": round(float(rep.current_best_prob), 6),
+                        "active_squad_prob": (
+                            round(float(rep.active_squad_prob), 6)
+                            if rep.active_squad_prob is not None
+                            else None
+                        ),
+                        "top_suggestions": [s.to_dict() for s in rep.suggestions[:3]],
+                    }
+            except Exception as exc:  # noqa: BLE001 - 诊断失败不得阻断对局落盘
+                print(f"{tag} [stage45] 诊断跳过: {exc}", flush=True)
         ep_path = self._writer.write_episode(run_dir, episode)
         summary.update(
             ok=True,
             episode=str(ep_path),
+            stage45_advice_path=advice_path_str,
             battle_result=battle_result,
             stars=verdict["stars"],
             leak_status=verdict["leak_status"],

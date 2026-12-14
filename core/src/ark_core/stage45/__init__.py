@@ -16,9 +16,12 @@ from ark_core.stage45.ref_pack import (
     ReferenceJob,
     ReferenceLineupMember,
     ReferencePackReader,
+    Stage45BundleManifest,
     StageReferencePack,
+    build_stage45_bundle_manifest,
     compute_file_sha256,
     normalize_roster,
+    verify_stage45_bundle_dir,
 )
 
 __all__ = [
@@ -35,10 +38,13 @@ __all__ = [
     "ReferenceJob",
     "ReferenceLineupMember",
     "ReferencePackReader",
+    "Stage45BundleManifest",
     "StageAdvisor",
     "StageReferencePack",
+    "build_stage45_bundle_manifest",
     "compute_file_sha256",
     "extract_job_features",
     "normalize_roster",
     "pick_best_group_candidate",
+    "verify_stage45_bundle_dir",
 ]

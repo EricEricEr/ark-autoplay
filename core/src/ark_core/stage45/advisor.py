@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 from ark_core.stage45.pass_rate import PassRateEstimator, pick_best_group_candidate
@@ -18,6 +18,7 @@ from ark_core.stage45.ref_pack import (
 )
 
 AdviceKind = Literal[
+    "swap_owned_operator",
     "upgrade_elite",
     "upgrade_level",
     "upgrade_skill",
@@ -41,6 +42,9 @@ class AdviceAction:
     reference_job_id: str | int | None
     reason: str
 
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
 
 @dataclass
 class AdviceReport:
@@ -53,6 +57,29 @@ class AdviceReport:
     target_threshold: float
     suggestions: list[AdviceAction] = field(default_factory=list)
     community_evidence: list[dict[str, Any]] = field(default_factory=list)
+    impossible_threshold: float = 0.35
+    confirmed_impossible: bool = False
+    active_squad_prob: float | None = None
+    evidence_summary: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "stage_id": self.stage_id,
+            "stage_code": self.stage_code,
+            "can_clear_now": self.can_clear_now,
+            "confirmed_impossible": self.confirmed_impossible,
+            "current_best_prob": round(float(self.current_best_prob), 6),
+            "active_squad_prob": (
+                round(float(self.active_squad_prob), 6)
+                if self.active_squad_prob is not None
+                else None
+            ),
+            "target_threshold": float(self.target_threshold),
+            "impossible_threshold": float(self.impossible_threshold),
+            "evidence_summary": dict(self.evidence_summary),
+            "suggestions": [s.to_dict() for s in self.suggestions],
+            "community_evidence": list(self.community_evidence),
+        }
 
 
 def _clone_roster(
@@ -414,20 +441,107 @@ class StageAdvisor:
 
         return candidates
 
+    def _enumerate_swap_owned_candidates(
+        self,
+        stage_pack: StageReferencePack,
+        roster_map: Mapping[str, NormalizedRosterOp],
+        active_roster_map: Mapping[str, NormalizedRosterOp],
+        stage_meta: Mapping[str, Any],
+        *,
+        active_best_prob: float,
+        active_best_logit: float,
+        allow_support: int,
+    ) -> list[tuple[AdviceAction, float, float]]:
+        """枚举「换上已有但本次未编入出战队」的单点换人建议（零养成代价）。"""
+        by_id_full = build_char_id_index(roster_map)
+        active_keys = set(active_roster_map.keys())
+        active_cids = {op.char_id for op in active_roster_map.values() if op.char_id}
+        candidates: list[tuple[AdviceAction, float, float]] = []
+
+        for job in stage_pack.jobs:
+            _, _, base_deficit = self.estimator.score_job_with_diagnostics(
+                job,
+                active_roster_map,
+                allow_support=allow_support,
+                stage_meta=stage_meta,
+            )
+            for slot in job.resolved_slots():
+                if slot.options:
+                    _, owned_op = pick_best_group_candidate(slot, roster_map, by_id_full)
+                else:
+                    owned_op = lookup_operator(
+                        roster_map, name=slot.name, char_id=slot.char_id, by_id=by_id_full
+                    )
+                if owned_op is None:
+                    continue
+                if owned_op.name in active_keys or (
+                    owned_op.char_id and owned_op.char_id in active_cids
+                ):
+                    continue
+                cf = _clone_roster(active_roster_map)
+                cf_key = owned_op.name or owned_op.char_id
+                cf[cf_key] = owned_op.clone()
+                new_pred, new_logit, new_deficit = self.estimator.score_job_with_diagnostics(
+                    job,
+                    cf,
+                    allow_support=allow_support,
+                    stage_meta=stage_meta,
+                )
+                gain = new_pred.prob - active_best_prob
+                logit_gain = new_logit - active_best_logit
+                deficit_drop = base_deficit - new_deficit
+                if _is_effective_improvement(
+                    gain, logit_gain, deficit_drop, new_pred.prob, active_best_prob
+                ):
+                    candidates.append(
+                        (
+                            AdviceAction(
+                                kind="swap_owned_operator",
+                                operator_name=owned_op.name or owned_op.char_id,
+                                from_state={"in_active_squad": False, "owned": True},
+                                to_state={
+                                    "in_active_squad": True,
+                                    "elite": owned_op.elite,
+                                    "level": owned_op.level,
+                                    "skill_level": owned_op.skill_level,
+                                },
+                                current_prob=active_best_prob,
+                                projected_prob=new_pred.prob,
+                                prob_gain=gain,
+                                cost_score=0.2,
+                                reference_job_id=job.job_id,
+                                reason=(
+                                    f"换上已有干员「{owned_op.name or owned_op.char_id}」"
+                                    f"（精{owned_op.elite} Lv.{owned_op.level}，"
+                                    f"参考作业 {job.job_id}）"
+                                ),
+                            ),
+                            logit_gain,
+                            deficit_drop,
+                        )
+                    )
+        return candidates
+
     def advise(
         self,
         stage_pack: StageReferencePack,
         roster: Mapping[str, Any] | Iterable[Mapping[str, Any]],
         *,
         target_prob: float = 0.70,
+        impossible_threshold: float = 0.35,
         allow_support: int = 1,
         max_suggestions: int = 5,
         observed_failure: bool = False,
+        observed_attempts: int = 0,
+        active_squad: Iterable[str] | None = None,
+        failure_attribution: Mapping[str, Any] | None = None,
     ) -> AdviceReport:
         """为指定关卡与玩家名册计算通关率与最小代价“一次改一处”建议。
 
         当 ``observed_failure=True``（模拟或实机对局已确认未通关）时，即使静态先验通关率
-        ``current_best_prob >= target_prob``，也会强制枚举合法的单点练度/助战补强建议。
+        ``current_best_prob >= target_prob``，也会强制枚举合法的单点换人/练度/助战补强建议；
+        当同时满足“计算估算低于 ``impossible_threshold``”与“实打失败 ``observed_failure=True``”
+        两类证据时，``confirmed_impossible`` 置为 ``True``。
         """
         roster_map = normalize_roster(roster)
         stage_meta = {
@@ -447,9 +561,64 @@ class StageAdvisor:
             if jp.best_job_id == best_pred.best_job_id:
                 current_best_logit = jl
                 break
-        evidence = _build_community_evidence(stage_pack, best_pred.best_job_id)
 
-        if best_pred.prob >= target_prob and not observed_failure:
+        # 若传入玩家本次实打使用的出战队，单独计算“当前出战队通关率”以识别可零成本换上的已有干员
+        active_roster_map: dict[str, NormalizedRosterOp] | None = None
+        active_pred_prob: float | None = None
+        active_best_logit = -60.0
+        if active_squad is not None:
+            active_tokens = {str(x).strip() for x in active_squad if str(x).strip()}
+            if active_tokens:
+                active_roster_map = {
+                    k: op
+                    for k, op in roster_map.items()
+                    if (
+                        k in active_tokens
+                        or op.name in active_tokens
+                        or (op.char_id and op.char_id in active_tokens)
+                    )
+                }
+                active_pred = self.estimator.predict_stage(
+                    stage_pack, active_roster_map, allow_support=allow_support
+                )
+                active_pred_prob = float(active_pred.prob)
+                for job in stage_pack.jobs:
+                    jp_a, jl_a, _ = self.estimator.score_job_with_diagnostics(
+                        job,
+                        active_roster_map,
+                        allow_support=allow_support,
+                        stage_meta=stage_meta,
+                    )
+                    if jp_a.best_job_id == active_pred.best_job_id:
+                        active_best_logit = jl_a
+                        break
+
+        evidence = _build_community_evidence(stage_pack, best_pred.best_job_id)
+        eff_attempts = (
+            int(observed_attempts)
+            if observed_attempts > 0
+            else (1 if observed_failure else 0)
+        )
+        two_evidence_confirmed = bool(
+            observed_failure and best_pred.prob < float(impossible_threshold)
+        )
+        evidence_summary: dict[str, Any] = {
+            "computed_best_prob": round(float(best_pred.prob), 6),
+            "active_squad_prob": (
+                round(float(active_pred_prob), 6) if active_pred_prob is not None else None
+            ),
+            "impossible_threshold": float(impossible_threshold),
+            "target_threshold": float(target_prob),
+            "computed_below_impossible": bool(best_pred.prob < float(impossible_threshold)),
+            "observed_failure": bool(observed_failure),
+            "observed_attempts": eff_attempts,
+            "two_evidence_confirmed": two_evidence_confirmed,
+            "failure_attribution": dict(failure_attribution) if failure_attribution else None,
+        }
+
+        if best_pred.prob >= target_prob and not observed_failure and (
+            active_pred_prob is None or active_pred_prob >= target_prob
+        ):
             suggestions: list[AdviceAction] = []
             if best_pred.support_used:
                 suggestions.append(
@@ -477,9 +646,25 @@ class StageAdvisor:
                 target_threshold=float(target_prob),
                 suggestions=suggestions[:max_suggestions],
                 community_evidence=evidence,
+                impossible_threshold=float(impossible_threshold),
+                confirmed_impossible=False,
+                active_squad_prob=active_pred_prob,
+                evidence_summary=evidence_summary,
             )
 
         all_candidates: list[tuple[AdviceAction, float, float]] = []
+        if active_roster_map is not None and active_pred_prob is not None:
+            all_candidates.extend(
+                self._enumerate_swap_owned_candidates(
+                    stage_pack,
+                    roster_map,
+                    active_roster_map,
+                    stage_meta,
+                    active_best_prob=active_pred_prob,
+                    active_best_logit=active_best_logit,
+                    allow_support=allow_support,
+                )
+            )
         for job in stage_pack.jobs:
             all_candidates.extend(
                 self._enumerate_job_candidates(
@@ -498,7 +683,12 @@ class StageAdvisor:
             tuple[AdviceAction, float, float],
         ] = {}
         for act, lg, dd in all_candidates:
-            if act.projected_prob < best_pred.prob or act.prob_gain < 0.0:
+            ref_prob = (
+                active_pred_prob
+                if (act.kind == "swap_owned_operator" and active_pred_prob is not None)
+                else best_pred.prob
+            )
+            if act.projected_prob < ref_prob or act.prob_gain < 0.0:
                 continue
             key = (
                 act.kind,
@@ -520,11 +710,17 @@ class StageAdvisor:
                 dedup[key] = (act, lg, dd)
 
         # 先验 >= target_prob 却已实测失败时，原门槛已被证伪，优先推荐增益最大的改动
+        # （已有换人仍优先于重养成）
         prior_falsified = bool(observed_failure and best_pred.prob >= target_prob)
 
         def _sort_key(item: tuple[AdviceAction, float, float]) -> tuple[Any, ...]:
             a, lg, dd = item
-            reaches = (not prior_falsified) and (a.projected_prob >= target_prob)
+            is_swap_hit = (
+                a.kind == "swap_owned_operator"
+                and active_pred_prob is not None
+                and a.projected_prob >= target_prob
+            )
+            reaches = is_swap_hit or ((not prior_falsified) and (a.projected_prob >= target_prob))
             if reaches:
                 return (0, a.cost_score, -round(a.prob_gain, 6), -round(lg, 4), -a.projected_prob)
             return (
@@ -540,9 +736,17 @@ class StageAdvisor:
         return AdviceReport(
             stage_id=stage_pack.stage_id,
             stage_code=stage_pack.stage_code,
-            can_clear_now=False,
+            can_clear_now=bool(
+                not observed_failure
+                and best_pred.prob >= target_prob
+                and (active_pred_prob is None or active_pred_prob >= target_prob)
+            ),
             current_best_prob=best_pred.prob,
             target_threshold=float(target_prob),
             suggestions=ranked[: max(0, int(max_suggestions))],
             community_evidence=evidence,
+            impossible_threshold=float(impossible_threshold),
+            confirmed_impossible=two_evidence_confirmed,
+            active_squad_prob=active_pred_prob,
+            evidence_summary=evidence_summary,
         )

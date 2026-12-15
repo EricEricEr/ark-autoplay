@@ -126,8 +126,7 @@ node bridge/tools/skland/collect.mjs --data-root <你的本地非系统盘目录
 ## 贡献者与参与方式
 
 ### 贡献者（Contributors）
-- **EricEricEr** — 项目发起人、路线裁决与核心维护者
-- **Antigravity (Google DeepMind)** — AI 协作者（架构设计、算法与前端实现、感知/执行闭环、测试审计与工程交付）
+- **EricEricEr** — 项目发起人与核心维护者
 
 ### 参与贡献
 欢迎通过 Issue 与 Pull Request 参与改进。提交前请确保本地通过 `uv run pytest -q`、`uv run ruff check core bridge client`、`uv run python scripts/check_private_paths.py --worktree` 与 `uv run python scripts/check_privacy.py --staged`。

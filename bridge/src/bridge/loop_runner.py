@@ -140,6 +140,8 @@ from bridge.maa_driver import MaaDriver, MaaEvent, load_instance_config
 from bridge.nav_maa import (
     PRTS_TASKS,
     NavigationError,
+    assert_patched_runtime,
+    ensure_home,
     navigate_only,
     wait_idle,
     wait_settle,
@@ -167,7 +169,6 @@ from bridge.pure_post_battle import (
 from bridge.pure_post_battle import (
     run_standalone_pure_combat as run_standalone_pure_combat,
 )
-from bridge.replay_controller import assert_patched_runtime, ensure_home
 from bridge.state_logger import StateLogger, is_black_frame, is_dropped_shot
 from bridge.visual_tactical_perception import (
     VisualTacticalPerceptionTracker,

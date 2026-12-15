@@ -1,6 +1,5 @@
-"""导航几何表单测：nav_main.yaml 结构合法性与 jobs 覆盖一致性。"""
+"""导航几何表单测：nav_main.yaml 结构合法性与关键主线关标定。"""
 
-import json
 from pathlib import Path
 
 import numpy as np
@@ -12,7 +11,6 @@ from bridge.navigator import blue_fraction
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NAV_YAML = REPO_ROOT / "configs" / "nav_main.yaml"
-JOBS_JSON = REPO_ROOT / "configs" / "jobs_main_v1.json"
 
 
 def _cfg() -> dict:
@@ -54,13 +52,10 @@ def test_stages_table_valid() -> None:
         assert 0 <= x < 1920 and 0 <= y < 1080, f"{code} 节点越界"
 
 
-def test_jobs_stages_covered_by_nav() -> None:
-    """jobs 队列里的每个关卡都在导航表中有标定。"""
-    with open(JOBS_JSON, encoding="utf-8") as f:
-        jobs = json.load(f)["jobs"]
+def test_core_main_stages_covered_by_nav() -> None:
+    """核心主线入口关均在 nav_main.yaml 中有标定。"""
     stages = _cfg()["stages"]
-    for entry in jobs:
-        code = entry["maa_job"]["stage_name"]
+    for code in ("0-1", "0-2", "1-1", "1-2"):
         assert code in stages, f"{code} 未在 nav_main.yaml 标定"
 
 

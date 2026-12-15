@@ -1,18 +1,35 @@
 """关卡模式、精确地图与导航回执回归；只使用合成记录和画面。"""
 
 import copy
-import json
 from types import SimpleNamespace
 
 import pytest
 from PIL import Image
 
-from bridge.cloud.matching import eligible
 from bridge.nav_maa import NavigationError, navigate_only
-from bridge.replay_controller import ReplayController
 from bridge.stage_modes import execution_mode_plan, stage_mode
-from tests.test_cloud_collection import entry, roster
-from tests.test_cloud_collection import server as server  # noqa: F401
+
+
+def _entry(stage: str, code: str) -> dict:
+    return {
+        "source": {
+            "job_id": 1,
+            "stage_id_raw": stage,
+            "lineup_raw": [{"name": "synthetic_op"}],
+        },
+        "maa_job": {
+            "stage_name": code,
+            "opers": [{"name": "synthetic_op", "skill": 1}],
+            "actions": [
+                {
+                    "type": "Deploy",
+                    "name": "synthetic_op",
+                    "location": [1, 1],
+                    "direction": "Right",
+                }
+            ],
+        },
+    }
 
 
 @pytest.mark.parametrize(
@@ -37,7 +54,7 @@ from tests.test_cloud_collection import server as server  # noqa: F401
 def test_modes_keep_source_and_select_matching_navigation(
     stage, code, mode, nav, confirm
 ):
-    job = entry(stage=stage, code=code)
+    job = _entry(stage=stage, code=code)
     job["source"]["stage_metadata"] = {"difficulty": "NORMAL"}
     original = copy.deepcopy(job)
     plan = execution_mode_plan(job)
@@ -46,37 +63,10 @@ def test_modes_keep_source_and_select_matching_navigation(
     assert job == original
 
 
-@pytest.mark.parametrize("stage", ["easy_11-06", "main_09-08"])
-def test_unverified_environment_is_retained_without_dispatch(stage):
-    job = entry(stage=stage, code="9-10")
-    original = copy.deepcopy(job)
-    assert eligible(job, roster(), {"probe_unconfirmed_stages": True}) == (
-        [],
-        "mode_entry_unverified",
-    )
-    assert job == original
-
-
 def test_ninth_chapter_and_story_are_distinct_from_challenge():
     assert stage_mode("main_09-08", "9-10") == "standard"
     assert stage_mode("main_09-08#f#", "9-10") == "challenge"
     assert stage_mode("easy_09-08", "9-10") == "story"
-
-
-@pytest.mark.parametrize("stage", ["tough_11-06", "main_15-08#s", "main_01-07#f#"])
-def test_written_execution_script_uses_exact_variant_map_without_changing_source(
-    tmp_path, stage
-):
-    controller = ReplayController.__new__(ReplayController)
-    controller._work = tmp_path
-    (tmp_path / "tmp/maa_jobs").mkdir(parents=True)
-    job = entry(stage=stage, code="11-6")
-    original = copy.deepcopy(job)
-    path = controller._write_maa_job(job)
-    written = json.loads(path.read_text(encoding="utf-8"))
-    assert written["stage_name"] == stage.replace("#f#", "")
-    assert written["actions"] == original["maa_job"]["actions"]
-    assert job == original
 
 
 class ModeDriver:
@@ -116,7 +106,7 @@ class ModeDriver:
 
 
 def navigation(driver, stage, code):
-    plan = execution_mode_plan(entry(stage=stage, code=code))
+    plan = execution_mode_plan(_entry(stage=stage, code=code))
     return navigate_only(
         driver,
         plan["navigation"],
@@ -174,22 +164,3 @@ def test_navigation_skip_cannot_bypass_mode_verification(monkeypatch):
     monkeypatch.setenv("ARK_NAV_SKIP", "1")
     with pytest.raises(NavigationError, match="模式回执"):
         navigation(ModeDriver([]), "tough_11-06", "11-6")
-
-
-def test_public_progress_keeps_modes_separate_with_original_totals(server):
-    store, _ = server
-    jobs = [
-        entry(i, stage, "11-6")
-        for i, stage in enumerate(("main_11-06", "tough_11-06", "main_11-06#f#"), 1)
-    ]
-    store.import_catalog(jobs)
-    store.seed_counts(
-        [{"dataset": "prescribed", "stage": "tough_11-06", "accepted": 2}]
-    )
-    progress = store.public_stats()
-    assert progress["catalog_stages"] == 3
-    group = progress["datasets"]["prescribed"]
-    assert group["totals"]["accepted"] == 2
-    rows = {row["mode"]: row for row in group["stages"]}
-    assert rows["tough"]["accepted"] == 2 and rows["standard"]["accepted"] == 0
-    assert rows["challenge"]["mode_label"] == "突袭"

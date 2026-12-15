@@ -1,7 +1,7 @@
 [project]
 name = "ark-bridge"
 version = "0.0.1"
-description = "Arknights Autoplay 数据工厂与战场状态供给（MAA/MaaCore 衍生，AGPL-3.0 隔离仓）"
+description = "Arknights Autoplay 开发期纯视觉实机闭环与名册工具（AGPL-3.0）"
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "AGPL-3.0-only" }

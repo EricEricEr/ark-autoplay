@@ -18,17 +18,10 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from bridge.collection_origin import (
-    collection_info,
-    collection_of,
-    dataset_marker,
-    input_groups,
-    record_dataset,
-)
 from bridge.copilot_schema import ACTION_EVENT
 from bridge.data_paths import data_path
 
-VERSION = "collector_state_action/1.1"
+VERSION = "episode_state_action/1.1"
 
 
 class Rejected(ValueError):
@@ -196,7 +189,6 @@ def paired_samples(
                 "stage_id": meta["stage_id"],
                 "stage_code": meta.get("stage_code"),
                 "source": meta.get("source"),
-                "collection": collection_of(meta),
                 "state_t_ms": state["t_ms"],
                 "action_event_t_ms": event["t_ms"],
                 "state": state,
@@ -221,37 +213,20 @@ def _write_json(path: Path, obj: Any) -> None:
 
 
 def convert(data_root: Path, out: Path) -> dict[str, Any]:
-    """按采集用途分库转换，保持两类样本与历史未分类资料独立。"""
-    from bridge.collection_convert import convert_groups
-
-    data_root, out = data_root.resolve(), data_path(out, label="转换输出位置")
-    if out.exists():
-        raise FileExistsError("输出目录已存在；请换一个新目录，不能重复追加")
-    grouped = convert_groups(data_root, out)
-    if grouped is not None:
-        return grouped
-    groups = input_groups(data_root)
-    return convert_single(data_root, out, dataset=groups[0][1] if groups else None)
+    """将原始对局目录离线转换为状态—动作 JSONL 与轻量训练输入包。"""
+    return convert_single(data_root, out)
 
 
 def convert_single(
     data_root: Path, out: Path, *, dataset: str | None = None
 ) -> dict[str, Any]:
     """输出独立、可搬家的转换包；从不追加旧结果或改动/删除原始数据。"""
+    del dataset
     data_root, out = data_root.resolve(), data_path(out, label="转换输出位置")
-    if dataset is None:
-        groups = input_groups(data_root)
-        if len(groups) > 1:
-            raise ValueError("含多个采集数据集，请使用统一分库转换入口")
-        dataset = groups[0][1] if groups else None
     if out.exists():
         raise FileExistsError("输出目录已存在；请换一个新目录，不能重复追加")
     ep_root = data_root / "episodes"
     if not ep_root.is_dir():
-        if (data_root / "manual_sessions").is_dir():
-            from bridge.manual_convert import convert_manual
-
-            return convert_manual(data_root, out, dataset=dataset)
         raise ValueError("--data-root 下没有 episodes 目录")
     if out.is_relative_to(ep_root):
         raise ValueError("输出不能放在原始 episodes 内")
@@ -275,11 +250,6 @@ def convert_single(
             ) as index,
         ):
             for ep_dir in sorted(p for p in ep_root.glob("*/*") if p.is_dir()):
-                if (
-                    dataset is not None
-                    and record_dataset(ep_dir / "episode.json") != dataset
-                ):
-                    continue
                 relative = ep_dir.relative_to(data_root).as_posix()
                 counts["scanned"] += 1
                 writing = False
@@ -288,9 +258,6 @@ def convert_single(
                     meta = read_json(meta_path)
                     if not isinstance(meta, dict):
                         raise Rejected("episode_not_object")
-                    collection = collection_of(meta)
-                    if dataset_marker(data_root) not in (None, collection["dataset"]):
-                        raise Rejected("collection_directory_mismatch")
                     if not ep_dir.resolve().is_relative_to(data_root):
                         raise Rejected("episode_outside_data_root")
                     if meta.get("battle_result") != "win":
@@ -315,7 +282,6 @@ def convert_single(
                         re.sub(r"[^A-Za-z0-9_#-]", "_", str(meta["stage_id"]))
                         or "stage"
                     )
-                    # 保留标准 job-<id>-<时间> 名称，使维护者现有排除清单仍可对账。
                     name = (
                         ep_dir.name
                         if re.fullmatch(r"[A-Za-z0-9_#.-]+", ep_dir.name)
@@ -337,16 +303,14 @@ def convert_single(
                         shutil.copyfile(path, target / path.name)
                     shutil.copyfile(job_path, target / "job.json")
                     converted_meta = dict(meta)
-                    converted_meta["collection"] = collection
                     converted_meta["job_file"] = "job.json"
                     converted_meta["conversion"] = {
                         "schema": VERSION,
                         "input_sha256": inputs,
                         "source_bundle": relative,
                         "images_included": False,
-                        "win_verification": "collector_metadata_only",
+                        "win_verification": "metadata_only",
                         "warnings": warnings,
-                        "collection": collection,
                         "paired_state_indices": [
                             s["source_state_index"] for s in samples
                         ],
@@ -356,7 +320,6 @@ def convert_single(
                         sf.write(json.dumps(sample, ensure_ascii=False) + "\n")
                     item = {
                         "episode_id": meta["episode_id"],
-                        "collection": collection,
                         "stage_id": meta["stage_id"],
                         "bundle": target.relative_to(work).as_posix(),
                         "n_samples": len(samples),
@@ -369,7 +332,7 @@ def convert_single(
                     counts["samples"] += len(samples)
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     if writing:
-                        raise  # 写盘失败必须终止，不能发布残缺包后声称只拒收一局。
+                        raise
                     reason = (
                         str(exc) if isinstance(exc, Rejected) else type(exc).__name__
                     )
@@ -379,25 +342,13 @@ def convert_single(
             "schema": VERSION,
             "counts": dict(counts),
             "rejected": issues,
-            "collection": collection_info(dataset, "conversion") if dataset else None,
-            "note": "win 标签来自采集元数据，未读取结算图片；不作人工通关认证",
+            "note": "win 标签来自对局元数据，未读取结算图片；不作人工通关认证",
         }
-        if (data_root / "manual_sessions").is_dir():
-            from bridge.manual_convert import convert_manual
-
-            report["manual"] = convert_manual(
-                data_root, work / "manual", dataset=dataset
-            )
-        if dataset is not None:
-            _write_json(work / "DATASET.json", collection_info(dataset, "conversion"))
         _write_json(work / "quality_report.json", report)
         _write_json(
             work / "MANIFEST.json",
             {
                 "schema": VERSION,
-                "collection": collection_info(dataset, "conversion")
-                if dataset
-                else None,
                 "counts": dict(counts),
                 "source_episodes": sources,
                 "visuals_included": False,
@@ -408,12 +359,6 @@ def convert_single(
                     for p in sorted(work.rglob("*"))
                     if p.is_file()
                 },
-                "supplement_required": [
-                    "batch_metadata",
-                    "roster_snapshots",
-                    "queue",
-                    "logs",
-                ],
             },
         )
         work.rename(out)

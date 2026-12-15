@@ -43,6 +43,8 @@ from bridge.navigator import briefing_button_ok
 from bridge.resource_policy import protect_task_params
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from bridge.blocker_watchdog import BlockerSentry
     from bridge.maa_driver import MaaDriver
 
@@ -637,3 +639,36 @@ def _run_settle_chain(
     driver.stop()
     wait_idle(driver, timeout_s=20.0)
     return False, False
+
+
+def assert_patched_runtime(inst: dict[str, Any], cfg_path: str | Path) -> None:
+    """校验开发期实验实例配置指向配套隔离运行时，防止触发游戏内代理指挥。"""
+    maa_dir = str(inst.get("maa_dir", "")).replace("\\", "/")
+    if "maa_runtime_patched" not in maa_dir:
+        raise RuntimeError(
+            f"instance={cfg_path} 的 maa_dir={maa_dir!r} 不是预期开发期隔离运行时，"
+            "拒绝启动；请使用 --instance 指定有效本地配置。"
+        )
+
+
+def ensure_home(
+    driver: MaaDriver,
+    sentry: BlockerSentry,
+    *,
+    log_prefix: str = "[loop]",
+    attempts: int = 2,
+    settle_timeout_s: float = 300.0,
+    idle_wait_s: float = 20.0,
+) -> bool:
+    """将游戏带回主界面（StartUp），失败做有界重试；供开发期实机闭环使用。"""
+    if wait_settle(driver, timeout_s=settle_timeout_s, watchdog=sentry):
+        return True
+    for attempt in range(1, attempts + 1):
+        if wait_idle(driver, timeout_s=idle_wait_s) and wait_settle(
+            driver, timeout_s=settle_timeout_s, watchdog=sentry
+        ):
+            print(f"{log_prefix} 前置回主页第 {attempt} 次重试成功", flush=True)
+            return True
+        print(f"{log_prefix} 前置回主页重试 {attempt} 仍失败", flush=True)
+    print(f"{log_prefix} 前置回主页失败（StartUp）", flush=True)
+    return False

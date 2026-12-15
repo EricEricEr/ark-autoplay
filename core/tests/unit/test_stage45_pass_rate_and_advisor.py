@@ -772,3 +772,147 @@ def test_advisor_prefers_multi_op_forgiving_job_over_solo_stunt() -> None:
     solo_sugs = [s for s in rep.suggestions if s.reference_job_id == 50602]
     if solo_sugs:
         assert "单人极限作业" in solo_sugs[0].reason
+
+
+def test_advisor_prefers_forgiving_balanced_over_2op_speedrun() -> None:
+    """当关卡同时含 4 人高容错常规队、2 人无重装速通队与 1 人极限单核时，首选 4 人高容错常规队。"""
+    solo_job = ReferenceJob(
+        job_id=50602,
+        stage_id="main_02-03",
+        source="copilot",
+        tier_tag="low_spec",
+        views=50000,
+        like=800,
+        rating_ratio=0.99,
+        calibrated_sim_win_rate=0.95,
+        lineup=[
+            ReferenceLineupMember(
+                char_id="char_4138_narant",
+                name="娜仁图亚",
+                req_elite=2,
+                req_level=60,
+                req_skill_level=7,
+            )
+        ],
+    )
+    two_op_job = ReferenceJob(
+        job_id=88537,
+        stage_id="main_02-03",
+        source="copilot",
+        tier_tag="standard",
+        views=20000,
+        like=400,
+        rating_ratio=0.98,
+        calibrated_sim_win_rate=0.95,
+        lineup=[
+            ReferenceLineupMember(
+                char_id="char_4138_narant",
+                name="娜仁图亚",
+                req_elite=2,
+                req_level=60,
+                req_skill_level=7,
+            ),
+            ReferenceLineupMember(
+                char_id="char_002_amiya",
+                name="阿米娅",
+                req_elite=1,
+                req_level=50,
+                req_skill_level=7,
+            ),
+        ],
+    )
+    forgiving_job = ReferenceJob(
+        job_id=20854,
+        stage_id="main_02-03",
+        source="copilot",
+        tier_tag="forgiving_balanced",
+        views=500,
+        like=20,
+        rating_ratio=0.95,
+        calibrated_sim_win_rate=0.95,
+        lineup=[
+            ReferenceLineupMember(
+                char_id="char_017_huang",
+                name="煌",
+                req_elite=2,
+                req_level=60,
+                req_skill_level=7,
+            ),
+            ReferenceLineupMember(
+                char_id="char_202_demkni",
+                name="塞雷娅",
+                req_elite=2,
+                req_level=60,
+                req_skill_level=7,
+            ),
+            ReferenceLineupMember(
+                char_id="char_140_whitew",
+                name="拉普兰德",
+                req_elite=2,
+                req_level=60,
+                req_skill_level=7,
+            ),
+            ReferenceLineupMember(
+                char_id="char_369_bena",
+                name="贝娜",
+                req_elite=2,
+                req_level=60,
+                req_skill_level=7,
+            ),
+        ],
+    )
+    pack = StageReferencePack(
+        stage_id="main_02-03",
+        stage_code="2-3",
+        name="预设防线",
+        category="MAIN",
+        chapter=2,
+        jobs=[solo_job, two_op_job, forgiving_job],
+    )
+    roster = [
+        {"name": "夜刀", "char_id": "char_502_nblade", "elite": 0, "level": 30, "skill_level": 1},
+        {
+            "name": "娜仁图亚",
+            "char_id": "char_4138_narant",
+            "elite": 2,
+            "level": 90,
+            "skill_level": 10,
+        },
+        {"name": "阿米娅", "char_id": "char_002_amiya", "elite": 2, "level": 80, "skill_level": 7},
+        {"name": "煌", "char_id": "char_017_huang", "elite": 2, "level": 90, "skill_level": 10},
+        {
+            "name": "塞雷娅",
+            "char_id": "char_202_demkni",
+            "elite": 2,
+            "level": 90,
+            "skill_level": 10,
+        },
+        {
+            "name": "拉普兰德",
+            "char_id": "char_140_whitew",
+            "elite": 2,
+            "level": 80,
+            "skill_level": 10,
+        },
+        {"name": "贝娜", "char_id": "char_369_bena", "elite": 2, "level": 80, "skill_level": 7},
+    ]
+    advisor = StageAdvisor(PassRateEstimator.heuristic_default())
+    rep = advisor.advise(
+        pack,
+        roster,
+        active_squad=["夜刀"],
+        observed_failure=True,
+        allow_support=0,
+        target_prob=0.70,
+    )
+    assert rep.suggestions
+    assert rep.suggestions[0].kind == "swap_owned_operator"
+    assert rep.suggestions[0].reference_job_id == 20854
+    assert set(rep.suggestions[0].to_state["recommended_owned_lineup"]) == {
+        "煌",
+        "塞雷娅",
+        "拉普兰德",
+        "贝娜",
+    }
+    assert rep.community_evidence[0]["job_id"] == 20854
+    assert rep.community_evidence[0]["is_forgiving_balanced"] is True

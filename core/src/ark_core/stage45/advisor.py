@@ -93,6 +93,28 @@ def _is_solo_stunt_job(job: ReferenceJob) -> bool:
     return len(job.resolved_slots()) <= 1
 
 
+def _is_forgiving_balanced_job(job: ReferenceJob) -> bool:
+    """判定参考作业是否为带地面阻挡/多职业协同的 4~12 人高容错常规作业。"""
+    return job.tier_tag == "forgiving_balanced" and len(job.resolved_slots()) >= 4
+
+
+def _job_forgiveness_rank(
+    job: ReferenceJob,
+    *,
+    has_forgiving_job: bool,
+    has_multi_op_job: bool,
+    prefer_multi_op_jobs: bool,
+) -> int:
+    """返回作业容错等级（数值越小越优先）：0=高容错常规队 < 1=普通多人队 < 2=单人极限队。"""
+    if not prefer_multi_op_jobs:
+        return 0
+    if _is_solo_stunt_job(job) and has_multi_op_job:
+        return 2 if has_forgiving_job else 1
+    if has_forgiving_job and not _is_forgiving_balanced_job(job):
+        return 1
+    return 0
+
+
 def _build_community_evidence(
     stage_pack: StageReferencePack,
     best_job_id: str | int | None,
@@ -101,10 +123,16 @@ def _build_community_evidence(
     prefer_multi_op_jobs: bool = True,
 ) -> list[dict[str, Any]]:
     has_multi_op = any(not _is_solo_stunt_job(j) for j in stage_pack.jobs)
+    has_forgiving = any(_is_forgiving_balanced_job(j) for j in stage_pack.jobs)
     jobs_sorted = sorted(
         stage_pack.jobs,
         key=lambda j: (
-            1 if (prefer_multi_op_jobs and has_multi_op and not _is_solo_stunt_job(j)) else 0,
+            -_job_forgiveness_rank(
+                j,
+                has_forgiving_job=has_forgiving,
+                has_multi_op_job=has_multi_op,
+                prefer_multi_op_jobs=prefer_multi_op_jobs,
+            ),
             1 if j.job_id == best_job_id else 0,
             float(j.calibrated_sim_win_rate) if j.calibrated_sim_win_rate is not None else -1.0,
             float(j.rating_ratio),
@@ -128,6 +156,7 @@ def _build_community_evidence(
                 "tier_tag": job.tier_tag,
                 "n_slots": len(slots),
                 "is_solo_stunt": len(slots) <= 1,
+                "is_forgiving_balanced": _is_forgiving_balanced_job(job),
                 "views": job.views,
                 "like": job.like,
                 "dislike": job.dislike,
@@ -461,17 +490,26 @@ class StageAdvisor:
         active_best_prob: float,
         active_best_logit: float,
         allow_support: int,
+        has_forgiving_job: bool,
         has_multi_op_job: bool,
-    ) -> list[tuple[AdviceAction, float, float, bool]]:
-        """枚举「换上已有但本次未编入出战队」的零养成代价换人建议（含多人高容错作业）。"""
+        prefer_multi_op_jobs: bool,
+    ) -> list[tuple[AdviceAction, float, float, int]]:
+        """枚举「换上已有但本次未编入出战队」的零养成代价换人建议（含高容错常规队联合换入）。"""
         by_id_full = build_char_id_index(roster_map)
         active_keys = set(active_roster_map.keys())
         active_cids = {op.char_id for op in active_roster_map.values() if op.char_id}
-        candidates: list[tuple[AdviceAction, float, float, bool]] = []
+        candidates: list[tuple[AdviceAction, float, float, int]] = []
 
         for job in stage_pack.jobs:
             slots = job.resolved_slots()
             is_solo = bool(has_multi_op_job and len(slots) <= 1)
+            is_forgiving = _is_forgiving_balanced_job(job)
+            f_rank = _job_forgiveness_rank(
+                job,
+                has_forgiving_job=has_forgiving_job,
+                has_multi_op_job=has_multi_op_job,
+                prefer_multi_op_jobs=prefer_multi_op_jobs,
+            )
             solo_suffix = "（注：单人极限作业，对落点与朝向容错较低）" if is_solo else ""
             _, _, base_deficit = self.estimator.score_job_with_diagnostics(
                 job,
@@ -538,12 +576,13 @@ class StageAdvisor:
                             ),
                             logit_gain,
                             deficit_drop,
-                            is_solo,
+                            f_rank,
                         )
                     )
 
-            # 对多人高容错作业（n_slots >= 2），额外评估将所需 2~4 名已有干员一并换入出战队
-            if (not is_solo) and 2 <= len(missing_owned_for_job) <= 4:
+            # 对多人作业，额外评估将所需已有干员一并换入出战队（高容错常规队支持至 12 人全队换入）
+            max_multi_swap = 12 if is_forgiving else 4
+            if (not is_solo) and 2 <= len(missing_owned_for_job) <= max_multi_swap:
                 cf_multi = _clone_roster(active_roster_map)
                 names_added: list[str] = []
                 for m_op in missing_owned_for_job:
@@ -564,6 +603,7 @@ class StageAdvisor:
                 ):
                     anchor = missing_owned_for_job[0]
                     anchor_name = anchor.name or anchor.char_id
+                    tag_desc = "高容错常规作业" if is_forgiving else "多人高容错作业"
                     candidates.append(
                         (
                             AdviceAction(
@@ -580,16 +620,16 @@ class StageAdvisor:
                                 current_prob=active_best_prob,
                                 projected_prob=new_pred.prob,
                                 prob_gain=gain,
-                                cost_score=0.2 + 0.05 * float(len(names_added) - 1),
+                                cost_score=0.2 + 0.03 * float(len(names_added) - 1),
                                 reference_job_id=job.job_id,
                                 reason=(
-                                    f"参考多人高容错作业 {job.job_id}，换上已有干员"
+                                    f"参考{tag_desc} {job.job_id}，换上已有干员"
                                     f"「{'、'.join(names_added)}」（零养成代价）"
                                 ),
                             ),
                             logit_gain,
                             deficit_drop,
-                            False,
+                            f_rank,
                         )
                     )
         return candidates
@@ -625,6 +665,7 @@ class StageAdvisor:
             "character_limit": stage_pack.character_limit,
         }
         has_multi_op_job = any(not _is_solo_stunt_job(j) for j in stage_pack.jobs)
+        has_forgiving_job = any(_is_forgiving_balanced_job(j) for j in stage_pack.jobs)
         best_pred = self.estimator.predict_stage(
             stage_pack, roster_map, allow_support=allow_support
         )
@@ -731,7 +772,7 @@ class StageAdvisor:
                 evidence_summary=evidence_summary,
             )
 
-        all_candidates: list[tuple[AdviceAction, float, float, bool]] = []
+        all_candidates: list[tuple[AdviceAction, float, float, int]] = []
         if active_roster_map is not None and active_pred_prob is not None:
             all_candidates.extend(
                 self._enumerate_swap_owned_candidates(
@@ -742,11 +783,19 @@ class StageAdvisor:
                     active_best_prob=active_pred_prob,
                     active_best_logit=active_best_logit,
                     allow_support=allow_support,
+                    has_forgiving_job=has_forgiving_job,
                     has_multi_op_job=has_multi_op_job,
+                    prefer_multi_op_jobs=prefer_multi_op_jobs,
                 )
             )
         for job in stage_pack.jobs:
             is_solo = bool(has_multi_op_job and _is_solo_stunt_job(job))
+            f_rank = _job_forgiveness_rank(
+                job,
+                has_forgiving_job=has_forgiving_job,
+                has_multi_op_job=has_multi_op_job,
+                prefer_multi_op_jobs=prefer_multi_op_jobs,
+            )
             for act_j, lg_j, dd_j in self._enumerate_job_candidates(
                 job,
                 roster_map,
@@ -757,14 +806,14 @@ class StageAdvisor:
             ):
                 if is_solo and "单人极限作业" not in act_j.reason:
                     act_j.reason += "（注：单人极限作业，对落点与朝向容错较低）"
-                all_candidates.append((act_j, lg_j, dd_j, is_solo))
+                all_candidates.append((act_j, lg_j, dd_j, f_rank))
 
-        # 按 (kind, operator_name, to_state 规范键) 去重，保留多人高容错 / 最高达标度 / 最小代价
+        # 按 (kind, operator_name, to_state 规范键) 去重，保留高容错常规队 / 最高达标度 / 最小代价
         dedup: dict[
             tuple[str, str, tuple[tuple[str, Any], ...]],
-            tuple[AdviceAction, float, float, bool],
+            tuple[AdviceAction, float, float, int],
         ] = {}
-        for act, lg, dd, is_solo in all_candidates:
+        for act, lg, dd, f_rank in all_candidates:
             ref_prob = (
                 active_pred_prob
                 if (act.kind == "swap_owned_operator" and active_pred_prob is not None)
@@ -779,35 +828,34 @@ class StageAdvisor:
             key = (act.kind, act.operator_name, state_key)
             prev_item = dedup.get(key)
             if prev_item is None:
-                dedup[key] = (act, lg, dd, is_solo)
+                dedup[key] = (act, lg, dd, f_rank)
                 continue
-            prev_act, prev_lg, _, prev_solo = prev_item
+            prev_act, prev_lg, _, prev_rank_fg = prev_item
             cur_hit = act.projected_prob >= target_prob
             prev_hit = prev_act.projected_prob >= target_prob
             cur_rank = (
                 0 if cur_hit else 1,
-                1 if (prefer_multi_op_jobs and is_solo) else 0,
+                f_rank,
                 act.cost_score,
                 -act.projected_prob,
                 -lg,
             )
             prev_rank = (
                 0 if prev_hit else 1,
-                1 if (prefer_multi_op_jobs and prev_solo) else 0,
+                prev_rank_fg,
                 prev_act.cost_score,
                 -prev_act.projected_prob,
                 -prev_lg,
             )
             if cur_rank < prev_rank:
-                dedup[key] = (act, lg, dd, is_solo)
+                dedup[key] = (act, lg, dd, f_rank)
 
         # 先验 >= target_prob 却已实测失败时，原门槛已被证伪，优先推荐增益最大的改动
-        # （多人高容错已有换人仍优先于 1 人极限单核与重养成）
+        # （高容错常规队 > 普通多人队 > 1 人极限单核）
         prior_falsified = bool(observed_failure and best_pred.prob >= target_prob)
 
-        def _sort_key(item: tuple[AdviceAction, float, float, bool]) -> tuple[Any, ...]:
-            a, lg, dd, is_solo = item
-            solo_pen = 1 if (prefer_multi_op_jobs and is_solo) else 0
+        def _sort_key(item: tuple[AdviceAction, float, float, int]) -> tuple[Any, ...]:
+            a, lg, dd, f_rank = item
             is_swap_hit = (
                 a.kind == "swap_owned_operator"
                 and active_pred_prob is not None
@@ -817,7 +865,7 @@ class StageAdvisor:
             if reaches:
                 return (
                     0,
-                    solo_pen,
+                    f_rank,
                     a.cost_score,
                     -round(a.prob_gain, 6),
                     -round(lg, 4),
@@ -825,7 +873,7 @@ class StageAdvisor:
                 )
             return (
                 1,
-                solo_pen,
+                f_rank,
                 -round(max(a.prob_gain, 0.0), 6),
                 -round(max(lg, 0.0), 4),
                 -round(max(dd, 0.0), 4),

@@ -1310,6 +1310,22 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="可选风险告知确认落盘文件路径",
     )
+    parser.add_argument(
+        "--legacy-tk",
+        action="store_true",
+        help="回退使用旧版 Tkinter 调试界面",
+    )
+    parser.add_argument(
+        "--web-only",
+        action="store_true",
+        help="仅启动 127.0.0.1 回环服务并打印地址（用于浏览器调试或无头视觉验证）",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        help="配合 --web-only 使用的本地回环端口（默认 0 自动分配）",
+    )
     args = parser.parse_args(argv)
 
     if args.self_check:
@@ -1324,8 +1340,37 @@ def main(argv: list[str] | None = None) -> int:
 
     risk_store = RiskNoticeStore(args.risk_notice_path) if args.risk_notice_path else None
     controller = ClientAppController(risk_store=risk_store, data_dir=args.data_dir)
-    window = ArkClientWindow(controller=controller)
-    window.run()
+    if args.onnx is not None:
+        controller.battle_config.onnx_path = str(args.onnx)
+    if args.squad_onnx is not None:
+        controller.squad_onnx_path = args.squad_onnx
+
+    if args.web_only:
+        import time as _time
+
+        from client.ui.web_server import LocalClientWebServer
+
+        srv = LocalClientWebServer(controller, port=int(args.port))
+        url = srv.start()
+        print(f"[ark-client] WebGL UI listening at {url}", flush=True)
+        try:
+            while True:
+                _time.sleep(0.5)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            srv.stop()
+        return 0
+
+    if args.legacy_tk:
+        window = ArkClientWindow(controller=controller)
+        window.run()
+        return 0
+
+    from client.ui.web_window import ArkWebClientWindow
+
+    web_window = ArkWebClientWindow(controller=controller)
+    web_window.run()
     return 0
 
 

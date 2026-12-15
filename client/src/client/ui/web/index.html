@@ -1,0 +1,465 @@
+<!DOCTYPE html>
+<html lang="zh-CN" dir="ltr" data-surface="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="ark-session-token" content="__ARK_SESSION_TOKEN__" />
+  <title>Arknights Autoplay · 自主作战战术终端</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- 全屏实时物理天空层（WebGL 主渲染 + CSS 物理渐变降级兜底） -->
+  <div id="sky-root" aria-hidden="true">
+    <div id="sky-fallback"></div>
+    <canvas id="sky-gl"></canvas>
+    <div id="sky-scrim"></div>
+  </div>
+
+  <!-- 桌面主壳：左侧毛玻璃侧边栏 + 右侧工作区 -->
+  <div id="app-shell">
+    <aside class="sidebar glass-rail">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">A</div>
+        <div class="brand-text">
+          <div class="brand-title">Arknights Autoplay</div>
+          <div class="brand-sub" id="zero-maa-chip">零 MaaCore · 检测中</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" role="navigation" aria-label="主导航">
+        <button class="nav-item active" data-view="battle" type="button">
+          <span class="nav-icon">◎</span>
+          <span>自动作战</span>
+          <span class="nav-badge" id="nav-battle-badge">待命</span>
+        </button>
+        <button class="nav-item" data-view="squad" type="button">
+          <span class="nav-icon">❖</span>
+          <span>配队推荐</span>
+          <span class="nav-badge muted">M2</span>
+        </button>
+        <button class="nav-item" data-view="stage45" type="button">
+          <span class="nav-icon">✦</span>
+          <span>卡关建议</span>
+          <span class="nav-badge muted" id="nav-s45-badge">4.5</span>
+        </button>
+        <button class="nav-item" data-view="settings" type="button">
+          <span class="nav-icon">⚙</span>
+          <span>设置与数据</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="meta-line">主干权重 · <strong id="meta-model-tag">v10.4 INT8</strong></div>
+        <div class="meta-line">名册纯本机 · 零游戏原数据</div>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      <!-- 顶部栏：面包屑 + 右上角四档主题胶囊 -->
+      <header class="topbar">
+        <div class="breadcrumb" id="breadcrumb">自动作战 / 作战控制台</div>
+        <div class="theme-segmented" role="radiogroup" aria-label="界面主题模式">
+          <button class="seg-btn" data-theme="light" type="button">浅色</button>
+          <button class="seg-btn" data-theme="dark" type="button">深色</button>
+          <button class="seg-btn" data-theme="system" type="button">跟随系统</button>
+          <button class="seg-btn active" data-theme="sky" type="button">随天空</button>
+        </div>
+      </header>
+
+      <!-- 主内容滚动容器 -->
+      <div class="content-scroll">
+        <!-- ========== 视图 1：自动作战 ========== -->
+        <section class="view active" id="view-battle">
+          <h1 class="page-title">自动作战：实时控制</h1>
+          <div class="subtabs" data-subtab-group="battle">
+            <button class="subtab active" data-subtab="control" type="button">作战控制台</button>
+            <button class="subtab" data-subtab="logs" type="button">运行日志</button>
+            <button class="subtab" data-subtab="selfcheck" type="button">零 MAA 自检</button>
+          </div>
+
+          <div class="subview active" data-subview="battle:control">
+            <div class="glass-card kpi-row">
+              <div class="kpi-item">
+                <div class="kpi-val" id="kpi-battle-status">待命</div>
+                <div class="kpi-label" id="kpi-battle-sub">仅支持 MuMu 模拟器 · 零内存读取</div>
+              </div>
+              <div class="kpi-item">
+                <div class="kpi-val" id="kpi-latency">-- ms</div>
+                <div class="kpi-label">4 核 CPU ONNX 单步延迟</div>
+              </div>
+              <div class="kpi-item">
+                <div class="kpi-val" id="kpi-ticks">0</div>
+                <div class="kpi-label">本局已执行决策拍</div>
+              </div>
+            </div>
+
+            <div class="glass-card form-card">
+              <div class="card-head">
+                <span class="card-title">对局与模拟器参数</span>
+                <span class="pill-tag">纯视觉 · 二段朝向触控</span>
+              </div>
+              <div class="form-grid">
+                <label class="field">
+                  <span>关卡代号</span>
+                  <input id="battle-stage" type="text" value="0-1" placeholder="如 2-3 / 3-8" />
+                </label>
+                <label class="field">
+                  <span>MuMu 实例序号</span>
+                  <input id="battle-mumu-idx" type="number" min="0" max="16" value="0" />
+                </label>
+                <label class="field">
+                  <span>ADB 地址</span>
+                  <input id="battle-adb" type="text" value="127.0.0.1:16416" />
+                </label>
+                <label class="field field-wide">
+                  <span>ONNX 策略权重路径</span>
+                  <div class="input-with-btn">
+                    <input id="battle-onnx" type="text" placeholder="自动探测随包 retrain_v10_4_int8.onnx" />
+                    <button class="btn-ghost pick-btn" data-pick-target="battle-onnx" data-pick-kind="file" type="button">浏览</button>
+                  </div>
+                </label>
+              </div>
+              <div class="toggle-row">
+                <label class="chk-pill"><input id="battle-speedup" type="checkbox" checked /><span>局内 2× 倍速</span></label>
+                <label class="chk-pill"><input id="battle-gate" type="checkbox" checked /><span>自适应稀疏门控</span></label>
+                <label class="chk-pill"><input id="battle-cooldown" type="checkbox" checked /><span>部署/撤退冷却节流</span></label>
+                <label class="chk-pill"><input id="battle-memory" type="checkbox" checked /><span>双时间尺度情景记忆</span></label>
+              </div>
+              <div class="action-bar">
+                <button class="btn-primary" id="btn-battle-start" type="button">启动作战</button>
+                <button class="btn-danger" id="btn-battle-stop" type="button" disabled>停止作战</button>
+                <span class="inline-hint" id="battle-msg">请先在游戏内选好阵容并进入关卡，再点击启动。</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="subview" data-subview="battle:logs">
+            <div class="glass-card">
+              <div class="card-head">
+                <span class="card-title">实时运行日志</span>
+                <button class="btn-ghost btn-sm" id="btn-refresh-logs" type="button">刷新</button>
+              </div>
+              <pre class="log-box" id="log-output">等待运行记录…</pre>
+            </div>
+          </div>
+
+          <div class="subview" data-subview="battle:selfcheck">
+            <div class="glass-card">
+              <div class="card-head">
+                <span class="card-title">零 MaaCore.dll 与 ONNX 运行期自检</span>
+                <button class="btn-primary btn-sm" id="btn-run-selfcheck" type="button">立即自检</button>
+              </div>
+              <p class="muted-desc">无窗口校验当前进程零 MaaCore / 零 bridge / 零重型依赖，并实测 4 核 CPU 单帧推理耗时。</p>
+              <pre class="log-box" id="selfcheck-output">点击「立即自检」查看结构化核验回执。</pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- ========== 视图 2：配队推荐（M2） ========== -->
+        <section class="view" id="view-squad">
+          <h1 class="page-title">配队推荐：AI 自适应选阵</h1>
+          <div class="subtabs">
+            <button class="subtab active" type="button">SquadBuilder v1（11 槽默认）</button>
+          </div>
+
+          <div class="glass-card form-card">
+            <div class="form-grid">
+              <label class="field">
+                <span>目标关卡</span>
+                <input id="squad-stage" type="text" value="2-3" placeholder="如 2-3 / 3-8 / 4-5" />
+              </label>
+              <label class="field">
+                <span>最少出战人数</span>
+                <input id="squad-min-slots" type="number" min="1" max="12" value="11" />
+              </label>
+              <label class="field field-wide">
+                <span>SquadBuilder ONNX 模型路径</span>
+                <div class="input-with-btn">
+                  <input id="squad-onnx" type="text" placeholder="选择 squad_builder_int8.onnx（可空自动探测）" />
+                  <button class="btn-ghost pick-btn" data-pick-target="squad-onnx" data-pick-kind="file" type="button">浏览</button>
+                </div>
+              </label>
+            </div>
+            <div class="action-bar">
+              <button class="btn-primary" id="btn-squad-run" type="button">生成自适应配队</button>
+              <span class="inline-hint" id="squad-msg">基于本机已导入名册与公开数据计算，仅作进关选阵参考。</span>
+            </div>
+          </div>
+
+          <div class="glass-card kpi-row">
+            <div class="kpi-item">
+              <div class="kpi-val" id="kpi-squad-count">--</div>
+              <div class="kpi-label">推荐上场人数</div>
+            </div>
+            <div class="kpi-item">
+              <div class="kpi-val" id="kpi-squad-tol">--</div>
+              <div class="kpi-label">阵容容错评分</div>
+            </div>
+            <div class="kpi-item">
+              <div class="kpi-val" id="kpi-squad-roster">未导入</div>
+              <div class="kpi-label">当前本地干员名册</div>
+            </div>
+          </div>
+
+          <div class="glass-card">
+            <div class="card-head">
+              <span class="card-title">推荐编队明细</span>
+              <span class="pill-tag" id="squad-cov-tag">职能覆盖</span>
+            </div>
+            <div id="squad-list" class="bar-list">
+              <div class="empty-state">完成公开数据初始化后，点击「生成自适应配队」查看推荐编队与适配进度条。</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ========== 视图 3：卡关建议（Stage 4.5 v2.1.0） ========== -->
+        <section class="view" id="view-stage45">
+          <h1 class="page-title">卡关建议：通关率与练度诊断</h1>
+          <div class="subtabs" data-subtab-group="stage45">
+            <button class="subtab active" data-subtab="diagnose" type="button">最小代价建议</button>
+            <button class="subtab" data-subtab="evidence" type="button">社区参考佐证</button>
+            <button class="subtab" data-subtab="bundle" type="button">资产包与名册</button>
+          </div>
+
+          <div class="subview active" data-subview="stage45:diagnose">
+            <div class="glass-card kpi-row">
+              <div class="kpi-item">
+                <div class="kpi-val" id="kpi-s45-prob">--</div>
+                <div class="kpi-label" id="kpi-s45-prob-sub">当前估算通关率（阈值 70%）</div>
+              </div>
+              <div class="kpi-item">
+                <div class="kpi-val" id="kpi-s45-top">--</div>
+                <div class="kpi-label" id="kpi-s45-top-sub">首选单点改动 / 高容错换队</div>
+              </div>
+              <div class="kpi-item">
+                <div class="kpi-val" id="kpi-s45-verdict">待评估</div>
+                <div class="kpi-label">两类证据确认（@0.35）</div>
+              </div>
+            </div>
+
+            <div class="glass-card form-card">
+              <div class="form-grid">
+                <label class="field">
+                  <span>评估关卡</span>
+                  <input id="s45-stage" type="text" value="2-3" placeholder="如 2-3 / 5-6" />
+                </label>
+                <label class="field">
+                  <span>允许助战人数</span>
+                  <select id="s45-allow-support">
+                    <option value="1" selected>允许 1 名助战</option>
+                    <option value="0">不借助战（0）</option>
+                  </select>
+                </label>
+                <label class="field field-wide">
+                  <span>本次实打失败阵容（可选，逗号分隔，用于识别漏带已有主力）</span>
+                  <input id="s45-active-squad" type="text" placeholder="如：巡林者, 夜刀" />
+                </label>
+              </div>
+              <div class="toggle-row">
+                <label class="chk-pill"><input id="s45-obs-fail" type="checkbox" checked /><span>已实打失败（触发双证据确认与强制反事实重估）</span></label>
+              </div>
+              <div class="action-bar">
+                <button class="btn-primary" id="btn-s45-advise" type="button">生成本地建议</button>
+                <button class="btn-ghost" id="btn-s45-quick-sync" type="button">一键同步 v2.1.0 资产包</button>
+                <span class="inline-hint" id="s45-msg">名册仅留本机计算，绝不上传。</span>
+              </div>
+            </div>
+
+            <div class="glass-card">
+              <div class="card-head">
+                <span class="card-title">推荐改动方案（优先 4–12 人高容错常规队）</span>
+                <span class="pill-tag" id="s45-sug-count">0 条建议</span>
+              </div>
+              <div id="s45-suggestions" class="bar-list">
+                <div class="empty-state">先同步或加载 Stage 4.5 资产包并导入本地名册，即可一键定位最小代价提升路径。</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="subview" data-subview="stage45:evidence">
+            <div class="glass-card">
+              <div class="card-head">
+                <span class="card-title">社区作业参考阵容佐证</span>
+                <span class="pill-tag">高容错优先</span>
+              </div>
+              <div id="s45-evidence" class="bar-list">
+                <div class="empty-state">执行单关诊断后，此处展示对应关卡的高容错常规队与各档社区作业统计。</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="subview" data-subview="stage45:bundle">
+            <div class="glass-card form-card">
+              <div class="card-head">
+                <span class="card-title">Stage 4.5 分版本资产包（只读 SHA-256 验签）</span>
+                <span class="pill-tag" id="s45-bundle-tag">未加载</span>
+              </div>
+              <div class="form-grid">
+                <label class="field field-wide">
+                  <span>自定义静态服务器地址（可选，优先于魔搭与 GitHub Release 公开镜像）</span>
+                  <input id="s45-custom-mirror" type="text" placeholder="留空自动使用魔搭公开数据集 → GitHub Release 回退" />
+                </label>
+                <label class="field field-wide">
+                  <span>或手工加载本地资产包 / 参考包目录</span>
+                  <div class="input-with-btn">
+                    <input id="s45-pack-dir" type="text" placeholder="如 .../stage45_bundle_v2_1_20261215" />
+                    <button class="btn-ghost pick-btn" data-pick-target="s45-pack-dir" data-pick-kind="folder" type="button">选目录</button>
+                    <button class="btn-ghost" id="btn-s45-load-local" type="button">加载本地</button>
+                  </div>
+                </label>
+              </div>
+              <div class="action-bar">
+                <button class="btn-primary" id="btn-s45-sync" type="button">在线检查并同步资产包</button>
+                <span class="inline-hint" id="s45-sync-status">全文件强制 SHA-256 校验，篡改自动拦截并保留旧缓存。</span>
+              </div>
+            </div>
+
+            <div class="glass-card form-card">
+              <div class="card-head">
+                <span class="card-title">本机干员名册（严禁上传）</span>
+                <span class="pill-tag" id="s45-roster-tag">未导入</span>
+              </div>
+              <div class="form-grid">
+                <label class="field field-wide">
+                  <span>本地名册 JSON 路径（支持森空岛导出 / OperBox JSON）</span>
+                  <div class="input-with-btn">
+                    <input id="s45-roster-path" type="text" placeholder="选择本地 roster_state JSON 文件" />
+                    <button class="btn-ghost pick-btn" data-pick-target="s45-roster-path" data-pick-kind="file" type="button">选文件</button>
+                    <button class="btn-primary" id="btn-roster-import" type="button">导入名册</button>
+                  </div>
+                </label>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ========== 视图 4：设置与数据 ========== -->
+        <section class="view" id="view-settings">
+          <h1 class="page-title">设置与数据：引导及隐私控制</h1>
+          <div class="subtabs">
+            <button class="subtab active" type="button">天空隐私 · 公开数据 · 风险合规</button>
+          </div>
+
+          <!-- 实时天空与地点天气隐私卡片（默认关闭，明确告知） -->
+          <div class="glass-card form-card">
+            <div class="card-head">
+              <span class="card-title">实时天空与当地天气联动（隐私可控）</span>
+              <span class="pill-tag" id="sky-live-tag">默认关闭 · 离线太阳演算</span>
+            </div>
+            <div class="notice-banner" id="sky-privacy-notice-box"></div>
+            <div class="toggle-row">
+              <label class="switch-row">
+                <input id="sky-live-toggle" type="checkbox" />
+                <span>我已了解上述说明，开启后台静默地点与实时天气联动（不在前台显示地点）</span>
+              </label>
+            </div>
+            <div class="form-grid">
+              <label class="field">
+                <span>离线 / 手动天空天气情景预览</span>
+                <select id="sky-manual-weather">
+                  <option value="clear">晴空</option>
+                  <option value="partly_cloudy">少云 / 多云</option>
+                  <option value="overcast">厚云阴天</option>
+                  <option value="rain">阴雨天幕</option>
+                  <option value="haze">轻雾 / 气溶胶薄霭</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>可选手动纬度（留空按后台或时区）</span>
+                <input id="sky-manual-lat" type="text" placeholder="如 39.90（仅存本机）" />
+              </label>
+              <label class="field">
+                <span>可选手动经度（留空按后台或时区）</span>
+                <input id="sky-manual-lon" type="text" placeholder="如 116.40（仅存本机）" />
+              </label>
+            </div>
+            <div class="action-bar">
+              <button class="btn-primary" id="btn-sky-save" type="button">保存天空与隐私偏好</button>
+              <span class="inline-hint" id="sky-save-msg"></span>
+            </div>
+          </div>
+
+          <!-- 首次运行公开数据初始化引导 -->
+          <div class="glass-card form-card">
+            <div class="card-head">
+              <span class="card-title">首次运行公开游戏数据初始化</span>
+              <span class="pill-tag" id="boot-status-tag">未初始化</span>
+            </div>
+            <div class="form-grid">
+              <label class="field field-wide">
+                <span>本机缓存数据目录（自动规避 Git 仓库与非法 C 盘项目路径）</span>
+                <input id="boot-data-dir" type="text" />
+              </label>
+              <label class="field">
+                <span>本地数据源目录（离线测试可选）</span>
+                <div class="input-with-btn">
+                  <input id="boot-local-src" type="text" placeholder="可选" />
+                  <button class="btn-ghost pick-btn" data-pick-target="boot-local-src" data-pick-kind="folder" type="button">选目录</button>
+                </div>
+              </label>
+              <label class="field">
+                <span>远程公开基础 URL（可选）</span>
+                <input id="boot-remote-url" type="text" placeholder="留空按默认配置" />
+              </label>
+            </div>
+            <div class="action-bar">
+              <button class="btn-primary" id="btn-boot-init" type="button">一键初始化公开数据</button>
+              <span class="inline-hint" id="boot-msg">仅在本机生成统一数值特征，不随安装包分发游戏原素材。</span>
+            </div>
+          </div>
+
+          <!-- 风险告知状态 -->
+          <div class="glass-card">
+            <div class="card-head">
+              <span class="card-title">风险告知与开源合规声明</span>
+              <span class="pill-tag" id="risk-status-tag">待确认</span>
+            </div>
+            <p class="muted-desc">AGPL-3.0 开源非商业研究项目，与鹰角网络无任何关系；成品严守零 MaaCore.dll、零内存读取与零名册上传红线。</p>
+            <button class="btn-ghost btn-sm" id="btn-view-risk" type="button">查看风险告知全文</button>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- 右下角极简悬浮天空时间滑块（严守隐私：前台绝不显示地点/城市或实时天气文字） -->
+  <div class="sky-dock glass-dock" role="region" aria-label="实时天空光影时间预览">
+    <span class="dock-dot" id="dock-dot"></span>
+    <span class="dock-label" id="dock-mode-label">天空</span>
+    <input
+      id="sky-time-slider"
+      type="range"
+      min="0"
+      max="1439"
+      step="1"
+      value="780"
+      aria-label="预览 24 小时太阳高度"
+    />
+    <span class="dock-time" id="dock-time-label">13:00</span>
+    <button class="dock-now-btn" id="btn-sky-now" type="button">现在</button>
+  </div>
+
+  <!-- 不可跳过首次启动风险告知毛玻璃模态框 -->
+  <div class="modal-backdrop hidden" id="risk-modal" role="dialog" aria-modal="true" aria-labelledby="risk-modal-title">
+    <div class="modal-card glass-card">
+      <div class="card-head">
+        <h2 id="risk-modal-title">首次启动风险告知（不可跳过）</h2>
+        <span class="pill-tag">v<span id="risk-ver-num">1.0.0</span></span>
+      </div>
+      <pre class="risk-text-box" id="risk-text-box"></pre>
+      <div class="modal-privacy-note">
+        注：实时天空默认关闭后台地点与天气联网，完全离线运行；如需开启请在「设置与数据」中自行打开。
+      </div>
+      <label class="switch-row">
+        <input id="risk-agree-chk" type="checkbox" />
+        <span>我已完整阅读并知晓上述账号风险与非官方研究声明</span>
+      </label>
+      <div class="modal-actions">
+        <button class="btn-primary" id="btn-risk-confirm" type="button" disabled>确认并进入主界面</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

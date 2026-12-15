@@ -10,6 +10,7 @@ dependencies = [
     "numpy>=2.0",
     "onnxruntime",
     "pillow>=10.3",
+    "pywebview>=5.0",
     "pyyaml>=6.0",
 ]
 

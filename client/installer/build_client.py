@@ -28,6 +28,14 @@ DEFAULT_OUT_DIR = Path("E:/ark/_build/ark_client_dist")
 DEFAULT_MAX_ZIP_MB = 100.0
 DEFAULT_MAX_ASSETS_MB = 54.0
 ZIP_FILENAME = "ArkClient-Windows-x64.zip"
+DOTNET_EXE_CONFIG_XML = (
+    '<?xml version="1.0" encoding="utf-8"?>\n'
+    "<configuration>\n"
+    "  <runtime>\n"
+    '    <loadFromRemoteSources enabled="true"/>\n'
+    "  </runtime>\n"
+    "</configuration>\n"
+)
 
 EXCLUDED_MODULES: tuple[str, ...] = (
     "pyarrow",
@@ -437,6 +445,8 @@ def build_client_bundle(
     shutil.copytree(licenses_dir, app_dir / "THIRD_PARTY_LICENSES", dirs_exist_ok=True)
     if (stage / "LICENSE.txt").is_file():
         shutil.copy2(stage / "LICENSE.txt", app_dir / "LICENSE.txt")
+    # 允许 Windows 加载从互联网下载解压后带 Zone.Identifier 标记的 .NET 程序集
+    (app_dir / "ArkClient.exe.config").write_text(DOTNET_EXE_CONFIG_XML, encoding="utf-8")
 
     bundled_onnx: str | None = None
     bundled_assets: dict[str, dict[str, Any]] = {}

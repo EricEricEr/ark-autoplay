@@ -40,6 +40,7 @@ def test_build_client_rejects_repo_output_and_excludes_heavy_modules(tmp_path: P
     assert "--collect-all clr_loader" in args_str
     assert "--collect-submodules ark_core.runtime" in args_str
     assert "client/ui/web" in args_str
+    assert "loadFromRemoteSources" in mod.DOTNET_EXE_CONFIG_XML  # type: ignore[attr-defined]
 
 
 def test_collect_licenses_icon_and_privacy_scan(tmp_path: Path) -> None:

@@ -256,3 +256,24 @@ def test_sky_continuous_second_solar_hourly_interp_and_hysteresis(tmp_path: Path
     clock[0] = datetime(2026, 6, 21, 18, 25, 0, tzinfo=tz8)
     st_d = svc.get_render_state()
     assert st_d["suggested_surface_theme"] == "dark"
+
+
+def test_clear_bundled_dll_motw_removes_zone_identifier(tmp_path: Path) -> None:
+    """在 Windows NTFS 上模拟浏览器下载附加 Zone.Identifier 流后可被静默清理。"""
+    import os
+
+    from client.ui.web_window import clear_bundled_dll_motw
+
+    dll = tmp_path / "pythonnet" / "runtime" / "Python.Runtime.dll"
+    dll.parent.mkdir(parents=True)
+    dll.write_bytes(b"stub-dll")
+    if os.name == "nt":
+        ads = f"{dll}:Zone.Identifier"
+        with open(ads, "w", encoding="utf-8") as fh:
+            fh.write("[ZoneTransfer]\r\nZoneId=3\r\n")
+        assert os.path.exists(ads)
+        cleared = clear_bundled_dll_motw(tmp_path)
+        assert cleared == 1
+        assert not os.path.exists(ads)
+    else:
+        assert clear_bundled_dll_motw(tmp_path) == 0

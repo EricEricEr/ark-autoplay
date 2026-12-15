@@ -66,6 +66,11 @@ LICENSE_DISTRIBUTIONS: tuple[str, ...] = (
     "pillow",
     "PyYAML",
     "pydantic",
+    "pywebview",
+    "pythonnet",
+    "clr-loader",
+    "bottle",
+    "proxy-tools",
 )
 
 
@@ -190,8 +195,29 @@ def _build_pyinstaller_args(
         args.extend(["--collect-submodules", "ark_core.squad"])
     if (core_src / "ark_core" / "stage45").is_dir():
         args.extend(["--collect-submodules", "ark_core.stage45"])
+    if (core_src / "ark_core" / "runtime").is_dir():
+        args.extend(["--collect-submodules", "ark_core.runtime"])
     if (core_src / "ark_core" / "perception" / "roster_visual.py").is_file():
         args.extend(["--hidden-import", "ark_core.perception.roster_visual"])
+
+    # 新一代 WebGL 物理天空桌面前端（client/ui/web）与轻量 Edge WebView2（pywebview）运行时
+    web_assets_dir = client_src / "client" / "ui" / "web"
+    if web_assets_dir.is_dir():
+        args.extend(["--add-data", f"{web_assets_dir}{os.pathsep}client/ui/web"])
+    args.extend(
+        [
+            "--collect-all",
+            "webview",
+            "--collect-all",
+            "pythonnet",
+            "--collect-all",
+            "clr_loader",
+            "--hidden-import",
+            "bottle",
+            "--hidden-import",
+            "proxy_tools",
+        ]
+    )
 
     for mod in EXCLUDED_MODULES:
         args.extend(["--exclude-module", mod])

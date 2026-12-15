@@ -35,6 +35,11 @@ def test_build_client_rejects_repo_output_and_excludes_heavy_modules(tmp_path: P
     assert "--onedir" in args_str
     assert "--windowed" in args_str
     assert "--noupx" in args_str
+    assert "--collect-all webview" in args_str
+    assert "--collect-all pythonnet" in args_str
+    assert "--collect-all clr_loader" in args_str
+    assert "--collect-submodules ark_core.runtime" in args_str
+    assert "client/ui/web" in args_str
 
 
 def test_collect_licenses_icon_and_privacy_scan(tmp_path: Path) -> None:
@@ -42,6 +47,7 @@ def test_collect_licenses_icon_and_privacy_scan(tmp_path: Path) -> None:
     lic_dir = tmp_path / "THIRD_PARTY_LICENSES"
     collected = mod.collect_third_party_licenses(lic_dir)  # type: ignore[attr-defined]
     assert any("numpy" in item.lower() for item in collected)
+    assert any("pywebview" in item.lower() for item in collected)
 
     icon_path = mod.build_client_icon(tmp_path / "ark_client.ico")  # type: ignore[attr-defined]
     assert icon_path.is_file() and icon_path.stat().st_size > 0

@@ -80,10 +80,10 @@ function applySurfaceTheme() {
   });
 }
 
-function updateSkyDisplay(skyData, instant = false) {
+function updateSkyDisplay(skyData, options = false) {
   if (!skyData) return;
   state.sky = skyData;
-  skyRenderer.setState(skyData, instant);
+  skyRenderer.setState(skyData, options);
   applySurfaceTheme();
 
   // 严守隐私：右下角胶囊绝不展示地点/城市或具体气象文字，仅展示「天空/预览」与时间
@@ -348,11 +348,11 @@ function hydrateState(data) {
     ? data.logs.join("\n")
     : "暂无运行记录。";
 
-  // 天空与主题
+  // 天空与主题（首帧立即落定，之后全部按自然慢时间常数柔缓过渡）
   if (data.sky) {
     if (data.sky.prefs?.theme_mode) state.themeMode = data.sky.prefs.theme_mode;
     if (state.previewMinute === null) {
-      updateSkyDisplay(data.sky, !state.sky);
+      updateSkyDisplay(data.sky, { instant: !state.sky, mode: "ambient" });
     }
   }
 }
@@ -367,13 +367,13 @@ async function refreshState() {
 }
 
 let sliderTimer = 0;
-async function fetchSkyPreview(minuteVal, weatherVal = null, instant = false) {
+async function fetchSkyPreview(minuteVal, weatherVal = null, options = { mode: "ambient" }) {
   const params = new URLSearchParams();
   if (minuteVal !== null && minuteVal !== undefined) params.set("minute", String(minuteVal));
   if (weatherVal) params.set("weather", weatherVal);
   const qs = params.toString();
   const data = await apiGet(`/api/sky/state${qs ? `?${qs}` : ""}`);
-  updateSkyDisplay(data.sky, instant);
+  updateSkyDisplay(data.sky, options);
 }
 
 // 暴露给无头视觉验证脚本的只读钩子（方便 6 联天空与主题场景精确验收）
@@ -385,7 +385,7 @@ window.__ARK_UI_DEBUG__ = {
       applySurfaceTheme();
     }
     state.previewMinute = minute ?? null;
-    await fetchSkyPreview(minute ?? null, weather ?? null, true);
+    await fetchSkyPreview(minute ?? null, weather ?? null, { instant: true });
     applySurfaceTheme();
     return { surface: document.documentElement.getAttribute("data-surface"), sky: state.sky };
   },
@@ -426,12 +426,15 @@ function bindEvents() {
     ).padStart(2, "0")}`;
     el("dock-mode-label").textContent = "预览";
     clearTimeout(sliderTimer);
-    sliderTimer = setTimeout(() => fetchSkyPreview(m).catch(() => {}), 35);
+    sliderTimer = setTimeout(
+      () => fetchSkyPreview(m, null, { mode: "scrub" }).catch(() => {}),
+      30
+    );
   });
 
   el("btn-sky-now").addEventListener("click", async () => {
     state.previewMinute = null;
-    await fetchSkyPreview(null).catch(() => {});
+    await fetchSkyPreview(null, null, { mode: "ambient" }).catch(() => {});
   });
 
   // 风险告知确认
@@ -581,10 +584,10 @@ function bindEvents() {
     }
   });
 
-  // 设置与天空隐私偏好
+  // 设置与天空隐私偏好（切换手动情景也走自然慢过渡，绝不生硬闪切）
   el("sky-manual-weather").addEventListener("change", (e) => {
     if (!el("sky-live-toggle").checked) {
-      fetchSkyPreview(state.previewMinute, e.target.value).catch(() => {});
+      fetchSkyPreview(state.previewMinute, e.target.value, { mode: "ambient" }).catch(() => {});
     }
   });
 
@@ -598,7 +601,7 @@ function bindEvents() {
         manual_longitude: el("sky-manual-lon").value.trim() || null,
         notice_acknowledged: el("sky-live-toggle").checked,
       });
-      updateSkyDisplay(res.sky);
+      updateSkyDisplay(res.sky, { mode: "ambient" });
       el("sky-save-msg").textContent = res.sky.prefs.live_weather_enabled
         ? "已开启后台静默实时天气联动（前台不展示地点）。"
         : "已保存（实时天气与地点定位保持关闭，离线运行）。";
@@ -631,4 +634,4 @@ setInterval(() => {
   if (!document.hidden && state.previewMinute === null) {
     refreshState();
   }
-}, 5000);
+}, 4000);

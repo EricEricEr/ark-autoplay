@@ -48,6 +48,9 @@ _MANUAL_WEATHER_PRESETS: dict[str, dict[str, float]] = {
         "us_aqi": 28.0,
         "rain_intensity": 0.0,
         "visibility_km": 24.0,
+        "humidity": 0.42,
+        "radiation_norm": 0.88,
+        "diffuse_ratio": 0.18,
     },
     "partly_cloudy": {
         "cloud_total": 0.45,
@@ -60,6 +63,9 @@ _MANUAL_WEATHER_PRESETS: dict[str, dict[str, float]] = {
         "us_aqi": 45.0,
         "rain_intensity": 0.0,
         "visibility_km": 18.0,
+        "humidity": 0.58,
+        "radiation_norm": 0.62,
+        "diffuse_ratio": 0.46,
     },
     "overcast": {
         "cloud_total": 0.88,
@@ -72,6 +78,9 @@ _MANUAL_WEATHER_PRESETS: dict[str, dict[str, float]] = {
         "us_aqi": 62.0,
         "rain_intensity": 0.08,
         "visibility_km": 10.0,
+        "humidity": 0.78,
+        "radiation_norm": 0.28,
+        "diffuse_ratio": 0.82,
     },
     "rain": {
         "cloud_total": 0.96,
@@ -84,6 +93,9 @@ _MANUAL_WEATHER_PRESETS: dict[str, dict[str, float]] = {
         "us_aqi": 40.0,
         "rain_intensity": 0.75,
         "visibility_km": 5.5,
+        "humidity": 0.92,
+        "radiation_norm": 0.12,
+        "diffuse_ratio": 0.94,
     },
     "haze": {
         "cloud_total": 0.32,
@@ -96,6 +108,9 @@ _MANUAL_WEATHER_PRESETS: dict[str, dict[str, float]] = {
         "us_aqi": 155.0,
         "rain_intensity": 0.0,
         "visibility_km": 4.2,
+        "humidity": 0.72,
+        "radiation_norm": 0.48,
+        "diffuse_ratio": 0.68,
     },
 }
 
@@ -232,6 +247,30 @@ def _weather_code_to_rain(weather_code: int) -> float:
     return 0.0
 
 
+def _interp_hourly_series(
+    values: Any,
+    hour_float: float,
+    default: float,
+) -> float:
+    """在 Open-Meteo 逐小时序列中按当前分钟/秒连续线性插值，避免整点跳阶。"""
+    if not isinstance(values, list) or not values:
+        return default
+    n = len(values)
+    hf = max(0.0, min(float(n - 1), float(hour_float)))
+    i0 = int(math.floor(hf))
+    i1 = min(n - 1, i0 + 1)
+    frac = hf - i0
+    v0 = values[i0]
+    v1 = values[i1]
+    if v0 is None and v1 is None:
+        return default
+    if v0 is None:
+        return float(v1)
+    if v1 is None:
+        return float(v0)
+    return float(v0) * (1.0 - frac) + float(v1) * frac
+
+
 def _default_json_get(url: str, timeout_sec: float = 6.0) -> dict[str, Any]:
     req = urllib.request.Request(
         url,
@@ -262,8 +301,10 @@ class SkyService:
         self._prefs = self._load_prefs()
         self._cached_coords: tuple[float, float] | None = None
         self._cached_weather: dict[str, float] | None = None
+        self._cached_hourly: dict[str, list[Any]] | None = None
         self._cached_weather_ts: float = 0.0
         self._last_live_error: str | None = None
+        self._last_suggested_surface: Literal["light", "dark"] | None = None
 
     def _load_prefs(self) -> SkyPreferences:
         if self.prefs_path.is_file():
@@ -310,10 +351,12 @@ class SkyService:
             self._prefs = new_prefs
             if not new_prefs.live_weather_enabled:
                 self._cached_weather = None
+                self._cached_hourly = None
                 self._cached_weather_ts = 0.0
                 self._last_live_error = None
             elif coords_changed:
                 self._cached_coords = None
+                self._cached_hourly = None
                 self._cached_weather_ts = 0.0
             self._save_prefs()
             return self._prefs
@@ -345,7 +388,9 @@ class SkyService:
         est_lon = max(-180.0, min(180.0, round(utc_offset_hours * 15.0, 2)))
         return 35.0, est_lon
 
-    def _fetch_live_weather_if_due(self, lat: float, lon: float) -> dict[str, float] | None:
+    def _fetch_live_weather_if_due(
+        self, lat: float, lon: float, local_hour: float
+    ) -> dict[str, float] | None:
         if not self._prefs.live_weather_enabled:
             return None
         now_m = time.monotonic()
@@ -353,7 +398,7 @@ class SkyService:
             self._cached_weather is not None
             and (now_m - self._cached_weather_ts) < self._cache_ttl_sec
         ):
-            return self._cached_weather
+            return self._apply_hourly_interpolation(self._cached_weather, local_hour)
 
         fc_url = (
             "https://api.open-meteo.com/v1/forecast"
@@ -380,13 +425,22 @@ class SkyService:
             cloud_high = max(0.0, min(1.0, float(cur.get("cloud_cover_high", 0.0)) / 100.0))
             wind_ms = max(0.0, float(cur.get("wind_speed_10m", 6.0)) / 3.6)
             wind_dir = float(cur.get("wind_direction_10m", 220.0)) % 360.0
+            humidity = max(0.0, min(1.0, float(cur.get("relative_humidity_2m", 52.0)) / 100.0))
             wcode = int(cur.get("weather_code", 0) or 0)
             rain = _weather_code_to_rain(wcode)
 
             hourly = fc.get("hourly") if isinstance(fc.get("hourly"), Mapping) else {}
-            raw_vis = hourly.get("visibility")
-            vis_list = raw_vis if isinstance(raw_vis, list) else []
-            vis_km = float(vis_list[0]) / 1000.0 if vis_list and vis_list[0] is not None else 18.0
+            hourly_cache: dict[str, list[Any]] = {}
+            for key in (
+                "visibility",
+                "direct_radiation",
+                "diffuse_radiation",
+                "shortwave_radiation",
+            ):
+                seq = hourly.get(key)
+                if isinstance(seq, list):
+                    hourly_cache[key] = seq
+            self._cached_hourly = hourly_cache
 
             aod = 0.14
             us_aqi = 35.0
@@ -410,15 +464,42 @@ class SkyService:
                 "aod": round(aod, 4),
                 "us_aqi": round(us_aqi, 2),
                 "rain_intensity": round(rain, 4),
-                "visibility_km": round(max(0.5, min(50.0, vis_km)), 2),
+                "humidity": round(humidity, 4),
+                "visibility_km": 18.0,
+                "radiation_norm": round(max(0.05, 1.0 - cloud_total * 0.78), 4),
+                "diffuse_ratio": round(min(1.0, 0.2 + cloud_total * 0.72), 4),
             }
             self._cached_weather = metrics
             self._cached_weather_ts = now_m
             self._last_live_error = None
-            return metrics
+            return self._apply_hourly_interpolation(metrics, local_hour)
         except Exception as exc:
             self._last_live_error = f"{type(exc).__name__}: {exc}"
-            return self._cached_weather
+            if self._cached_weather is not None:
+                return self._apply_hourly_interpolation(self._cached_weather, local_hour)
+            return None
+
+    def _apply_hourly_interpolation(
+        self, base: Mapping[str, float], local_hour: float
+    ) -> dict[str, float]:
+        """按当前精确小时浮点值对能见度与直射/散射辐射做连续插值。"""
+        out = dict(base)
+        hourly = self._cached_hourly or {}
+        vis_m = _interp_hourly_series(hourly.get("visibility"), local_hour, 18000.0)
+        out["visibility_km"] = round(max(0.5, min(50.0, vis_m / 1000.0)), 2)
+
+        direct = _interp_hourly_series(hourly.get("direct_radiation"), local_hour, -1.0)
+        diffuse = _interp_hourly_series(hourly.get("diffuse_radiation"), local_hour, -1.0)
+        shortwave = _interp_hourly_series(hourly.get("shortwave_radiation"), local_hour, -1.0)
+        if shortwave >= 0.0 or direct >= 0.0 or diffuse >= 0.0:
+            d_val = max(0.0, direct)
+            f_val = max(0.0, diffuse)
+            sw_val = max(0.0, shortwave) if shortwave >= 0.0 else (d_val + f_val)
+            out["radiation_norm"] = round(max(0.0, min(1.0, sw_val / 850.0)), 4)
+            total_rad = d_val + f_val
+            if total_rad > 5.0:
+                out["diffuse_ratio"] = round(max(0.0, min(1.0, f_val / total_rad)), 4)
+        return out
 
     def get_render_state(
         self,
@@ -430,17 +511,23 @@ class SkyService:
         local_dt = self._now_fn()
         offset = local_dt.utcoffset()
         utc_offset_hours = (offset.total_seconds() / 3600.0) if offset is not None else 8.0
-        cur_minute = (
-            max(0, min(1439, int(minute_override)))
-            if minute_override is not None
-            else (local_dt.hour * 60 + local_dt.minute)
-        )
+        if minute_override is not None:
+            cur_minute = max(0, min(1439, int(minute_override)))
+            effective_hour = cur_minute / 60.0
+            solar_minute_arg: int | None = cur_minute
+        else:
+            cur_minute = local_dt.hour * 60 + local_dt.minute
+            effective_hour = (
+                local_dt.hour + local_dt.minute / 60.0 + local_dt.second / 3600.0
+            )
+            # 非预览模式下保留精确到秒的实时太阳位置，实现按秒级缓慢自然演变
+            solar_minute_arg = None
 
         with self._lock:
             lat, lon = self._resolve_silent_coords(utc_offset_hours)
             live_metrics: dict[str, float] | None = None
             if weather_override is None and self._prefs.live_weather_enabled:
-                live_metrics = self._fetch_live_weather_if_due(lat, lon)
+                live_metrics = self._fetch_live_weather_if_due(lat, lon, effective_hour)
 
             preset_key = (
                 weather_override
@@ -461,16 +548,28 @@ class SkyService:
             longitude=lon,
             local_dt=local_dt,
             utc_offset_hours=utc_offset_hours,
-            minute_override=cur_minute,
+            minute_override=solar_minute_arg,
         )
 
         # 估算当前天空平均亮度，供「随天空」主题自动切换冰霜浅毛玻璃 / 暮夜深毛玻璃
+        # 实时模式下引入轻度滞回，防止日出/日落或多云临界点反复闪切
         day_factor = max(0.0, min(1.0, (sun_elev - 2.0) / 26.0))
         cloud_damp = 1.0 - 0.52 * metrics["cloud_total"] - 0.30 * metrics["rain_intensity"]
         sky_luma = max(0.04, min(1.0, day_factor * max(0.22, cloud_damp)))
-        suggested_surface: Literal["light", "dark"] = (
-            "light" if (sun_elev >= 14.0 and sky_luma >= 0.48) else "dark"
-        )
+        if minute_override is not None or self._last_suggested_surface is None:
+            suggested_surface: Literal["light", "dark"] = (
+                "light" if (sun_elev >= 14.0 and sky_luma >= 0.48) else "dark"
+            )
+        elif self._last_suggested_surface == "light":
+            suggested_surface = (
+                "dark" if (sun_elev <= 11.5 or sky_luma <= 0.42) else "light"
+            )
+        else:
+            suggested_surface = (
+                "light" if (sun_elev >= 16.0 and sky_luma >= 0.50) else "dark"
+            )
+        if minute_override is None:
+            self._last_suggested_surface = suggested_surface
 
         return {
             "sun_elevation_deg": sun_elev,

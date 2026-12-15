@@ -176,3 +176,82 @@ def test_local_web_server_security_token_and_api_flow(tmp_path: Path) -> None:
         assert prev["sky"]["time_label"] == "23:00"
     finally:
         srv.stop()
+
+
+def test_sky_continuous_second_solar_hourly_interp_and_hysteresis(tmp_path: Path) -> None:
+    """验证秒级连续太阳演进、小时级气象序列分钟线性插值与随天空滞回防抖。"""
+    tz8 = timezone(timedelta(hours=8))
+    clock = [datetime(2026, 6, 21, 13, 30, 0, tzinfo=tz8)]
+
+    def _fake_fetch(url: str, _timeout: float) -> dict[str, Any]:
+        if "ipwho.is" in url:
+            return {"latitude": 31.23, "longitude": 121.47}
+        if "air-quality-api.open-meteo.com" in url:
+            return {"current": {"us_aqi": 42, "aerosol_optical_depth": 0.22}}
+        if "api.open-meteo.com" in url:
+            vis = [10000.0] * 24
+            vis[13] = 12000.0
+            vis[14] = 20000.0
+            direct = [0.0] * 24
+            direct[13] = 600.0
+            direct[14] = 400.0
+            diffuse = [0.0] * 24
+            diffuse[13] = 200.0
+            diffuse[14] = 200.0
+            shortwave = [d + f for d, f in zip(direct, diffuse, strict=True)]
+            return {
+                "current": {
+                    "cloud_cover": 20,
+                    "cloud_cover_low": 10,
+                    "cloud_cover_mid": 15,
+                    "cloud_cover_high": 25,
+                    "wind_speed_10m": 10.8,
+                    "wind_direction_10m": 355.0,
+                    "relative_humidity_2m": 64.0,
+                    "weather_code": 1,
+                },
+                "hourly": {
+                    "visibility": vis,
+                    "direct_radiation": direct,
+                    "diffuse_radiation": diffuse,
+                    "shortwave_radiation": shortwave,
+                },
+            }
+        raise AssertionError(f"unexpected url: {url}")
+
+    svc = SkyService(
+        prefs_path=tmp_path / "sky_prefs.json",
+        json_fetcher=_fake_fetch,
+        now_fn=lambda: clock[0],
+    )
+    svc.update_prefs({"live_weather_enabled": True, "notice_acknowledged": True})
+
+    st_a = svc.get_render_state()
+    # 13:30 位于 hourly[13]=12km 与 hourly[14]=20km 正中 -> 16.0 km（绝非 hourly[0]=10km）
+    assert st_a["visibility_km"] == pytest.approx(16.0, abs=0.05)
+    # 13:30 direct=500, diffuse=200, shortwave=700 -> diffuse_ratio=200/700≈0.2857
+    assert st_a["diffuse_ratio"] == pytest.approx(200.0 / 700.0, abs=0.01)
+    assert st_a["radiation_norm"] == pytest.approx(700.0 / 850.0, abs=0.01)
+    assert st_a["humidity"] == pytest.approx(0.64, abs=0.01)
+    assert st_a["suggested_surface_theme"] == "light"
+
+    # 同一分钟内前进 45 秒：实时太阳高度角/方位角必须连续微调而非整分钟截断
+    clock[0] = datetime(2026, 6, 21, 13, 30, 45, tzinfo=tz8)
+    st_b = svc.get_render_state()
+    assert (
+        st_b["sun_elevation_deg"] != st_a["sun_elevation_deg"]
+        or st_b["sun_azimuth_deg"] != st_a["sun_azimuth_deg"]
+    )
+    assert st_b["visibility_km"] > st_a["visibility_km"]
+
+    # 滞回防抖：从正午 light 缓降至临界带（17:40, 亮度介于 0.42~0.48）仍保持 light 不乱闪
+    clock[0] = datetime(2026, 6, 21, 17, 40, 0, tzinfo=tz8)
+    st_c = svc.get_render_state()
+    assert 11.5 < st_c["sun_elevation_deg"] < 16.0
+    assert 0.42 < st_c["sky_luminance"] < 0.48
+    assert st_c["suggested_surface_theme"] == "light"
+
+    # 继续落至黄昏低阈值以下才平滑切回 dark
+    clock[0] = datetime(2026, 6, 21, 18, 25, 0, tzinfo=tz8)
+    st_d = svc.get_render_state()
+    assert st_d["suggested_surface_theme"] == "dark"

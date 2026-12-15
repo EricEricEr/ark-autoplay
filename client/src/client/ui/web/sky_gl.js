@@ -19,15 +19,18 @@ varying vec2 vUv;
 
 uniform vec2  uRes;
 uniform float uTime;
-uniform float uSunElev;     // 太阳高度角（度 -90..90）
-uniform float uSunAzim;     // 太阳方位角（度 0..360）
-uniform float uCloudTotal;  // 总云量 0..1
-uniform float uCloudLow;    // 低云量 0..1
-uniform float uCloudMid;    // 中云量 0..1
-uniform float uCloudHigh;   // 高云量 0..1
-uniform vec2  uWindVec;     // 风向风速矢量
-uniform float uAod;         // 气溶胶光学厚度 0.05..1.2
-uniform float uRain;        // 阴雨强度 0..1
+uniform float uSunElev;      // 太阳高度角（度 -90..90）
+uniform float uSunAzim;      // 太阳方位角（度 0..360）
+uniform float uCloudTotal;   // 总云量 0..1
+uniform float uCloudLow;     // 低云量 0..1
+uniform float uCloudMid;     // 中云量 0..1
+uniform float uCloudHigh;    // 高云量 0..1
+uniform vec2  uCloudOffset;  // 按风矢量逐帧积分的连续云层位移（风向变化绝不跳闪）
+uniform float uAod;          // 气溶胶光学厚度 0.05..1.2
+uniform float uRain;         // 阴雨强度 0..1
+uniform float uRadiation;    // 归一太阳辐射 0..1
+uniform float uDiffuseRatio; // 散射光占比 0..1
+uniform float uHumidity;     // 相对湿度 0..1
 
 float hash21(vec2 p) {
   p = fract(p * vec2(123.34, 456.21));
@@ -126,20 +129,23 @@ void main() {
   float sunDist = length(dSun);
 
   float sunVis = smoothstep(-8.0, 6.0, uSunElev) * (1.0 - overcastAmt * 0.84);
-  float mieSpread = mix(3.4, 1.55, clamp(uAod, 0.0, 1.0));
-  float mieGlow = exp(-sunDist * mieSpread) * 0.46 * sunVis;
-  float sunCore = exp(-sunDist * 14.0) * 0.55 * sunVis * (1.0 - uCloudTotal * 0.6);
+  float directClarity = clamp(0.45 + 0.55 * uRadiation, 0.25, 1.15) * (1.0 - uDiffuseRatio * 0.35);
+  float mieSpread = mix(3.5, 1.45, clamp(uAod * 0.72 + uDiffuseRatio * 0.25 + uHumidity * 0.16, 0.0, 1.0));
+  float mieGlow = exp(-sunDist * mieSpread) * (0.40 + 0.16 * uDiffuseRatio) * sunVis;
+  float sunCore = exp(-sunDist * 14.0) * 0.58 * sunVis * directClarity * (1.0 - uCloudTotal * 0.58);
 
   vec3 sunTint = mix(vec3(1.00, 0.74, 0.56), vec3(0.98, 0.99, 1.00), dayW);
   col += sunTint * (mieGlow + sunCore);
 
-  // 空气质量 AOD 地平线暖灰薄雾层
-  float hazeFactor = clamp((uAod - 0.12) * 0.85, 0.0, 0.55) * exp(-y * 2.8);
-  vec3 hazeCol = mix(vec3(0.76, 0.74, 0.70), vec3(0.22, 0.24, 0.30), nightW);
+  // 空气质量 AOD 与水汽湿度联合驱动地平线柔光薄雾层
+  float moistureMist = clamp((uHumidity - 0.55) * 0.42, 0.0, 0.22) * (1.0 - nightW * 0.45);
+  float hazeFactor = clamp((uAod - 0.12) * 0.85 + moistureMist, 0.0, 0.58) * exp(-y * 2.8);
+  vec3 hazeCol = mix(vec3(0.77, 0.78, 0.79), vec3(0.22, 0.24, 0.30), nightW);
+  hazeCol = mix(hazeCol, vec3(0.76, 0.72, 0.67), clamp(uAod * 0.9, 0.0, 1.0));
   col = mix(col, hazeCol, hazeFactor);
 
-  // 三层风驱动 FBM 柔光流云
-  vec2 drift = uWindVec * (uTime * 0.0085);
+  // 三层风驱动 FBM 柔光流云（积分位移保证风向/风速渐变时云层零跳变）
+  vec2 drift = uCloudOffset;
   vec2 cloudUvHigh = vec2(uv.x * aspect * 1.45, uv.y * 2.15) + drift * 0.55;
   vec2 cloudUvLow  = vec2(uv.x * aspect * 2.35, uv.y * 3.10) + drift * 1.15;
 
@@ -182,6 +188,11 @@ void main() {
 }
 `;
 
+function lerpAngleDeg(cur, target, factor) {
+  const diff = ((((target - cur) % 360) + 540) % 360) - 180;
+  return (cur + diff * factor + 360) % 360;
+}
+
 export class SkyRenderer {
   constructor(canvas, fallbackEl) {
     this.canvas = canvas;
@@ -190,7 +201,11 @@ export class SkyRenderer {
     this.program = null;
     this.uniforms = {};
     this.startTs = performance.now();
+    this.lastFrameMs = this.startTs;
     this.rafId = 0;
+    this.tauSec = 3.2; // 默认自然环境慢过渡时间常数（约 8~10 秒无痕演变）
+    this.cloudOffsetX = 0.0;
+    this.cloudOffsetY = 0.0;
 
     this.cur = {
       sunElev: 45.0,
@@ -203,6 +218,9 @@ export class SkyRenderer {
       windDir: 235.0,
       aod: 0.10,
       rain: 0.0,
+      radiation: 0.88,
+      diffuseRatio: 0.18,
+      humidity: 0.42,
     };
     this.target = { ...this.cur };
     this._initWebGL();
@@ -265,9 +283,12 @@ export class SkyRenderer {
       "uCloudLow",
       "uCloudMid",
       "uCloudHigh",
-      "uWindVec",
+      "uCloudOffset",
       "uAod",
       "uRain",
+      "uRadiation",
+      "uDiffuseRatio",
+      "uHumidity",
     ]) {
       this.uniforms[name] = gl.getUniformLocation(prog, name);
     }
@@ -289,8 +310,13 @@ export class SkyRenderer {
     }
   }
 
-  setState(skyState, instant = false) {
+  setState(skyState, options = false) {
     if (!skyState) return;
+    const instant = typeof options === "boolean" ? options : Boolean(options?.instant);
+    const mode = typeof options === "object" && options?.mode ? options.mode : "ambient";
+    // 拖动时间滑块时快速跟手（0.22s），真实时间/天气变化时缓慢自然过渡（3.2s）
+    this.tauSec = mode === "scrub" ? 0.22 : 3.2;
+
     this.target = {
       sunElev: Number(skyState.sun_elevation_deg ?? 35),
       sunAzim: Number(skyState.sun_azimuth_deg ?? 180),
@@ -302,6 +328,9 @@ export class SkyRenderer {
       windDir: Number(skyState.wind_dir_deg ?? 235),
       aod: Number(skyState.aod ?? 0.10),
       rain: Number(skyState.rain_intensity ?? 0.0),
+      radiation: Number(skyState.radiation_norm ?? 0.8),
+      diffuseRatio: Number(skyState.diffuse_ratio ?? 0.25),
+      humidity: Number(skyState.humidity ?? 0.45),
     };
     if (instant) {
       this.cur = { ...this.target };
@@ -330,13 +359,23 @@ export class SkyRenderer {
     if (!this.gl) return;
     const gl = this.gl;
     const u = this.uniforms;
+    const dt = Math.min(0.1, Math.max(0.001, (nowMs - this.lastFrameMs) * 0.001));
+    this.lastFrameMs = nowMs;
     const tSec = (nowMs - this.startTs) * 0.001;
-    const alpha = 0.14;
+    const factor = 1.0 - Math.exp(-dt / Math.max(0.05, this.tauSec));
+
     for (const k of Object.keys(this.cur)) {
-      this.cur[k] += (this.target[k] - this.cur[k]) * alpha;
+      if (k === "sunAzim" || k === "windDir") {
+        this.cur[k] = lerpAngleDeg(this.cur[k], this.target[k], factor);
+      } else {
+        this.cur[k] += (this.target[k] - this.cur[k]) * factor;
+      }
     }
+
     const rad = (this.cur.windDir * Math.PI) / 180.0;
     const spd = Math.max(0.5, Math.min(12.0, this.cur.windSpeed));
+    this.cloudOffsetX += Math.cos(rad) * spd * 0.0030 * dt;
+    this.cloudOffsetY += Math.sin(rad) * spd * 0.0013 * dt;
 
     gl.uniform2f(u.uRes, this.canvas.width, this.canvas.height);
     gl.uniform1f(u.uTime, tSec);
@@ -346,9 +385,12 @@ export class SkyRenderer {
     gl.uniform1f(u.uCloudLow, this.cur.cloudLow);
     gl.uniform1f(u.uCloudMid, this.cur.cloudMid);
     gl.uniform1f(u.uCloudHigh, this.cur.cloudHigh);
-    gl.uniform2f(u.uWindVec, Math.cos(rad) * spd * 0.35, Math.sin(rad) * spd * 0.15);
+    gl.uniform2f(u.uCloudOffset, this.cloudOffsetX, this.cloudOffsetY);
     gl.uniform1f(u.uAod, this.cur.aod);
     gl.uniform1f(u.uRain, this.cur.rain);
+    gl.uniform1f(u.uRadiation, this.cur.radiation);
+    gl.uniform1f(u.uDiffuseRatio, this.cur.diffuseRatio);
+    gl.uniform1f(u.uHumidity, this.cur.humidity);
 
     gl.drawArrays(gl.TRIANGLES, 0, 6);
   }

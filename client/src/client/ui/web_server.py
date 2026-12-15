@@ -444,7 +444,7 @@ class LocalClientWebServer:
                 )
                 self._last_self_check = rep
                 ctrl.append_log(
-                    f"零 MAA 自检通过: onnx={rep['onnx_loaded']}, "
+                    f"运行环境自检通过: onnx={rep['onnx_loaded']}, "
                     f"latency={rep['sample_latency_ms']}ms"
                 )
                 return 200, {"ok": True, "report": rep}

@@ -2,7 +2,7 @@ import { SkyRenderer } from "/sky_gl.js";
 
 const TOKEN = document.querySelector('meta[name="ark-session-token"]')?.content || "";
 const VIEW_TITLES = {
-  battle: { root: "自动作战", sub: { control: "作战控制台", logs: "运行日志", selfcheck: "零 MAA 自检" } },
+  battle: { root: "自动作战", sub: { control: "作战控制台", logs: "运行日志", selfcheck: "环境自检" } },
   squad: { root: "配队推荐", sub: { default: "SquadBuilder v1" } },
   stage45: { root: "卡关建议", sub: { diagnose: "最小代价建议", evidence: "社区参考佐证", bundle: "资产包与名册" } },
   settings: { root: "设置与数据", sub: { default: "引导及隐私控制" } },
@@ -293,11 +293,14 @@ function renderSquadRecommendation(rec) {
 function hydrateState(data) {
   state.app = data;
 
-  // 零 MaaCore 徽标
+  // 独立运行环境徽标
   const zm = data.zero_maacore || {};
-  el("zero-maa-chip").textContent = zm.zero_maacore_verified
-    ? "● 零 MaaCore · 纯视觉"
-    : "● 校验异常";
+  const chip = el("runtime-status-chip");
+  if (chip) {
+    chip.textContent = zm.zero_maacore_verified
+      ? "● 独立运行 · 纯视觉"
+      : "● 运行环境异常";
+  }
 
   // 风险告知模态框
   el("risk-ver-num").textContent = data.risk_notice_version || "1.0.0";
@@ -495,12 +498,21 @@ function bindEvents() {
   el("btn-refresh-logs").addEventListener("click", refreshState);
   el("btn-run-selfcheck").addEventListener("click", async () => {
     try {
-      el("selfcheck-output").textContent = "正在执行零 MAA 与 ONNX 延迟自检…";
+      el("selfcheck-output").textContent = "正在检测本地运行环境与模型推理耗时…";
       const res = await apiPost("/api/self-check", {
         onnx_path: el("battle-onnx").value.trim(),
         squad_onnx_path: el("squad-onnx").value.trim(),
       });
-      el("selfcheck-output").textContent = JSON.stringify(res.report, null, 2);
+      const r = res.report || {};
+      const lines = [
+        `运行环境隔离：${r.zero_maacore_verified ? "通过（独立轻量本地运行）" : "异常"}`,
+        `作战策略模型：${r.onnx_loaded ? `已加载（${r.model_variant || "ONNX"}）` : `未加载${r.onnx_error ? `（${r.onnx_error}）` : ""}`}`,
+        `CPU 单帧推理延迟：${r.sample_latency_ms != null ? `${r.sample_latency_ms} ms` : "--"}`,
+        `配队推荐模型：${r.squad_builder_ready ? `已就绪（${r.squad_latency_ms ?? "--"} ms）` : "未配置（按需加载）"}`,
+        `公开数据缓存目录：${r.data_dir || "--"}`,
+        `风险声明版本：v${r.risk_notice_version || "1.0.0"}`,
+      ];
+      el("selfcheck-output").textContent = lines.join("\n");
       await refreshState();
     } catch (err) {
       el("selfcheck-output").textContent = `自检失败: ${err.message}`;

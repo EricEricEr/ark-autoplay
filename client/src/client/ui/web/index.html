@@ -22,7 +22,7 @@
         <div class="brand-mark" aria-hidden="true">A</div>
         <div class="brand-text">
           <div class="brand-title">Arknights Autoplay</div>
-          <div class="brand-sub" id="zero-maa-chip">零 MaaCore · 检测中</div>
+          <div class="brand-sub" id="runtime-status-chip">独立运行 · 纯视觉</div>
         </div>
       </div>
 
@@ -74,7 +74,7 @@
           <div class="subtabs" data-subtab-group="battle">
             <button class="subtab active" data-subtab="control" type="button">作战控制台</button>
             <button class="subtab" data-subtab="logs" type="button">运行日志</button>
-            <button class="subtab" data-subtab="selfcheck" type="button">零 MAA 自检</button>
+            <button class="subtab" data-subtab="selfcheck" type="button">环境自检</button>
           </div>
 
           <div class="subview active" data-subview="battle:control">
@@ -146,11 +146,11 @@
           <div class="subview" data-subview="battle:selfcheck">
             <div class="glass-card">
               <div class="card-head">
-                <span class="card-title">零 MaaCore.dll 与 ONNX 运行期自检</span>
+                <span class="card-title">本地运行环境与模型推理自检</span>
                 <button class="btn-primary btn-sm" id="btn-run-selfcheck" type="button">立即自检</button>
               </div>
-              <p class="muted-desc">无窗口校验当前进程零 MaaCore / 零 bridge / 零重型依赖，并实测 4 核 CPU 单帧推理耗时。</p>
-              <pre class="log-box" id="selfcheck-output">点击「立即自检」查看结构化核验回执。</pre>
+              <p class="muted-desc">校验独立运行环境、模型文件加载状态，并实测当前电脑 CPU 单帧推理耗时。</p>
+              <pre class="log-box" id="selfcheck-output">点击「立即自检」查看运行环境与推理性能报告。</pre>
             </div>
           </div>
         </section>
@@ -414,7 +414,7 @@
               <span class="card-title">风险告知与开源合规声明</span>
               <span class="pill-tag" id="risk-status-tag">待确认</span>
             </div>
-            <p class="muted-desc">AGPL-3.0 开源非商业研究项目，与鹰角网络无任何关系；成品严守零 MaaCore.dll、零内存读取与零名册上传红线。</p>
+            <p class="muted-desc">AGPL-3.0 开源非商业研究项目，与鹰角网络无任何关系；独立本地运行，不读取游戏内存，玩家名册仅留本机计算、绝不上传。</p>
             <button class="btn-ghost btn-sm" id="btn-view-risk" type="button">查看风险告知全文</button>
           </div>
         </section>

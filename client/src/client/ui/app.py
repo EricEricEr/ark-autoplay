@@ -968,11 +968,11 @@ class ArkClientWindow:
         try:
             status = self.controller.refresh_zero_maacore_status()
             if status.get("zero_maacore_verified"):
-                self._zero_maa_var.set("零 MaaCore.dll 已验证 · 零 bridge 隔离")
+                self._zero_maa_var.set("独立本地运行 · 纯视觉")
                 self._zero_maa_label.configure(bg="#15803d")
                 return
         except RuntimeError as exc:
-            self._zero_maa_var.set(f"零 MAA 校验失败: {exc}")
+            self._zero_maa_var.set(f"运行环境校验失败: {exc}")
             self._zero_maa_label.configure(bg="#b91c1c")
 
     def _append_log_widget(self, line: str) -> None:
@@ -1294,7 +1294,7 @@ def main(argv: list[str] | None = None) -> int:
     """``ark-client`` 主 CLI 与桌面 UI 入口。"""
     parser = argparse.ArgumentParser(description="Arknights Autoplay 玩家端客户端")
     parser.add_argument(
-        "--self-check", action="store_true", help="无窗口执行零 MAA 与 ONNX 运行期自检"
+        "--self-check", action="store_true", help="无窗口执行独立运行环境与 ONNX 模型自检"
     )
     parser.add_argument("--onnx", type=Path, default=None, help="可选 ONNX 模型路径")
     parser.add_argument(

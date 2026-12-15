@@ -21,4 +21,11 @@ jobs:
         env:
           PRIVACY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           PRIVACY_TIP: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: python scripts/check_privacy.py --outgoing "$PRIVACY_BASE" --tip "$PRIVACY_TIP"
+        run: |
+          if [ -n "$PRIVACY_BASE" ] && git cat-file -e "${PRIVACY_BASE}^{commit}" 2>/dev/null; then
+            python scripts/check_privacy.py --outgoing "$PRIVACY_BASE" --tip "$PRIVACY_TIP"
+          elif git rev-parse --verify "${PRIVACY_TIP}~1" >/dev/null 2>&1; then
+            python scripts/check_privacy.py --outgoing "${PRIVACY_TIP}~1" --tip "$PRIVACY_TIP"
+          else
+            python scripts/check_privacy.py --tip "$PRIVACY_TIP"
+          fi

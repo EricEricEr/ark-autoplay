@@ -666,3 +666,109 @@ def test_stage45_bundle_manifest_build_verify_and_tamper_detection(tmp_path: Pat
     (model_dir / "pass_rate_schema.json").write_text('{"tampered": true}', encoding="utf-8")
     with pytest.raises(ValueError, match="校验失败"):
         verify_stage45_bundle_dir(tmp_path)
+
+
+def test_advisor_prefers_multi_op_forgiving_job_over_solo_stunt() -> None:
+    """当关卡同时存在 1 人极限单核作业与多人高容错作业时，默认优先多人高容错作业。"""
+    solo_job = ReferenceJob(
+        job_id=50602,
+        stage_id="main_02-03",
+        source="copilot",
+        tier_tag="low_spec",
+        views=50000,
+        like=800,
+        dislike=5,
+        rating_ratio=800 / 805,
+        calibrated_sim_win_rate=0.95,
+        lineup=[
+            ReferenceLineupMember(
+                char_id="char_4138_narant",
+                name="娜仁图亚",
+                skill=1,
+                req_elite=2,
+                req_level=60,
+                req_skill_level=7,
+            )
+        ],
+    )
+    multi_job = ReferenceJob(
+        job_id=82733,
+        stage_id="main_02-03",
+        source="copilot",
+        tier_tag="standard",
+        views=10000,
+        like=300,
+        dislike=2,
+        rating_ratio=300 / 302,
+        calibrated_sim_win_rate=0.95,
+        lineup=[
+            ReferenceLineupMember(
+                char_id="char_4138_narant",
+                name="娜仁图亚",
+                skill=1,
+                req_elite=2,
+                req_level=60,
+                req_skill_level=7,
+            ),
+            ReferenceLineupMember(
+                char_id="char_002_amiya",
+                name="阿米娅",
+                skill=1,
+                req_elite=1,
+                req_level=50,
+                req_skill_level=7,
+            ),
+            ReferenceLineupMember(
+                char_id="char_124_kroos",
+                name="克洛丝",
+                skill=1,
+                req_elite=1,
+                req_level=50,
+                req_skill_level=7,
+            ),
+        ],
+    )
+    pack = StageReferencePack(
+        stage_id="main_02-03",
+        stage_code="2-3",
+        name="预设防线",
+        category="MAIN",
+        chapter=2,
+        jobs=[solo_job, multi_job],
+    )
+    roster = [
+        {"name": "夜刀", "char_id": "char_502_nblade", "elite": 0, "level": 30, "skill_level": 1},
+        {
+            "name": "娜仁图亚",
+            "char_id": "char_4138_narant",
+            "elite": 2,
+            "level": 90,
+            "skill_level": 10,
+        },
+        {"name": "阿米娅", "char_id": "char_002_amiya", "elite": 2, "level": 80, "skill_level": 7},
+        {"name": "克洛丝", "char_id": "char_124_kroos", "elite": 1, "level": 55, "skill_level": 7},
+    ]
+    advisor = StageAdvisor(PassRateEstimator.heuristic_default())
+    rep = advisor.advise(
+        pack,
+        roster,
+        active_squad=["夜刀"],
+        observed_failure=True,
+        allow_support=0,
+        target_prob=0.70,
+    )
+    assert rep.suggestions
+    # 首选必须是多人高容错作业 82733，而非 1 人极限单核 50602
+    assert rep.suggestions[0].kind == "swap_owned_operator"
+    assert rep.suggestions[0].reference_job_id == 82733
+    assert set(rep.suggestions[0].to_state["recommended_owned_lineup"]) == {
+        "娜仁图亚",
+        "阿米娅",
+        "克洛丝",
+    }
+    assert rep.community_evidence[0]["job_id"] == 82733
+    assert rep.community_evidence[0]["is_solo_stunt"] is False
+    # 若存在 1 人极限单核候选，必须带低容错提示且排在多人作业之后
+    solo_sugs = [s for s in rep.suggestions if s.reference_job_id == 50602]
+    if solo_sugs:
+        assert "单人极限作业" in solo_sugs[0].reason

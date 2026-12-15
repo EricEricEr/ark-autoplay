@@ -88,15 +88,23 @@ def _clone_roster(
     return {k: v.clone() for k, v in roster_map.items()}
 
 
+def _is_solo_stunt_job(job: ReferenceJob) -> bool:
+    """判定参考作业是否为仅含 1 名干员的极限单核作业（对 AI 落点与朝向容错极低）。"""
+    return len(job.resolved_slots()) <= 1
+
+
 def _build_community_evidence(
     stage_pack: StageReferencePack,
     best_job_id: str | int | None,
     *,
     limit: int = 5,
+    prefer_multi_op_jobs: bool = True,
 ) -> list[dict[str, Any]]:
+    has_multi_op = any(not _is_solo_stunt_job(j) for j in stage_pack.jobs)
     jobs_sorted = sorted(
         stage_pack.jobs,
         key=lambda j: (
+            1 if (prefer_multi_op_jobs and has_multi_op and not _is_solo_stunt_job(j)) else 0,
             1 if j.job_id == best_job_id else 0,
             float(j.calibrated_sim_win_rate) if j.calibrated_sim_win_rate is not None else -1.0,
             float(j.rating_ratio),
@@ -118,6 +126,8 @@ def _build_community_evidence(
                 "job_id": job.job_id,
                 "source": job.source,
                 "tier_tag": job.tier_tag,
+                "n_slots": len(slots),
+                "is_solo_stunt": len(slots) <= 1,
                 "views": job.views,
                 "like": job.like,
                 "dislike": job.dislike,
@@ -451,21 +461,27 @@ class StageAdvisor:
         active_best_prob: float,
         active_best_logit: float,
         allow_support: int,
-    ) -> list[tuple[AdviceAction, float, float]]:
-        """枚举「换上已有但本次未编入出战队」的单点换人建议（零养成代价）。"""
+        has_multi_op_job: bool,
+    ) -> list[tuple[AdviceAction, float, float, bool]]:
+        """枚举「换上已有但本次未编入出战队」的零养成代价换人建议（含多人高容错作业）。"""
         by_id_full = build_char_id_index(roster_map)
         active_keys = set(active_roster_map.keys())
         active_cids = {op.char_id for op in active_roster_map.values() if op.char_id}
-        candidates: list[tuple[AdviceAction, float, float]] = []
+        candidates: list[tuple[AdviceAction, float, float, bool]] = []
 
         for job in stage_pack.jobs:
+            slots = job.resolved_slots()
+            is_solo = bool(has_multi_op_job and len(slots) <= 1)
+            solo_suffix = "（注：单人极限作业，对落点与朝向容错较低）" if is_solo else ""
             _, _, base_deficit = self.estimator.score_job_with_diagnostics(
                 job,
                 active_roster_map,
                 allow_support=allow_support,
                 stage_meta=stage_meta,
             )
-            for slot in job.resolved_slots():
+            missing_owned_for_job: list[NormalizedRosterOp] = []
+            seen_missing_keys: set[str] = set()
+            for slot in slots:
                 if slot.options:
                     _, owned_op = pick_best_group_candidate(slot, roster_map, by_id_full)
                 else:
@@ -478,9 +494,13 @@ class StageAdvisor:
                     owned_op.char_id and owned_op.char_id in active_cids
                 ):
                     continue
+                op_key = owned_op.name or owned_op.char_id
+                if op_key and op_key not in seen_missing_keys:
+                    seen_missing_keys.add(op_key)
+                    missing_owned_for_job.append(owned_op)
+
                 cf = _clone_roster(active_roster_map)
-                cf_key = owned_op.name or owned_op.char_id
-                cf[cf_key] = owned_op.clone()
+                cf[op_key] = owned_op.clone()
                 new_pred, new_logit, new_deficit = self.estimator.score_job_with_diagnostics(
                     job,
                     cf,
@@ -513,11 +533,63 @@ class StageAdvisor:
                                 reason=(
                                     f"换上已有干员「{owned_op.name or owned_op.char_id}」"
                                     f"（精{owned_op.elite} Lv.{owned_op.level}，"
-                                    f"参考作业 {job.job_id}）"
+                                    f"参考作业 {job.job_id}）{solo_suffix}"
                                 ),
                             ),
                             logit_gain,
                             deficit_drop,
+                            is_solo,
+                        )
+                    )
+
+            # 对多人高容错作业（n_slots >= 2），额外评估将所需 2~4 名已有干员一并换入出战队
+            if (not is_solo) and 2 <= len(missing_owned_for_job) <= 4:
+                cf_multi = _clone_roster(active_roster_map)
+                names_added: list[str] = []
+                for m_op in missing_owned_for_job:
+                    mk = m_op.name or m_op.char_id
+                    cf_multi[mk] = m_op.clone()
+                    names_added.append(mk)
+                new_pred, new_logit, new_deficit = self.estimator.score_job_with_diagnostics(
+                    job,
+                    cf_multi,
+                    allow_support=allow_support,
+                    stage_meta=stage_meta,
+                )
+                gain = new_pred.prob - active_best_prob
+                logit_gain = new_logit - active_best_logit
+                deficit_drop = base_deficit - new_deficit
+                if _is_effective_improvement(
+                    gain, logit_gain, deficit_drop, new_pred.prob, active_best_prob
+                ):
+                    anchor = missing_owned_for_job[0]
+                    anchor_name = anchor.name or anchor.char_id
+                    candidates.append(
+                        (
+                            AdviceAction(
+                                kind="swap_owned_operator",
+                                operator_name=anchor_name,
+                                from_state={"in_active_squad": False, "owned": True},
+                                to_state={
+                                    "in_active_squad": True,
+                                    "recommended_owned_lineup": names_added,
+                                    "elite": anchor.elite,
+                                    "level": anchor.level,
+                                    "skill_level": anchor.skill_level,
+                                },
+                                current_prob=active_best_prob,
+                                projected_prob=new_pred.prob,
+                                prob_gain=gain,
+                                cost_score=0.2 + 0.05 * float(len(names_added) - 1),
+                                reference_job_id=job.job_id,
+                                reason=(
+                                    f"参考多人高容错作业 {job.job_id}，换上已有干员"
+                                    f"「{'、'.join(names_added)}」（零养成代价）"
+                                ),
+                            ),
+                            logit_gain,
+                            deficit_drop,
+                            False,
                         )
                     )
         return candidates
@@ -535,13 +607,15 @@ class StageAdvisor:
         observed_attempts: int = 0,
         active_squad: Iterable[str] | None = None,
         failure_attribution: Mapping[str, Any] | None = None,
+        prefer_multi_op_jobs: bool = True,
     ) -> AdviceReport:
         """为指定关卡与玩家名册计算通关率与最小代价“一次改一处”建议。
 
         当 ``observed_failure=True``（模拟或实机对局已确认未通关）时，即使静态先验通关率
         ``current_best_prob >= target_prob``，也会强制枚举合法的单点换人/练度/助战补强建议；
         当同时满足“计算估算低于 ``impossible_threshold``”与“实打失败 ``observed_failure=True``”
-        两类证据时，``confirmed_impossible`` 置为 ``True``。
+        两类证据时，``confirmed_impossible`` 置为 ``True``；
+        默认优先多人高容错参考作业而非 1 人极限单核。
         """
         roster_map = normalize_roster(roster)
         stage_meta = {
@@ -550,6 +624,7 @@ class StageAdvisor:
             "difficulty": stage_pack.difficulty,
             "character_limit": stage_pack.character_limit,
         }
+        has_multi_op_job = any(not _is_solo_stunt_job(j) for j in stage_pack.jobs)
         best_pred = self.estimator.predict_stage(
             stage_pack, roster_map, allow_support=allow_support
         )
@@ -593,7 +668,11 @@ class StageAdvisor:
                         active_best_logit = jl_a
                         break
 
-        evidence = _build_community_evidence(stage_pack, best_pred.best_job_id)
+        evidence = _build_community_evidence(
+            stage_pack,
+            best_pred.best_job_id,
+            prefer_multi_op_jobs=prefer_multi_op_jobs,
+        )
         eff_attempts = (
             int(observed_attempts)
             if observed_attempts > 0
@@ -652,7 +731,7 @@ class StageAdvisor:
                 evidence_summary=evidence_summary,
             )
 
-        all_candidates: list[tuple[AdviceAction, float, float]] = []
+        all_candidates: list[tuple[AdviceAction, float, float, bool]] = []
         if active_roster_map is not None and active_pred_prob is not None:
             all_candidates.extend(
                 self._enumerate_swap_owned_candidates(
@@ -663,26 +742,29 @@ class StageAdvisor:
                     active_best_prob=active_pred_prob,
                     active_best_logit=active_best_logit,
                     allow_support=allow_support,
+                    has_multi_op_job=has_multi_op_job,
                 )
             )
         for job in stage_pack.jobs:
-            all_candidates.extend(
-                self._enumerate_job_candidates(
-                    job,
-                    roster_map,
-                    stage_meta,
-                    current_best_prob=best_pred.prob,
-                    current_best_logit=current_best_logit,
-                    allow_support=allow_support,
-                )
-            )
+            is_solo = bool(has_multi_op_job and _is_solo_stunt_job(job))
+            for act_j, lg_j, dd_j in self._enumerate_job_candidates(
+                job,
+                roster_map,
+                stage_meta,
+                current_best_prob=best_pred.prob,
+                current_best_logit=current_best_logit,
+                allow_support=allow_support,
+            ):
+                if is_solo and "单人极限作业" not in act_j.reason:
+                    act_j.reason += "（注：单人极限作业，对落点与朝向容错较低）"
+                all_candidates.append((act_j, lg_j, dd_j, is_solo))
 
-        # 按 (kind, operator_name, sorted to_state) 去重，保留最高达标度 / 对数几率增益 / 最小代价
+        # 按 (kind, operator_name, to_state 规范键) 去重，保留多人高容错 / 最高达标度 / 最小代价
         dedup: dict[
             tuple[str, str, tuple[tuple[str, Any], ...]],
-            tuple[AdviceAction, float, float],
+            tuple[AdviceAction, float, float, bool],
         ] = {}
-        for act, lg, dd in all_candidates:
+        for act, lg, dd, is_solo in all_candidates:
             ref_prob = (
                 active_pred_prob
                 if (act.kind == "swap_owned_operator" and active_pred_prob is not None)
@@ -690,31 +772,42 @@ class StageAdvisor:
             )
             if act.projected_prob < ref_prob or act.prob_gain < 0.0:
                 continue
-            key = (
-                act.kind,
-                act.operator_name,
-                tuple(sorted(act.to_state.items())),
+            state_key = tuple(
+                (k, tuple(v) if isinstance(v, list) else v)
+                for k, v in sorted(act.to_state.items())
             )
+            key = (act.kind, act.operator_name, state_key)
             prev_item = dedup.get(key)
             if prev_item is None:
-                dedup[key] = (act, lg, dd)
+                dedup[key] = (act, lg, dd, is_solo)
                 continue
-            prev_act, prev_lg, _ = prev_item
+            prev_act, prev_lg, _, prev_solo = prev_item
             cur_hit = act.projected_prob >= target_prob
             prev_hit = prev_act.projected_prob >= target_prob
-            if (cur_hit and not prev_hit) or (
-                cur_hit == prev_hit
-                and (act.cost_score, -act.projected_prob, -lg)
-                < (prev_act.cost_score, -prev_act.projected_prob, -prev_lg)
-            ):
-                dedup[key] = (act, lg, dd)
+            cur_rank = (
+                0 if cur_hit else 1,
+                1 if (prefer_multi_op_jobs and is_solo) else 0,
+                act.cost_score,
+                -act.projected_prob,
+                -lg,
+            )
+            prev_rank = (
+                0 if prev_hit else 1,
+                1 if (prefer_multi_op_jobs and prev_solo) else 0,
+                prev_act.cost_score,
+                -prev_act.projected_prob,
+                -prev_lg,
+            )
+            if cur_rank < prev_rank:
+                dedup[key] = (act, lg, dd, is_solo)
 
         # 先验 >= target_prob 却已实测失败时，原门槛已被证伪，优先推荐增益最大的改动
-        # （已有换人仍优先于重养成）
+        # （多人高容错已有换人仍优先于 1 人极限单核与重养成）
         prior_falsified = bool(observed_failure and best_pred.prob >= target_prob)
 
-        def _sort_key(item: tuple[AdviceAction, float, float]) -> tuple[Any, ...]:
-            a, lg, dd = item
+        def _sort_key(item: tuple[AdviceAction, float, float, bool]) -> tuple[Any, ...]:
+            a, lg, dd, is_solo = item
+            solo_pen = 1 if (prefer_multi_op_jobs and is_solo) else 0
             is_swap_hit = (
                 a.kind == "swap_owned_operator"
                 and active_pred_prob is not None
@@ -722,9 +815,17 @@ class StageAdvisor:
             )
             reaches = is_swap_hit or ((not prior_falsified) and (a.projected_prob >= target_prob))
             if reaches:
-                return (0, a.cost_score, -round(a.prob_gain, 6), -round(lg, 4), -a.projected_prob)
+                return (
+                    0,
+                    solo_pen,
+                    a.cost_score,
+                    -round(a.prob_gain, 6),
+                    -round(lg, 4),
+                    -a.projected_prob,
+                )
             return (
                 1,
+                solo_pen,
                 -round(max(a.prob_gain, 0.0), 6),
                 -round(max(lg, 0.0), 4),
                 -round(max(dd, 0.0), 4),

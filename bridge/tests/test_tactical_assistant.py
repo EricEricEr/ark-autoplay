@@ -388,3 +388,41 @@ def test_bridge_assistant_recommend_squad_wires_runner_and_pre_prob(
     assert plan.to_copilot_opers()[0]["skill"] == 3
     assert plan.to_copilot_opers()[0]["module_id"] == "uniequip_002_thorns"
     assert plan.pre_battle_pass_prob is not None and plan.pre_battle_pass_prob >= 0.70
+
+
+def test_bridge_assistant_from_synced_cache_offline(tmp_path: Path) -> None:
+    """验证 BridgeTacticalAssistant.from_synced_cache 离线拉取、验签并诊断。"""
+    src_bundle = _make_stage45_bundle(tmp_path / "src")
+    manifest_bytes = (src_bundle / "bundle_manifest.json").read_bytes()
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    latest_bytes = json.dumps(
+        {
+            "schema": "stage45_release_index/1.0",
+            "latest_version": "2.0.0",
+            "bundle_relpath": "bundles/2.0.0",
+            "manifest_relpath": "bundles/2.0.0/bundle_manifest.json",
+            "manifest_sha256": manifest_sha,
+            "contains_game_raw_assets": False,
+            "roster_upload_enabled": False,
+        }
+    ).encode("utf-8")
+
+    def _fetcher(url: str, _timeout: float) -> bytes:
+        rel = url.removeprefix("https://mirror.example.invalid/")
+        if rel == "latest.json":
+            return latest_bytes
+        prefix = "bundles/2.0.0/"
+        if rel.startswith(prefix):
+            return (src_bundle / rel.removeprefix(prefix)).read_bytes()
+        raise FileNotFoundError(url)
+
+    assistant = BridgeTacticalAssistant.from_synced_cache(
+        cache_dir=tmp_path / "cache",
+        mirrors=["https://mirror.example.invalid"],
+        include_public_defaults=False,
+        fetcher=_fetcher,
+    )
+    assert assistant.bundle_manifest is not None
+    assert assistant.bundle_manifest.bundle_version == "2.0.0"
+    assert assistant.pack_reader is not None
+    assert assistant.pack_reader.get_stage("5-6") is not None

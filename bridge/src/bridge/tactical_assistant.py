@@ -31,8 +31,10 @@ from ark_core.stage45 import (
     PassRateEstimator,
     ReferencePackReader,
     Stage45BundleManifest,
+    Stage45MirrorSpec,
     StageAdvisor,
     normalize_roster,
+    sync_stage45_bundle,
     verify_stage45_bundle_dir,
 )
 
@@ -251,6 +253,34 @@ class BridgeTacticalAssistant:
             estimator=estimator,
             pack_reader=pack_reader,
             bundle_manifest=bundle_manifest,
+        )
+
+    @classmethod
+    def from_synced_cache(
+        cls,
+        *,
+        cache_dir: Path | str | None = None,
+        mirrors: Sequence[Stage45MirrorSpec | str] = (),
+        include_public_defaults: bool = True,
+        allow_offline_cache: bool = True,
+        squad_onnx_path: Path | str | None = None,
+        feature_builder: Any | None = None,
+        intra_op_num_threads: int = 4,
+        fetcher: Any | None = None,
+    ) -> BridgeTacticalAssistant:
+        """自动检查并同步远端只读阶段 4.5 资产包，通过 SHA-256 验签后构建助手。"""
+        sync_res = sync_stage45_bundle(
+            cache_dir=cache_dir,
+            mirrors=mirrors,
+            include_public_defaults=include_public_defaults,
+            allow_offline_cache=allow_offline_cache,
+            fetcher=fetcher,
+        )
+        return cls.from_paths(
+            stage45_bundle_dir=sync_res.bundle_dir,
+            squad_onnx_path=squad_onnx_path,
+            feature_builder=feature_builder,
+            intra_op_num_threads=intra_op_num_threads,
         )
 
     def _name_to_char_id_map(self) -> dict[str, str]:

@@ -130,6 +130,7 @@ def test_local_web_server_security_token_and_api_flow(tmp_path: Path) -> None:
             assert resp.status == 200
             assert srv.token in html
             assert "__ARK_SESSION_TOKEN__" not in html
+            assert "sky-time-slider" not in html
 
         # 2) 无令牌访问 API 必须 403 拒绝
         with pytest.raises(urllib.error.HTTPError) as exc_info:

@@ -86,15 +86,6 @@ function updateSkyDisplay(skyData, options = false) {
   skyRenderer.setState(skyData, options);
   applySurfaceTheme();
 
-  // 严守隐私：右下角胶囊绝不展示地点/城市或具体气象文字，仅展示「天空/预览」与时间
-  const slider = el("sky-time-slider");
-  if (slider && document.activeElement !== slider) {
-    slider.value = String(skyData.minute_of_day ?? 780);
-  }
-  el("dock-time-label").textContent = skyData.time_label || "13:00";
-  el("dock-mode-label").textContent = skyData.is_preview_time ? "预览" : "天空";
-  el("dock-dot").classList.toggle("live", Boolean(skyData.is_live_weather));
-
   if (skyData.prefs) {
     const liveOn = Boolean(skyData.prefs.live_weather_enabled);
     el("sky-live-toggle").checked = liveOn;
@@ -369,7 +360,6 @@ async function refreshState() {
   }
 }
 
-let sliderTimer = 0;
 async function fetchSkyPreview(minuteVal, weatherVal = null, options = { mode: "ambient" }) {
   const params = new URLSearchParams();
   if (minuteVal !== null && minuteVal !== undefined) params.set("minute", String(minuteVal));
@@ -418,26 +408,6 @@ function bindEvents() {
         await apiPost("/api/sky/prefs", { theme_mode: state.themeMode });
       } catch (_) {}
     });
-  });
-
-  // 右下角 24h 天空时间预览滑块 & 「现在」回归
-  el("sky-time-slider").addEventListener("input", (e) => {
-    const m = Number(e.target.value);
-    state.previewMinute = m;
-    el("dock-time-label").textContent = `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(
-      m % 60
-    ).padStart(2, "0")}`;
-    el("dock-mode-label").textContent = "预览";
-    clearTimeout(sliderTimer);
-    sliderTimer = setTimeout(
-      () => fetchSkyPreview(m, null, { mode: "scrub" }).catch(() => {}),
-      30
-    );
-  });
-
-  el("btn-sky-now").addEventListener("click", async () => {
-    state.previewMinute = null;
-    await fetchSkyPreview(null, null, { mode: "ambient" }).catch(() => {});
   });
 
   // 风险告知确认

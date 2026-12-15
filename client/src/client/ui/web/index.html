@@ -422,23 +422,6 @@
     </main>
   </div>
 
-  <!-- 右下角极简悬浮天空时间滑块（严守隐私：前台绝不显示地点/城市或实时天气文字） -->
-  <div class="sky-dock glass-dock" role="region" aria-label="实时天空光影时间预览">
-    <span class="dock-dot" id="dock-dot"></span>
-    <span class="dock-label" id="dock-mode-label">天空</span>
-    <input
-      id="sky-time-slider"
-      type="range"
-      min="0"
-      max="1439"
-      step="1"
-      value="780"
-      aria-label="预览 24 小时太阳高度"
-    />
-    <span class="dock-time" id="dock-time-label">13:00</span>
-    <button class="dock-now-btn" id="btn-sky-now" type="button">现在</button>
-  </div>
-
   <!-- 不可跳过首次启动风险告知毛玻璃模态框 -->
   <div class="modal-backdrop hidden" id="risk-modal" role="dialog" aria-modal="true" aria-labelledby="risk-modal-title">
     <div class="modal-card glass-card">
